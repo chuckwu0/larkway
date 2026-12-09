@@ -545,6 +545,13 @@ export interface BridgeHandlerDeps {
    * mechanical type inspection — no business judgment.
    */
   messageLookup?: MessageLookupClient;
+  /**
+   * Best-effort sanitized child-process inspector invoked ONLY when a turn
+   * crosses the idle threshold, so the Feishu status line can distinguish a
+   * healthy build/dev-server from a wedged command. Wired in `main.ts` to
+   * `inspectActiveChildProcess`; omitted by default so unit tests stay pure.
+   */
+  inspectIdleProcess?: (pid: number) => Promise<string | undefined>;
 }
 
 // ---------------------------------------------------------------------------
@@ -2999,6 +3006,8 @@ export class BridgeHandler {
         // never counted into the BL-38 consecutive-idle-kill breaker.
         let stoppedByUser = false;
         let toolsInFlight = 0;
+        let lastToolName: string | undefined;
+        let idleNoticeEpoch = 0;
         // A0: cumulative tool_use count for the whole turn — distinct from
         // toolsInFlight above (which decrements on tool_result); this one only
         // ever grows, for the perf sample recorded once the turn completes.
@@ -3050,6 +3059,41 @@ export class BridgeHandler {
             this.deps.responseSurfaceIdleKillMs,
             idleTimeoutMs,
           );
+          const notifyIdleWaiting = (silentMs: number, toolExemptsKill: boolean): void => {
+            const hasBubble = cotPublisher?.bubbleRef !== undefined;
+            const toolName = toolExemptsKill ? lastToolName : undefined;
+            const inspector = this.deps.inspectIdleProcess;
+            const runnerPid = handle.pid;
+            const epoch = ++idleNoticeEpoch;
+            if (inspector && runnerPid !== undefined) {
+              void inspector(runnerPid)
+                .catch(() => undefined)
+                .then((processSummary) => {
+                  if (!idleSuspected || idleNoticeEpoch !== epoch || agentRunCompleted || !idleWatchdog) return;
+                  try {
+                    surface.markIdleWaiting(silentMs, {
+                      hasBubble,
+                      toolInFlight: toolExemptsKill,
+                      ...(toolName ? { toolName } : {}),
+                      ...(processSummary ? { processSummary } : {}),
+                    });
+                  } catch {
+                    /* best-effort — never let the notice affect the turn */
+                  }
+                });
+              return;
+            }
+            try {
+              surface.markIdleWaiting(silentMs, {
+                hasBubble,
+                toolInFlight: toolExemptsKill,
+                ...(toolName ? { toolName } : {}),
+              });
+            } catch {
+              /* best-effort — never let the notice affect the turn */
+            }
+          };
+
           idleWatchdog = setInterval(() => {
             const silentMs = Date.now() - lastActivityAt;
             // A3's exemption applies to the INTERRUPT only. It used to sit here as a
@@ -3087,14 +3131,7 @@ export class BridgeHandler {
                 this.deps.idleNoticeRefreshMs ?? IDLE_NOTICE_REFRESH_MS;
               if (idleSuspected && silentMs - idleNoticeAtMs >= noticeRefreshMs) {
                 idleNoticeAtMs = silentMs;
-                try {
-                  surface.markIdleWaiting(silentMs, {
-                    hasBubble: cotPublisher?.bubbleRef !== undefined,
-                    toolInFlight: toolExemptsKill,
-                  });
-                } catch {
-                  /* best-effort — never let the notice affect the turn */
-                }
+                notifyIdleWaiting(silentMs, toolExemptsKill);
               }
               if (!idleSuspected) {
                 idleSuspected = true;
@@ -3108,14 +3145,7 @@ export class BridgeHandler {
                       : `will interrupt at ${Math.round(idleKillAfterMs / 1000)}s of continuous silence`) +
                     (this.deps.botConfig?.id ? ` [bot ${this.deps.botConfig.id}]` : ""),
                 );
-                try {
-                  surface.markIdleWaiting(silentMs, {
-                    hasBubble: cotPublisher?.bubbleRef !== undefined,
-                    toolInFlight: toolExemptsKill,
-                  });
-                } catch {
-                  /* status notice is best-effort — never let it affect the turn */
-                }
+                notifyIdleWaiting(silentMs, toolExemptsKill);
                 // Deliberately NOT returning: a tick that first observes a gap
                 // already past the grace (host sleep, a blocked event loop) must
                 // kill now rather than burn another full cadence in suspect.
@@ -3262,6 +3292,7 @@ export class BridgeHandler {
             // size (a turn that recovers at 2.9× means it is nearly too tight).
             if (idleSuspected) {
               idleSuspected = false;
+              idleNoticeEpoch += 1;
               // Reset with the suspicion: the cards quote this as "how long it was
               // quiet", and a turn that stalled 10 min, recovered, then stalled 4 min
               // must not report 10 (independent review, round 4). It is a
@@ -3288,8 +3319,10 @@ export class BridgeHandler {
             if (ev.type === "tool_use") {
               toolsInFlight += 1;
               toolUseTotalCount += 1;
+              lastToolName = ev.toolName;
             } else if (ev.type === "tool_result") {
               toolsInFlight = Math.max(0, toolsInFlight - 1);
+              if (toolsInFlight === 0) lastToolName = undefined;
               // 批H H2: lower-bound volume estimate (documented口径:
               // JSON.stringify of the raw event, deduped by raw identity —
               // see lastCountedToolResultRaw's doc). Guarded — a cyclic/huge

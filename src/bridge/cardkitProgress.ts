@@ -90,7 +90,10 @@ export interface CardKitProgressHandle {
    * stops looking byte-identical to a healthy one — without this the user just
    * sees 努力回答中 for the whole grace and cannot tell working from dead.
    */
-  markIdleWaiting(silentMs: number, opts?: { hasBubble?: boolean; toolInFlight?: boolean }): void;
+  markIdleWaiting(
+    silentMs: number,
+    opts?: { hasBubble?: boolean; toolInFlight?: boolean; toolName?: string; processSummary?: string },
+  ): void;
   /** Silence ended — restore the normal progress status line. */
   clearIdleWaiting(): void;
 }
@@ -200,14 +203,21 @@ function idleWaitingStatusText(
   toolUseCount: number,
   hasBubble: boolean,
   toolInFlight: boolean,
+  toolName?: string,
+  processSummary?: string,
 ): string {
   // A running tool is silent BY CONSTRUCTION — a 20-minute build emits nothing
   // between its tool_use and tool_result. Saying "模型没有输出" there reads as a
   // hang for something entirely healthy (independent review, round 5), so the
-  // in-flight case gets its own honest wording.
+  // in-flight case gets its own honest wording — enriched with the current tool
+  // name and sanitized active child process (if known) so operators can tell a
+  // healthy build from a wedged command at a glance.
+  const toolParts = [toolName?.trim(), processSummary?.trim()].filter((s): s is string => Boolean(s));
+  const toolDetail = toolParts.length > 0 ? `（${toolParts.join(" · ")}）` : "";
+  const modelDetail = processSummary?.trim() ? `（后台进程：${processSummary.trim()}）` : "";
   const base = toolInFlight
-    ? `🔧 工具已运行 ${formatSilence(silentMs)},仍在等待返回...`
-    : `⏳ 模型已 ${formatSilence(silentMs)} 没有输出,仍在等待...`;
+    ? `🔧 工具已运行 ${formatSilence(silentMs)}${toolDetail},仍在等待返回...`
+    : `⏳ 模型已 ${formatSilence(silentMs)} 没有输出${modelDetail},仍在等待...`;
   const tools = toolUseCount > 0 ? ` · 已用 ${toolUseCount} 个工具` : "";
   const stop = hasBubble ? "想停可点思考气泡的 ⏹ 或发 /stop" : "想停发 /stop";
   return `${base}${tools} · ${stop}`;
@@ -548,7 +558,10 @@ class LiveCardKitProgressHandle implements CardKitProgressHandle {
     this.cotErrored = true;
   }
 
-  markIdleWaiting(silentMs: number, opts?: { hasBubble?: boolean; toolInFlight?: boolean }): void {
+  markIdleWaiting(
+    silentMs: number,
+    opts?: { hasBubble?: boolean; toolInFlight?: boolean; toolName?: string; processSummary?: string },
+  ): void {
     if (this.closed) return;
     this.idleWaiting = true;
     // `hasBubble` comes from the CALLER, which is the only place that knows
@@ -561,6 +574,8 @@ class LiveCardKitProgressHandle implements CardKitProgressHandle {
         this.metrics.toolUseCount,
         opts?.hasBubble === true,
         opts?.toolInFlight === true,
+        opts?.toolName,
+        opts?.processSummary,
       ),
     );
   }

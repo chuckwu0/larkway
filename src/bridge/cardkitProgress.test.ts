@@ -679,6 +679,26 @@ describe("BL-48 修订: the waiting notice only names ⏹ when a bubble exists",
       expect(statusTexts().at(-1)).not.toContain("思考气泡");
     }
   });
+
+  it("surfaces toolName and sanitized processSummary when provided on idle notices", async () => {
+    const { handle, statusTexts } = await makeIdleHandle();
+    handle.markIdleWaiting(360_000, {
+      hasBubble: true,
+      toolInFlight: true,
+      toolName: "run_command",
+      processSummary: "next build · CPU 85%",
+    });
+    await handle.drain();
+    expect(statusTexts().at(-1)).toContain("🔧 工具已运行 6 分钟（run_command · next build · CPU 85%）,仍在等待返回...");
+
+    handle.markIdleWaiting(900_000, {
+      hasBubble: false,
+      toolInFlight: false,
+      processSummary: "git log · CPU 33%",
+    });
+    await handle.drain();
+    expect(statusTexts().at(-1)).toContain("⏳ 模型已 15 分钟 没有输出（后台进程：git log · CPU 33%）,仍在等待...");
+  });
 });
 
 describe("CardKitProgressHandle — WP-0 call timings", () => {

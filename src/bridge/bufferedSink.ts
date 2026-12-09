@@ -279,7 +279,12 @@ export function createSurfaceEventBuffer(): BufferedSink<AgentStreamEvent> {
   });
 }
 
-type IdleNoticeOpts = { hasBubble?: boolean; toolInFlight?: boolean };
+export type IdleNoticeOpts = {
+  hasBubble?: boolean;
+  toolInFlight?: boolean;
+  toolName?: string;
+  processSummary?: string;
+};
 
 /** The answer card side of a turn: a CardKit or legacy card handle, or neither. */
 export interface SurfaceSink extends EventSink<AgentStreamEvent> {

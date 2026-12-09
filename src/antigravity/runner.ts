@@ -6,8 +6,11 @@ import {
   createPerfMarker,
   type AgentRunner, type AgentStreamEvent, type RunHandle, type RunOptions, type TurnUsage,
 } from "../agent/runner.js";
+import { AntigravityTranscriptTailer } from "./transcriptTail.js";
 
 const DEFAULT_AUTH_RETRY_DELAYS_MS = [1_000, 2_000] as const;
+const DEFAULT_TRANSCRIPT_SILENCE_MS = 30_000;
+const DEFAULT_TRANSCRIPT_POLL_MS = 5_000;
 
 export function isRetryableStartupAuthError(err: unknown): boolean {
   const message = err instanceof Error ? err.message : String(err);
@@ -47,7 +50,23 @@ function waitAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
 
 export interface AntigravityAttempt {
   handle: RunHandle;
-  decoder: { readonly sessionId?: string; readonly assistantError?: string };
+  decoder: {
+    readonly sessionId?: string;
+    readonly assistantError?: string;
+    readonly maxStepIndex?: number;
+    releaseToolsBefore?: (stepIndex: number) => AgentStreamEvent[];
+  };
+}
+
+export interface AntigravityTranscriptTailConfig {
+  /** Enable sideband `transcript.jsonl` tailing when stdout goes silent. Defaults to true. */
+  enabled?: boolean;
+  /** How long stdout must stay silent before polling `transcript.jsonl` (ms). Defaults to 30_000. */
+  silenceThresholdMs?: number;
+  /** Polling cadence while stdout is silent (ms). Defaults to 5_000. */
+  pollIntervalMs?: number;
+  /** Override transcript path lookup in unit tests. */
+  resolvePath?: (conversationId: string) => Promise<string | undefined> | string | undefined;
 }
 
 export interface AntigravityRunnerOptions {
@@ -57,6 +76,8 @@ export interface AntigravityRunnerOptions {
   authRetryDelaysMs?: readonly number[];
   /** Override abortable backoff sleep in unit tests. */
   sleep?: (ms: number, signal: AbortSignal) => Promise<boolean>;
+  /** Sideband `transcript.jsonl` tailer config for stdout-silent background-wakeup turns. */
+  transcriptTail?: AntigravityTranscriptTailConfig;
 }
 
 export function antigravityArgs(opts: RunOptions): string[] {
@@ -132,10 +153,31 @@ export class AntigravityTurnDecoder {
   sessionId?: string;
   // A missing result must fail even if the CLI exits zero.
   assistantError: string | undefined = "stream ended without a terminal result";
+  maxStepIndex = -1;
   private readonly tools = new Set<number>();
+  private readonly completedTools = new Set<number>();
   private invalidSession = false;
 
   constructor(private readonly expectedSessionId?: string) {}
+
+  /**
+   * Release any open stdout tool steps strictly older than `stepIndex` once the
+   * planner resumes (e.g. a daemonized/backgrounded `run_command` that stays
+   * RUNNING while the agent keeps working). Prevents `toolsInFlight` leaks.
+   */
+  releaseToolsBefore(stepIndex: number): AgentStreamEvent[] {
+    const released: AgentStreamEvent[] = [];
+    for (const openIdx of this.tools) {
+      if (openIdx < stepIndex && !this.completedTools.has(openIdx)) {
+        this.completedTools.add(openIdx);
+        released.push({
+          type: "tool_result",
+          raw: { source: "antigravity_decoder", step_index: openIdx, synthesized: "planner_resumed" },
+        });
+      }
+    }
+    return released;
+  }
 
   *decodeLine(line: string): Generator<AgentStreamEvent> {
     let raw: unknown;
@@ -153,6 +195,9 @@ export class AntigravityTurnDecoder {
     if (!this.sessionId && typeof id === "string" && id) {
       this.sessionId = id;
       yield { type: "system_init", sessionId: id, raw };
+    }
+    if (event?.event === "step_update" && typeof step?.step_index === "number") {
+      if (step.step_index > this.maxStepIndex) this.maxStepIndex = step.step_index;
     }
     if (event?.event === "result" && result) {
       if (result.status === "SUCCESS" && !this.sessionId) {
@@ -172,8 +217,17 @@ export class AntigravityTurnDecoder {
         this.tools.add(step.step_index);
         yield { type: "tool_use", toolName: step.tool_name, toolInput: object(step.tool_info)?.parameters, raw };
       }
-      if (step.state === "DONE") yield { type: "tool_result", raw };
+      if (step.state === "DONE" && !this.completedTools.has(step.step_index)) {
+        this.completedTools.add(step.step_index);
+        yield { type: "tool_result", raw };
+      }
     } else {
+      // If the planner advanced to a strictly newer agent_response step, any
+      // earlier tool that never reported DONE was backgrounded/daemonized and
+      // is no longer blocking the agent loop.
+      if (event?.event === "step_update" && step?.step_type === "agent_response" && typeof step.step_index === "number") {
+        yield* this.releaseToolsBefore(step.step_index);
+      }
       // Agent response steps may precede more tools. Only result.response is final.
       yield { type: "raw", raw };
     }
@@ -257,17 +311,72 @@ export class AntigravityRunner implements AgentRunner {
             for (const buffered of preProgressBuffer.splice(0)) events.push(buffered);
           };
 
-          for await (const event of handle.events) {
-            if (isTurnProgressEvent(event)) {
-              sawTurnProgress = true;
-              streaming = true;
+          const tailCfg = this.options.transcriptTail;
+          const tailEnabled = tailCfg?.enabled !== false;
+          const tailSilenceMs = tailCfg?.silenceThresholdMs ?? DEFAULT_TRANSCRIPT_SILENCE_MS;
+          const tailPollMs = tailCfg?.pollIntervalMs ?? DEFAULT_TRANSCRIPT_POLL_MS;
+          let lastStdoutEventAt = Date.now();
+          let activeTailer: AntigravityTranscriptTailer | undefined;
+          let activeTailerConversationId: string | undefined;
+
+          const ensureTailer = (conversationId: string): void => {
+            if (!tailEnabled || !conversationId || activeTailerConversationId === conversationId) return;
+            activeTailer?.stop();
+            activeTailerConversationId = conversationId;
+            const tailer = new AntigravityTranscriptTailer({
+              conversationId,
+              homeDir: env.HOME,
+              resolvePath: tailCfg?.resolvePath,
+              getStdoutWatermark: () => decoder.maxStepIndex ?? -1,
+              onPlannerStep: (stepIndex) => {
+                const released = decoder.releaseToolsBefore?.(stepIndex) ?? [];
+                for (const ev of released) {
+                  if (streaming) events.push(ev);
+                }
+              },
+              isStdoutSilent: () => Date.now() - lastStdoutEventAt >= tailSilenceMs,
+              onEvent: (tailEv) => {
+                if (isTurnProgressEvent(tailEv)) {
+                  sawTurnProgress = true;
+                  streaming = true;
+                }
+                if (streaming) {
+                  flushBuffer();
+                  events.push(tailEv);
+                } else {
+                  preProgressBuffer.push(tailEv);
+                }
+              },
+              pollIntervalMs: tailPollMs,
+            });
+            activeTailer = tailer;
+            void tailer.seed().then(() => {
+              if (activeTailer === tailer) tailer.start();
+            });
+          };
+
+          if (opts.resumeSessionId) ensureTailer(opts.resumeSessionId);
+
+          try {
+            for await (const event of handle.events) {
+              lastStdoutEventAt = Date.now();
+              if (event.type === "system_init" && event.sessionId) {
+                ensureTailer(event.sessionId);
+              }
+              if (isTurnProgressEvent(event)) {
+                sawTurnProgress = true;
+                streaming = true;
+              }
+              if (streaming) {
+                flushBuffer();
+                events.push(event);
+              } else {
+                preProgressBuffer.push(event);
+              }
             }
-            if (streaming) {
-              flushBuffer();
-              events.push(event);
-            } else {
-              preProgressBuffer.push(event);
-            }
+          } finally {
+            activeTailer?.stop();
+            activeTailer = undefined;
           }
 
           const outcome = await settledDone;

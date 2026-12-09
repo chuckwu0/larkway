@@ -5923,7 +5923,7 @@ describe("BL-38: poison-session self-heal", () => {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   async function runTurn(
     store: any,
-    opts?: { noIdleKill?: boolean },
+    opts?: { noIdleKill?: boolean; inspectIdleProcess?: (pid: number) => Promise<string | undefined> },
   ): Promise<{ cardKitCalls: any[]; acked: string[] }> {
     const { client: cardKitClient, calls: cardKitCalls } = makeCardKitClient();
     const { renderer } = makeCardRenderer();
@@ -5941,6 +5941,7 @@ describe("BL-38: poison-session self-heal", () => {
       // BL-48 修订: opt in — this suite tests post-kill behavior. `noIdleKill`
       // exercises the DEFAULT config, where the counter must still advance.
       ...(opts?.noIdleKill ? {} : { responseSurfaceIdleKillMs: 30 }),
+      ...(opts?.inspectIdleProcess ? { inspectIdleProcess: opts.inspectIdleProcess } : {}),
     });
     await handler.run();
     for (let i = 0; i < 400 && acked.length === 0; i++) {
@@ -6132,8 +6133,40 @@ describe("BL-38: poison-session self-heal", () => {
       .filter((c) => c.kind === "updateElement" && c.elementId === "footer_md")
       .map((c) => JSON.stringify(c.payload));
     // It is still surfaced — with wording that does not read as "the model hung".
-    expect(notices.some((n) => n.includes("工具已运行"))).toBe(true);
+    expect(notices.some((n) => n.includes("工具已运行") && n.includes("shell"))).toBe(true);
     expect(notices.some((n) => n.includes("模型已"))).toBe(false);
+  });
+
+  it("(a12b) enriches the in-flight idle notice with sanitized child process info when inspectIdleProcess resolves", async () => {
+    const { store } = seedStore(0);
+    await seedWorktree(threadId);
+    await seedRepoCachePath();
+    runClaudeImpl = () => ({
+      pid: 77777,
+      events: (async function* () {
+        yield { type: "system_init", sessionId: "sess_inspect", raw: {} };
+        yield { type: "tool_use", toolName: "run_command", toolInput: { command: "git log" }, raw: {} };
+        await new Promise((r) => setTimeout(r, 300));
+      })(),
+      done: Promise.resolve({ exitCode: 1, sessionId: "sess_inspect" }),
+      kill: () => {},
+    });
+
+    const inspectedPids: number[] = [];
+    const { cardKitCalls, acked } = await runTurn(store, {
+      noIdleKill: true,
+      inspectIdleProcess: async (pid) => {
+        inspectedPids.push(pid);
+        return "git log · CPU 33%";
+      },
+    });
+
+    expect(acked).toEqual([threadId]);
+    expect(inspectedPids).toContain(77777);
+    const notices = cardKitCalls
+      .filter((c) => c.kind === "updateElement" && c.elementId === "footer_md")
+      .map((c) => JSON.stringify(c.payload));
+    expect(notices.some((n) => n.includes("run_command · git log · CPU 33%"))).toBe(true);
   });
 
   // Round-5 finding 8 / round-4 finding 8: the cards quote the silence figure as

@@ -53,6 +53,7 @@ import {
   retiredContractMigrationPath,
 } from "./agent/workspaceStore.js";
 import { ensureLocalBinOnPath, probeBackendReadiness } from "./agent/readiness.js";
+import { inspectActiveChildProcess } from "./agent/processInspect.js";
 import { runtimeRequirementsForBots } from "./runtimeRequirements.js";
 import { registerCrashGuard } from "./crashGuard.js";
 import { installLogRedaction, registerLogSecret } from "./logRedaction.js";
@@ -1055,6 +1056,7 @@ async function runV2Mode({
       cardKitClient,
       cotClient,
       postClient,
+      inspectIdleProcess: inspectActiveChildProcess,
       // v4 任务派单 root-type probe (docs/task-handle.md §15.4) — lazy channel
       // resolution, best-effort by the client's own contract, no config gate
       // (the probe only ever fires on quote-reply turns).

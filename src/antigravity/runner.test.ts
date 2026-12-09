@@ -1,3 +1,6 @@
+import { appendFile, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentStreamEvent, RunHandle, RunOptions } from "../agent/runner.js";
 import {
@@ -311,5 +314,98 @@ describe("Antigravity cold turns", () => {
     const handle = runner.run({ prompt: "hello", timeoutMs: 1_000 });
     await expect(Promise.all([collectEvents(handle.events), handle.done])).rejects.toThrow(/authentication failed/);
     expect(calls).toBe(1);
+  });
+
+  it("deduplicates repeated DONE states and releases earlier backgrounded tools when agent_response advances", () => {
+    const decoder = new AntigravityTurnDecoder();
+    const read = (value: unknown) => [...decoder.decodeLine(JSON.stringify(value))];
+
+    // Step 10: a daemonized run_command starts and never emits DONE.
+    expect(read({ event: "step_update", step_update: { step_index: 10, step_type: "tool", tool_name: "run_command", state: "ACTIVE" } }).map((e) => e.type)).toEqual(["tool_use"]);
+    // Step 11: a normal tool finishes and emits DONE twice — only one tool_result should fire.
+    expect(read({ event: "step_update", step_update: { step_index: 11, step_type: "tool", tool_name: "read_file", state: "DONE" } }).map((e) => e.type)).toEqual(["tool_use", "tool_result"]);
+    expect(read({ event: "step_update", step_update: { step_index: 11, step_type: "tool", tool_name: "read_file", state: "DONE" } })).toEqual([]);
+    // Step 12: planner resumes with agent_response -> earlier open step 10 is released cleanly.
+    expect(read({ event: "step_update", step_update: { step_index: 12, step_type: "agent_response", text_delta: "next" } }).map((e) => e.type)).toEqual(["tool_result", "raw"]);
+    expect(decoder.maxStepIndex).toBe(12);
+  });
+
+  it("tails transcript.jsonl sideband progress when stdout goes silent mid-turn", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "larkway-agy-runner-tail-"));
+    const transcriptFile = join(dir, "transcript.jsonl");
+    await writeFile(transcriptFile, "", "utf8");
+
+    try {
+      const decoder = new AntigravityTurnDecoder();
+      let releaseTail!: () => void;
+      const allowFinish = new Promise<void>((r) => { releaseTail = r; });
+
+      const runner = new AntigravityRunner({
+        authRetryDelaysMs: [],
+        transcriptTail: {
+          enabled: true,
+          silenceThresholdMs: 20,
+          pollIntervalMs: 15,
+          resolvePath: () => transcriptFile,
+        },
+        startAttempt: () => {
+          async function* gen(): AsyncGenerator<AgentStreamEvent> {
+            for (const ev of decoder.decodeLine(JSON.stringify({ event: "init", conversation_id: "conv-silent" }))) yield ev;
+            for (const ev of decoder.decodeLine(JSON.stringify({
+              event: "step_update",
+              step_update: { step_index: 10, step_type: "tool", tool_name: "run_command", state: "ACTIVE" },
+            }))) yield ev;
+            // Stdout goes silent here while the agent keeps appending to transcript.jsonl.
+            await allowFinish;
+            for (const ev of decoder.decodeLine(JSON.stringify({
+              event: "result",
+              result: { status: "SUCCESS", conversation_id: "conv-silent", response: "all done" },
+            }))) yield ev;
+          }
+          return {
+            decoder,
+            handle: {
+              events: gen(),
+              done: allowFinish.then(() => ({ exitCode: 0, sessionId: "conv-silent" })),
+              processExited: allowFinish,
+              kill: () => releaseTail(),
+            },
+          };
+        },
+      });
+
+      const handle = runner.run({ prompt: "run" });
+      const seen: AgentStreamEvent[] = [];
+      const consumer = (async () => {
+        for await (const ev of handle.events) {
+          seen.push(ev);
+          if (ev.type === "tool_use" && ev.toolName === "edit_file") {
+            releaseTail();
+          }
+        }
+      })();
+
+      // Append new steps after stdout went silent (> step_index 10).
+      await new Promise((r) => setTimeout(r, 35));
+      await appendFile(
+        transcriptFile,
+        [
+          JSON.stringify({ step_index: 12, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file", args: {} }] }),
+          JSON.stringify({ step_index: 13, type: "GENERIC", status: "DONE" }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      await consumer;
+      await handle.done;
+
+      // Step 10's backgrounded tool was released, edit_file was surfaced, and final answer arrived cleanly.
+      const toolUses = seen.filter((e) => e.type === "tool_use").map((e) => e.toolName);
+      expect(toolUses).toEqual(["run_command", "edit_file"]);
+      expect(seen.some((e) => e.type === "tool_result")).toBe(true);
+      expect(seen.find((e) => e.type === "answer_snapshot")).toMatchObject({ text: "all done" });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
