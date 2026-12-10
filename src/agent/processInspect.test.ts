@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { sanitizeCommandSummary, summarizeDescendantProcess } from "./processInspect.js";
+import {
+  isServerCommand,
+  reapDescendantBranch,
+  sanitizeCommandSummary,
+  summarizeDescendantBranches,
+  summarizeDescendantProcess,
+} from "./processInspect.js";
 
 describe("sanitizeCommandSummary", () => {
   it("extracts short safe labels for common build/dev/git commands without paths or secrets", () => {
@@ -44,5 +50,95 @@ describe("summarizeDescendantProcess", () => {
       "201   200  0.0 npm exec react-native start --port 3041",
     ].join("\n");
     expect(summarizeDescendantProcess(ps, 200)).toBe("react-native start");
+  });
+});
+
+describe("summarizeDescendantBranches & isServerCommand", () => {
+  it("groups descendants by direct child branch, aggregates max CPU, and marks server branches", () => {
+    const ps = [
+      "87415     1  0.1 /Users/dev/.local/bin/agy --model gemini",
+      "87421 87415  0.0 node /opt/pw/node_modules/@playwright/mcp/cli.js --headless",
+      "88007 87415  0.0 zsh -c find /opt /Users/dev -maxdepth 4 -name mysql | head -10",
+      "88011 88007  0.0 find /opt /Users/dev -maxdepth 4 -name mysql",
+      "88012 88007  0.0 head -10",
+      "89000 87415  0.0 zsh -c pnpm exec next dev -p 3030",
+      "89005 89000  0.0 node /repo/node_modules/.bin/next dev -p 3030",
+      "90000 87415  0.0 zsh -c ./gradlew assembleDebug",
+      "90005 90000 84.2 /opt/jdk/bin/java org.gradle.launcher.GradleMain assembleDebug",
+    ].join("\n");
+
+    const branches = summarizeDescendantBranches(ps, 87415);
+    expect(branches).toHaveLength(3);
+
+    const gradle = branches.find((b) => b.branchRootPid === 90000)!;
+    expect(gradle.maxBranchCpu).toBe(84.2);
+    expect(gradle.isServerProcess).toBe(false);
+    expect(gradle.pids).toEqual([90005, 90000]);
+
+    const findBranch = branches.find((b) => b.branchRootPid === 88007)!;
+    expect(findBranch.maxBranchCpu).toBe(0);
+    expect(findBranch.isServerProcess).toBe(false);
+    expect(findBranch.pids[findBranch.pids.length - 1]).toBe(88007);
+    expect(findBranch.pids.slice(0, 2).sort()).toEqual([88011, 88012]);
+
+    const nextBranch = branches.find((b) => b.branchRootPid === 89000)!;
+    expect(nextBranch.isServerProcess).toBe(true);
+    expect(isServerCommand("python3 -m http.server 8080")).toBe(true);
+    expect(isServerCommand("find /opt -name mysql")).toBe(false);
+  });
+});
+
+describe("reapDescendantBranch", () => {
+  it("signals leaves first with SIGTERM and escalates surviving PIDs to SIGKILL without touching rootPid", async () => {
+    const signals: Array<{ pid: number; sig: NodeJS.Signals }> = [];
+    let call = 0;
+    const result = await reapDescendantBranch(87415, 88007, {
+      graceMs: 1,
+      sleep: async () => {},
+      sendSignal: (pid, sig) => { signals.push({ pid, sig }); },
+      inspect: async () => {
+        call += 1;
+        if (call === 1) {
+          return [{ branchRootPid: 88007, label: "find", maxBranchCpu: 0, isServerProcess: false, pids: [88011, 88012, 88007] }];
+        }
+        // Only 88011 survived SIGTERM.
+        return [{ branchRootPid: 88007, label: "find", maxBranchCpu: 0, isServerProcess: false, pids: [88011] }];
+      },
+    });
+
+    expect(result).toEqual({
+      reaped: true,
+      signaledPids: [88011, 88012, 88007],
+      escalatedKillPids: [88011],
+    });
+    expect(signals).toEqual([
+      { pid: 88011, sig: "SIGTERM" },
+      { pid: 88012, sig: "SIGTERM" },
+      { pid: 88007, sig: "SIGTERM" },
+      { pid: 88011, sig: "SIGKILL" },
+    ]);
+    expect(signals.some((s) => s.pid === 87415)).toBe(false);
+  });
+
+  it("refuses to reap server branches, rootPid itself, or vanished branches (PID-reuse safety)", async () => {
+    const signals: Array<{ pid: number; sig: NodeJS.Signals }> = [];
+    const serverRes = await reapDescendantBranch(87415, 89000, {
+      graceMs: 0,
+      sleep: async () => {},
+      sendSignal: (pid, sig) => { signals.push({ pid, sig }); },
+      inspect: async () => [
+        { branchRootPid: 89000, label: "next dev", maxBranchCpu: 0, isServerProcess: true, pids: [89005, 89000] },
+      ],
+    });
+    expect(serverRes.reaped).toBe(false);
+
+    const selfRes = await reapDescendantBranch(87415, 87415, {
+      graceMs: 0,
+      sleep: async () => {},
+      sendSignal: (pid, sig) => { signals.push({ pid, sig }); },
+      inspect: async () => [],
+    });
+    expect(selfRes.reaped).toBe(false);
+    expect(signals).toHaveLength(0);
   });
 });

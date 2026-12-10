@@ -284,6 +284,7 @@ export type IdleNoticeOpts = {
   toolInFlight?: boolean;
   toolName?: string;
   processSummary?: string;
+  stallReason?: "server" | "stalled";
 };
 
 /** The answer card side of a turn: a CardKit or legacy card handle, or neither. */

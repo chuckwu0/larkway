@@ -20,16 +20,85 @@
 import { open, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { ANSWER_BEGIN_MARKER, ANSWER_END_MARKER } from "../agent/answerChannel.js";
 import type { AgentStreamEvent } from "../agent/runner.js";
 
 const CONVERSATION_ID_RE = /^[a-zA-Z0-9._-]+$/;
 const MAX_READ_BYTES_PER_POLL = 2 * 1024 * 1024;
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
+const MIN_SUBSTANTIVE_FINAL_CHARS = 40;
+
+const LEADING_PROVISIONAL_WAIT_RE =
+  /^(?:正在等待|等待.{0,30}(?:返回|完成|结果|结束|汇报|执行)|已(?:启动|发起|触发|派发).{0,30}(?:等待|后台)|waiting\s+for\b|awaiting\b|standing\s+by\b)/i;
+const TRAILING_PROVISIONAL_WAIT_RE =
+  /(?:正在等待.{0,28}(?:返回|完成|结果|结束)[。！!.…]?|请稍[候等][。！!.…]?|waiting\s+for\s+.{0,40}\s+to\s+(?:finish|complete|return)\.?)$/i;
+
+export interface PlannerResponseSnapshot {
+  stepIndex: number | undefined;
+  observedAtMs: number;
+  createdAtMs: number | undefined;
+  textLength: number;
+  hasToolCalls: boolean;
+  hasExplicitAnswerMarker: boolean;
+  looksProvisionalWait: boolean;
+  /** True when the planner wrote a completed, substantive, non-waiting answer with no tool calls. */
+  isSubstantiveFinal: boolean;
+}
+
+export interface ExitStallTranscriptSnapshot {
+  finalPlanner: PlannerResponseSnapshot | undefined;
+  lastActivityAtMs: number;
+  openTailTools: number;
+}
+
+export function classifyPlannerResponse(
+  entry: Record<string, unknown>,
+  observedAtMs = Date.now(),
+): PlannerResponseSnapshot {
+  const stepIndex = typeof entry.step_index === "number" ? entry.step_index : undefined;
+  const status = typeof entry.status === "string" ? entry.status : "";
+  const toolCalls = Array.isArray(entry.tool_calls) ? entry.tool_calls : [];
+  const hasToolCalls = toolCalls.length > 0;
+  const rawContent = typeof entry.content === "string" ? entry.content : "";
+  const trimmed = rawContent.trim();
+  const createdAtRaw = typeof entry.created_at === "string" ? Date.parse(entry.created_at) : Number.NaN;
+  const createdAtMs = Number.isFinite(createdAtRaw) ? createdAtRaw : undefined;
+
+  const beginIdx = trimmed.indexOf(ANSWER_BEGIN_MARKER);
+  const endIdx = beginIdx >= 0 ? trimmed.indexOf(ANSWER_END_MARKER, beginIdx + ANSWER_BEGIN_MARKER.length) : -1;
+  const hasExplicitAnswerMarker = beginIdx >= 0 && endIdx > beginIdx;
+
+  const head = trimmed.slice(0, 160);
+  const tail = trimmed.slice(-120);
+  const looksProvisionalWait =
+    !hasExplicitAnswerMarker &&
+    (LEADING_PROVISIONAL_WAIT_RE.test(head) ||
+      (trimmed.length < 240 && TRAILING_PROVISIONAL_WAIT_RE.test(tail)));
+
+  const isSubstantiveFinal =
+    status === "DONE" &&
+    !hasToolCalls &&
+    (hasExplicitAnswerMarker ||
+      (trimmed.length >= MIN_SUBSTANTIVE_FINAL_CHARS && !looksProvisionalWait));
+
+  return {
+    stepIndex,
+    observedAtMs,
+    createdAtMs,
+    textLength: trimmed.length,
+    hasToolCalls,
+    hasExplicitAnswerMarker,
+    looksProvisionalWait,
+    isSubstantiveFinal,
+  };
+}
 
 export interface TranscriptTailOptions {
   conversationId: string;
   homeDir?: string;
   resolvePath?: (conversationId: string) => Promise<string | undefined> | string | undefined;
+  /** Skip seeding byteOffset to current EOF (for brand-new conversations so step 0+ are read). */
+  skipSeed?: boolean;
   /** Highest `step_index` already observed on the primary stdout stream. */
   getStdoutWatermark?: () => number;
   /** Called before emitting a new planner step so earlier open stdout tools can settle. */
@@ -37,7 +106,10 @@ export interface TranscriptTailOptions {
   /** Returns true when stdout has been quiet long enough to engage sideband polling. */
   isStdoutSilent: () => boolean;
   onEvent: (event: AgentStreamEvent) => void;
+  /** Invoked at the end of every silent poll tick (even if no new bytes arrived). */
+  onPollTick?: () => void;
   pollIntervalMs?: number;
+  now?: () => number;
 }
 
 export async function resolveAntigravityTranscriptPath(
@@ -77,9 +149,21 @@ export class AntigravityTranscriptTailer {
   private timer: ReturnType<typeof setInterval> | undefined;
   private readonly emittedSteps = new Set<number>();
   private openTailTools = 0;
+  private maxTrackedStepIndex = -1;
+  private lastFinalPlannerResponse: PlannerResponseSnapshot | undefined;
+  private lastActivityAtMs = 0;
 
   constructor(opts: TranscriptTailOptions) {
     this.opts = opts;
+    if (opts.skipSeed) this.seeded = true;
+  }
+
+  getExitStallSnapshot(): ExitStallTranscriptSnapshot {
+    return {
+      finalPlanner: this.lastFinalPlannerResponse,
+      lastActivityAtMs: this.lastActivityAtMs,
+      openTailTools: this.openTailTools,
+    };
   }
 
   /**
@@ -175,6 +259,13 @@ export class AntigravityTranscriptTailer {
       return 0;
     } finally {
       this.polling = false;
+      if (!this.stopped) {
+        try {
+          this.opts.onPollTick?.();
+        } catch {
+          /* best-effort poll hook */
+        }
+      }
     }
   }
 
@@ -208,15 +299,31 @@ export class AntigravityTranscriptTailer {
     const entry = asObject(parsed);
     if (!entry) return 0;
 
+    const nowMs = this.opts.now?.() ?? Date.now();
     const stepIndex = typeof entry.step_index === "number" ? entry.step_index : undefined;
+    const type = typeof entry.type === "string" ? entry.type : "";
+
+    // Always track latest transcript state monotonically (even for steps already
+    // emitted on stdout) so ExitStallGuard can observe whether the turn's latest
+    // step is a completed final PLANNER_RESPONSE without re-emitting duplicate events.
+    if (stepIndex === undefined || stepIndex >= this.maxTrackedStepIndex) {
+      if (stepIndex !== undefined) this.maxTrackedStepIndex = stepIndex;
+      if (type === "PLANNER_RESPONSE") {
+        const snap = classifyPlannerResponse(entry, nowMs);
+        this.lastFinalPlannerResponse = snap.isSubstantiveFinal ? snap : undefined;
+      } else if (type === "GENERIC" || type === "SYSTEM_MESSAGE" || type === "USER_INPUT") {
+        this.lastFinalPlannerResponse = undefined;
+      }
+    }
+
     const watermark = this.opts.getStdoutWatermark?.() ?? -1;
     if (stepIndex !== undefined) {
       if (stepIndex <= watermark || this.emittedSteps.has(stepIndex)) return 0;
       this.emittedSteps.add(stepIndex);
     }
 
-    const type = typeof entry.type === "string" ? entry.type : "";
     if (type === "USER_INPUT") return 0;
+    this.lastActivityAtMs = nowMs;
 
     let emitted = 0;
 

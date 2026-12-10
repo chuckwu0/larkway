@@ -6169,6 +6169,44 @@ describe("BL-38: poison-session self-heal", () => {
     expect(notices.some((n) => n.includes("run_command · git log · CPU 33%"))).toBe(true);
   });
 
+  it("(a12c) surfaces exitStallGuard warn_server notices and appends reaped-orphan tail to final card", async () => {
+    const { store } = seedStore(0);
+    await seedWorktree(threadId);
+    await seedRepoCachePath();
+    runClaudeImpl = () => ({
+      pid: 77778,
+      events: (async function* () {
+        yield { type: "system_init", sessionId: "sess_reap", raw: {} };
+        yield {
+          type: "raw",
+          raw: { source: "antigravity_exit_stall_guard", action: "warn_server", label: "next dev", branchRootPid: 89000, silentSec: 200 },
+        };
+        yield {
+          type: "raw",
+          raw: { source: "antigravity_exit_stall_guard", action: "reaped", label: "find", branchRootPid: 88007, silentSec: 220 },
+        };
+        yield { type: "answer_snapshot", text: "完整核查结论", raw: {} };
+        yield { type: "result", stopReason: "SUCCESS", raw: {} };
+      })(),
+      done: Promise.resolve({ exitCode: 0, sessionId: "sess_reap" }),
+      kill: () => {},
+    });
+
+    const { cardKitCalls, acked } = await runTurn(store, { noIdleKill: true });
+    expect(acked).toEqual([threadId]);
+
+    const footerNotices = cardKitCalls
+      .filter((c) => c.kind === "updateElement" && c.elementId === "footer_md")
+      .map((c) => JSON.stringify(c.payload));
+    expect(footerNotices.some((n) => n.includes("回答已生成，但被未脱离的预览进程（next dev）拖住退出"))).toBe(true);
+
+    const finalUpdate = cardKitCalls.find((c) => c.kind === "updateCard");
+    expect(finalUpdate).toBeDefined();
+    const finalJson = JSON.stringify(finalUpdate!.payload);
+    expect(finalJson).toContain("完整核查结论");
+    expect(finalJson).toContain("已自动清理阻塞退出的挂起后台进程（find）");
+  });
+
   // Round-5 finding 8 / round-4 finding 8: the cards quote the silence figure as
   // "how long it was quiet", so it must describe the CURRENT stall. Without the
   // reset on recovery a turn that stalled, recovered, then stalled again reports the

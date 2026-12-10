@@ -92,7 +92,13 @@ export interface CardKitProgressHandle {
    */
   markIdleWaiting(
     silentMs: number,
-    opts?: { hasBubble?: boolean; toolInFlight?: boolean; toolName?: string; processSummary?: string },
+    opts?: {
+      hasBubble?: boolean;
+      toolInFlight?: boolean;
+      toolName?: string;
+      processSummary?: string;
+      stallReason?: "server" | "stalled";
+    },
   ): void;
   /** Silence ended — restore the normal progress status line. */
   clearIdleWaiting(): void;
@@ -205,6 +211,7 @@ function idleWaitingStatusText(
   toolInFlight: boolean,
   toolName?: string,
   processSummary?: string,
+  stallReason?: "server" | "stalled",
 ): string {
   // A running tool is silent BY CONSTRUCTION — a 20-minute build emits nothing
   // between its tool_use and tool_result. Saying "模型没有输出" there reads as a
@@ -212,12 +219,20 @@ function idleWaitingStatusText(
   // in-flight case gets its own honest wording — enriched with the current tool
   // name and sanitized active child process (if known) so operators can tell a
   // healthy build from a wedged command at a glance.
-  const toolParts = [toolName?.trim(), processSummary?.trim()].filter((s): s is string => Boolean(s));
-  const toolDetail = toolParts.length > 0 ? `（${toolParts.join(" · ")}）` : "";
-  const modelDetail = processSummary?.trim() ? `（后台进程：${processSummary.trim()}）` : "";
-  const base = toolInFlight
-    ? `🔧 工具已运行 ${formatSilence(silentMs)}${toolDetail},仍在等待返回...`
-    : `⏳ 模型已 ${formatSilence(silentMs)} 没有输出${modelDetail},仍在等待...`;
+  const trimmedProc = processSummary?.trim() ?? "";
+  let base: string;
+  if (stallReason === "server" && trimmedProc) {
+    base = `⚠️ 回答已生成，但被未脱离的预览进程（${trimmedProc}）拖住退出`;
+  } else if (stallReason === "stalled" && trimmedProc) {
+    base = `⚠️ 回答已生成，但被挂起的后台进程（${trimmedProc}）拖住退出`;
+  } else if (toolInFlight) {
+    const toolParts = [toolName?.trim(), trimmedProc].filter((s): s is string => Boolean(s));
+    const toolDetail = toolParts.length > 0 ? `（${toolParts.join(" · ")}）` : "";
+    base = `🔧 工具已运行 ${formatSilence(silentMs)}${toolDetail},仍在等待返回...`;
+  } else {
+    const modelDetail = trimmedProc ? `（后台进程：${trimmedProc}）` : "";
+    base = `⏳ 模型已 ${formatSilence(silentMs)} 没有输出${modelDetail},仍在等待...`;
+  }
   const tools = toolUseCount > 0 ? ` · 已用 ${toolUseCount} 个工具` : "";
   const stop = hasBubble ? "想停可点思考气泡的 ⏹ 或发 /stop" : "想停发 /stop";
   return `${base}${tools} · ${stop}`;
@@ -560,7 +575,13 @@ class LiveCardKitProgressHandle implements CardKitProgressHandle {
 
   markIdleWaiting(
     silentMs: number,
-    opts?: { hasBubble?: boolean; toolInFlight?: boolean; toolName?: string; processSummary?: string },
+    opts?: {
+      hasBubble?: boolean;
+      toolInFlight?: boolean;
+      toolName?: string;
+      processSummary?: string;
+      stallReason?: "server" | "stalled";
+    },
   ): void {
     if (this.closed) return;
     this.idleWaiting = true;
@@ -576,6 +597,7 @@ class LiveCardKitProgressHandle implements CardKitProgressHandle {
         opts?.toolInFlight === true,
         opts?.toolName,
         opts?.processSummary,
+        opts?.stallReason,
       ),
     );
   }

@@ -154,7 +154,9 @@ function csv(items: string[]): string {
 }
 
 function answerContract(backend: string): string {
-  if (backend === "antigravity") return "正常输出最终答案，bridge 使用 Antigravity 原生结果正文。";
+  if (backend === "antigravity") {
+    return "正常输出最终答案，bridge 使用 Antigravity 原生结果正文。结束回合前先停掉本轮不再需要的非 daemon 后台任务，避免拖住结果返回。";
+  }
   if (backend === "codex") {
     return `正常输出最终答案,bridge 使用 Codex 原生 final_answer 通道。旧版 runtime 可兼容独立行 ${ANSWER_BEGIN_MARKER} / ${ANSWER_END_MARKER} marker。`;
   }

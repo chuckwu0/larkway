@@ -125,18 +125,45 @@ interface PsRow {
   command: string;
 }
 
-const PASSIVE_HELPER_RE = /@playwright\/mcp|playwright-mcp|mcp-server|language_server/i;
+const PASSIVE_HELPER_RE = /@playwright\/mcp|playwright-mcp|mcp-server|language_server|esbuild\s+--service/i;
+const SERVER_PROCESS_RE =
+  /(?:^|[\s/])(?:next(?:\.js)?\s+dev|next-server|vite\b|metro\b|react-native\s+start|webpack-dev-server|http\.server|uvicorn\b|gunicorn\b|flask\s+run|rails\s+server|live-server|storybook\b)/i;
 
-/**
- * Pure parser for `ps -ax -o pid=,ppid=,pcpu=,command=`. Finds the most
- * informative active descendant of `rootPid` (preferring non-shell,
- * non-passive-helper workers with highest CPU, breaking ties by tree depth).
- */
-export function summarizeDescendantProcess(psOutput: string, rootPid: number): string | undefined {
-  if (!Number.isInteger(rootPid) || rootPid <= 0) return undefined;
+export interface DescendantProcessInfo {
+  pid: number;
+  ppid: number;
+  pcpu: number;
+  depth: number;
+  command: string;
+  summary: string;
+  isShell: boolean;
+  isPassiveHelper: boolean;
+  isServerProcess: boolean;
+  /** Direct child PID of `rootPid` owning this descendant branch. */
+  branchRootPid: number;
+}
+
+export interface DescendantBranchSummary {
+  branchRootPid: number;
+  /** Most informative non-shell leaf summary in this branch. */
+  label: string;
+  /** Maximum CPU% across all processes in this branch. */
+  maxBranchCpu: number;
+  /** True if ANY process in this branch is a dev/preview server. */
+  isServerProcess: boolean;
+  /** PIDs belonging to this branch ordered leaves-first (deepest first). */
+  pids: number[];
+}
+
+export function isServerCommand(command: string, summary?: string): boolean {
+  if (SERVER_PROCESS_RE.test(command)) return true;
+  if (summary && SERVER_PROCESS_RE.test(summary)) return true;
+  return false;
+}
+
+function parsePsRows(psOutput: string): { rows: PsRow[]; childrenByParent: Map<number, PsRow[]> } {
   const rows: PsRow[] = [];
   const childrenByParent = new Map<number, PsRow[]>();
-
   for (const rawLine of psOutput.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
@@ -153,12 +180,24 @@ export function summarizeDescendantProcess(psOutput: string, rootPid: number): s
     if (siblings) siblings.push(row);
     else childrenByParent.set(row.ppid, [row]);
   }
-  if (rows.length === 0) return undefined;
+  return { rows, childrenByParent };
+}
 
-  // BFS all descendants of rootPid with depth.
-  const descendants: Array<{ row: PsRow; depth: number }> = [];
+/**
+ * Pure BFS parser for `ps -ax -o pid=,ppid=,pcpu=,command=`. Returns all
+ * descendants of `rootPid` annotated with branch ownership, helper flags, and
+ * dev-server classification.
+ */
+export function listDescendantProcesses(psOutput: string, rootPid: number): DescendantProcessInfo[] {
+  if (!Number.isInteger(rootPid) || rootPid <= 0) return [];
+  const { rows, childrenByParent } = parsePsRows(psOutput);
+  if (rows.length === 0) return [];
+
+  const descendants: DescendantProcessInfo[] = [];
   const visited = new Set<number>([rootPid]);
-  const queue: Array<{ pid: number; depth: number }> = [{ pid: rootPid, depth: 0 }];
+  const queue: Array<{ pid: number; depth: number; branchRootPid: number }> = [
+    { pid: rootPid, depth: 0, branchRootPid: 0 },
+  ];
   while (queue.length > 0) {
     const cur = queue.shift()!;
     const kids = childrenByParent.get(cur.pid);
@@ -166,62 +205,234 @@ export function summarizeDescendantProcess(psOutput: string, rootPid: number): s
     for (const kid of kids) {
       if (visited.has(kid.pid)) continue;
       visited.add(kid.pid);
-      descendants.push({ row: kid, depth: cur.depth + 1 });
-      queue.push({ pid: kid.pid, depth: cur.depth + 1 });
-    }
-  }
-  if (descendants.length === 0) return undefined;
-
-  // Score candidates: prefer non-passive, non-shell workers; higher CPU; deeper leaf.
-  const scored = descendants
-    .map(({ row, depth }) => {
-      const summary = sanitizeCommandSummary(row.command);
-      if (!summary) return undefined;
+      const depth = cur.depth + 1;
+      const branchRootPid = depth === 1 ? kid.pid : cur.branchRootPid;
+      const summary = sanitizeCommandSummary(kid.command) ?? "";
       const firstWord = summary.split(" ")[0] ?? "";
       const isShell = SHELL_BINARIES.has(firstWord);
-      const isPassive = PASSIVE_HELPER_RE.test(row.command);
-      const score =
-        (isPassive ? -1000 : 0) +
-        (isShell ? -100 : 0) +
-        Math.round(row.pcpu * 10) +
-        depth * 2;
-      return { row, summary, score, isPassive };
-    })
-    .filter((item): item is NonNullable<typeof item> => item !== undefined);
+      const isPassiveHelper = PASSIVE_HELPER_RE.test(kid.command);
+      const isServerProcess = isServerCommand(kid.command, summary);
+      descendants.push({
+        pid: kid.pid,
+        ppid: kid.ppid,
+        pcpu: kid.pcpu,
+        depth,
+        command: kid.command,
+        summary,
+        isShell,
+        isPassiveHelper,
+        isServerProcess,
+        branchRootPid,
+      });
+      queue.push({ pid: kid.pid, depth, branchRootPid });
+    }
+  }
+  return descendants;
+}
 
-  if (scored.length === 0) return undefined;
-  // Ignore passive idle MCP helpers if they are the ONLY descendant.
-  const nonPassive = scored.filter((s) => !s.isPassive);
+/**
+ * Groups non-passive descendant processes by their direct child (`branchRootPid`)
+ * under `rootPid`, aggregating max branch CPU% and server classification so a
+ * 0%-CPU wrapper shell can never mask an active compiler or preview server.
+ */
+export function summarizeDescendantBranches(
+  psOutput: string,
+  rootPid: number,
+): DescendantBranchSummary[] {
+  const all = listDescendantProcesses(psOutput, rootPid);
+  if (all.length === 0) return [];
+
+  const byBranch = new Map<number, DescendantProcessInfo[]>();
+  for (const proc of all) {
+    const list = byBranch.get(proc.branchRootPid);
+    if (list) list.push(proc);
+    else byBranch.set(proc.branchRootPid, [proc]);
+  }
+
+  const branches: DescendantBranchSummary[] = [];
+  for (const [branchRootPid, procs] of byBranch) {
+    // Skip branches consisting exclusively of passive infrastructure helpers.
+    const nonPassive = procs.filter((p) => !p.isPassiveHelper && p.summary.length > 0);
+    if (nonPassive.length === 0) continue;
+
+    let maxBranchCpu = 0;
+    let isServerProcess = false;
+    for (const p of procs) {
+      if (p.pcpu > maxBranchCpu) maxBranchCpu = p.pcpu;
+      if (p.isServerProcess) isServerProcess = true;
+    }
+
+    const ranked = [...nonPassive].sort((a, b) => {
+      const scoreA = (a.isShell ? -100 : 0) + Math.round(a.pcpu * 10) + a.depth * 2;
+      const scoreB = (b.isShell ? -100 : 0) + Math.round(b.pcpu * 10) + b.depth * 2;
+      return scoreB - scoreA;
+    });
+    const label = ranked[0]!.summary;
+
+    const pids = [...procs]
+      .sort((a, b) => b.depth - a.depth || b.pid - a.pid)
+      .map((p) => p.pid);
+
+    branches.push({
+      branchRootPid,
+      label,
+      maxBranchCpu,
+      isServerProcess,
+      pids,
+    });
+  }
+
+  // Deterministic ordering: highest CPU first, then lowest branchRootPid.
+  branches.sort((a, b) => b.maxBranchCpu - a.maxBranchCpu || a.branchRootPid - b.branchRootPid);
+  return branches;
+}
+
+/**
+ * Pure parser for `ps -ax -o pid=,ppid=,pcpu=,command=`. Finds the most
+ * informative active descendant of `rootPid` (preferring non-shell,
+ * non-passive-helper workers with highest CPU, breaking ties by tree depth).
+ */
+export function summarizeDescendantProcess(psOutput: string, rootPid: number): string | undefined {
+  const all = listDescendantProcesses(psOutput, rootPid);
+  const nonPassive = all.filter((p) => !p.isPassiveHelper && p.summary.length > 0);
   if (nonPassive.length === 0) return undefined;
 
-  nonPassive.sort((a, b) => b.score - a.score);
+  nonPassive.sort((a, b) => {
+    const scoreA = (a.isShell ? -100 : 0) + Math.round(a.pcpu * 10) + a.depth * 2;
+    const scoreB = (b.isShell ? -100 : 0) + Math.round(b.pcpu * 10) + b.depth * 2;
+    return scoreB - scoreA;
+  });
   const best = nonPassive[0]!;
-  if (best.row.pcpu >= 1) {
-    return `${best.summary} · CPU ${Math.round(best.row.pcpu)}%`;
+  if (best.pcpu >= 1) {
+    return `${best.summary} · CPU ${Math.round(best.pcpu)}%`;
   }
   return best.summary;
 }
 
-/**
- * Best-effort POSIX child-process inspector invoked only when a turn has been
- * silent past the idle threshold. Bounded by a short timeout and never throws.
- */
-export function inspectActiveChildProcess(rootPid: number): Promise<string | undefined> {
-  if (process.platform === "win32" || !Number.isInteger(rootPid) || rootPid <= 0) {
-    return Promise.resolve(undefined);
-  }
+function runPsSnapshot(): Promise<string | undefined> {
+  if (process.platform === "win32") return Promise.resolve(undefined);
   return new Promise((resolve) => {
     execFile(
       "ps",
       ["-ax", "-o", "pid=,ppid=,pcpu=,command="],
       { timeout: 1_500, maxBuffer: 2 * 1024 * 1024 },
       (err, stdout) => {
-        if (err || !stdout) {
-          resolve(undefined);
-          return;
-        }
-        resolve(summarizeDescendantProcess(stdout, rootPid));
+        resolve(err || !stdout ? undefined : stdout);
       },
     );
   });
+}
+
+/**
+ * Best-effort POSIX child-process inspector invoked only when a turn has been
+ * silent past the idle threshold. Bounded by a short timeout and never throws.
+ */
+export async function inspectActiveChildProcess(rootPid: number): Promise<string | undefined> {
+  if (process.platform === "win32" || !Number.isInteger(rootPid) || rootPid <= 0) {
+    return undefined;
+  }
+  const stdout = await runPsSnapshot();
+  if (!stdout) return undefined;
+  return summarizeDescendantProcess(stdout, rootPid);
+}
+
+/**
+ * Best-effort POSIX branch inspector used by Antigravity's ExitStallGuard to
+ * evaluate orphan child branches under `rootPid`. Never throws.
+ */
+export async function inspectDescendantBranches(
+  rootPid: number,
+): Promise<DescendantBranchSummary[]> {
+  if (process.platform === "win32" || !Number.isInteger(rootPid) || rootPid <= 0) {
+    return [];
+  }
+  const stdout = await runPsSnapshot();
+  if (!stdout) return [];
+  return summarizeDescendantBranches(stdout, rootPid);
+}
+
+export interface ReapBranchDeps {
+  inspect?: (rootPid: number) => Promise<DescendantBranchSummary[]>;
+  sendSignal?: (pid: number, signal: NodeJS.Signals) => void;
+  sleep?: (ms: number) => Promise<void>;
+  graceMs?: number;
+}
+
+export interface ReapBranchResult {
+  reaped: boolean;
+  signaledPids: number[];
+  escalatedKillPids: number[];
+}
+
+function defaultSendSignal(pid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(pid, signal);
+  } catch {
+    /* ESRCH / EPERM — process already gone or unkillable */
+  }
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    t.unref?.();
+  });
+}
+
+/**
+ * Surgically terminates a single stalled child branch owned by `rootPid`
+ * without ever signalling `rootPid` itself. Re-verifies parent-child ownership
+ * right before SIGTERM and again before SIGKILL to prevent PID-reuse mistakes.
+ */
+export async function reapDescendantBranch(
+  rootPid: number,
+  targetBranchRootPid: number,
+  deps: ReapBranchDeps = {},
+): Promise<ReapBranchResult> {
+  if (
+    !Number.isInteger(rootPid) ||
+    rootPid <= 0 ||
+    !Number.isInteger(targetBranchRootPid) ||
+    targetBranchRootPid <= 0 ||
+    targetBranchRootPid === rootPid
+  ) {
+    return { reaped: false, signaledPids: [], escalatedKillPids: [] };
+  }
+
+  const inspect = deps.inspect ?? inspectDescendantBranches;
+  const sendSignal = deps.sendSignal ?? defaultSendSignal;
+  const sleep = deps.sleep ?? defaultSleep;
+  const graceMs = deps.graceMs ?? 2_000;
+
+  const before = await inspect(rootPid);
+  const target = before.find((b) => b.branchRootPid === targetBranchRootPid);
+  if (!target || target.isServerProcess || target.pids.length === 0) {
+    return { reaped: false, signaledPids: [], escalatedKillPids: [] };
+  }
+
+  const signaledPids = target.pids.filter((pid) => pid > 0 && pid !== rootPid);
+  for (const pid of signaledPids) {
+    sendSignal(pid, "SIGTERM");
+  }
+
+  if (graceMs > 0) await sleep(graceMs);
+
+  // Re-verify ownership before escalating to SIGKILL (guards against PID reuse).
+  const after = await inspect(rootPid);
+  const survivor = after.find((b) => b.branchRootPid === targetBranchRootPid);
+  const escalatedKillPids: number[] = [];
+  if (survivor && !survivor.isServerProcess) {
+    for (const pid of survivor.pids) {
+      if (pid > 0 && pid !== rootPid) {
+        sendSignal(pid, "SIGKILL");
+        escalatedKillPids.push(pid);
+      }
+    }
+  }
+
+  return {
+    reaped: signaledPids.length > 0,
+    signaledPids,
+    escalatedKillPids,
+  };
 }

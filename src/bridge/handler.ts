@@ -3035,6 +3035,8 @@ export class BridgeHandler {
         const userTextChars =
           parsed.text.length + queuedFollowups.reduce((n, f) => n + f.text.length, 0);
         let idleWatchdog: ReturnType<typeof setInterval> | undefined;
+        let exitStallWarning: { reason: "server" | "stalled"; label: string } | undefined;
+        const reapedStallLabels = new Set<string>();
         // Armed for EVERY response surface, not just CardKit: the idle judgment
         // (activity timestamps + toolsInFlight exemption) is surface-independent,
         // and the BL-38 evidence it feeds must be collected on every path.
@@ -3062,6 +3064,20 @@ export class BridgeHandler {
           const notifyIdleWaiting = (silentMs: number, toolExemptsKill: boolean): void => {
             const hasBubble = cotPublisher?.bubbleRef !== undefined;
             const toolName = toolExemptsKill ? lastToolName : undefined;
+            if (!toolExemptsKill && exitStallWarning) {
+              idleNoticeEpoch += 1;
+              try {
+                surface.markIdleWaiting(silentMs, {
+                  hasBubble,
+                  toolInFlight: false,
+                  processSummary: exitStallWarning.label,
+                  stallReason: exitStallWarning.reason,
+                });
+              } catch {
+                /* best-effort — never let the notice affect the turn */
+              }
+              return;
+            }
             const inspector = this.deps.inspectIdleProcess;
             const runnerPid = handle.pid;
             const epoch = ++idleNoticeEpoch;
@@ -3280,9 +3296,43 @@ export class BridgeHandler {
 
         try {
           for await (const ev of handle.events) {
+            if (
+              ev.type === "raw" &&
+              ev.raw !== null &&
+              typeof ev.raw === "object" &&
+              (ev.raw as Record<string, unknown>).source === "antigravity_exit_stall_guard"
+            ) {
+              const guardRaw = ev.raw as Record<string, unknown>;
+              const action = typeof guardRaw.action === "string" ? guardRaw.action : "";
+              const label = typeof guardRaw.label === "string" ? guardRaw.label.trim() : "";
+              if ((action === "warn_server" || action === "warn_stalled") && label) {
+                exitStallWarning = {
+                  reason: action === "warn_server" ? "server" : "stalled",
+                  label,
+                };
+                idleNoticeEpoch += 1;
+                try {
+                  surface.markIdleWaiting(Date.now() - lastActivityAt, {
+                    hasBubble: cotPublisher?.bubbleRef !== undefined,
+                    toolInFlight: false,
+                    processSummary: label,
+                    stallReason: exitStallWarning.reason,
+                  });
+                } catch {
+                  /* best-effort stall notice */
+                }
+                continue;
+              }
+              if (action === "reaped" && label) {
+                reapedStallLabels.add(label);
+                exitStallWarning = undefined;
+                continue;
+              }
+            }
             // PRB-9: any runner event = activity; resets the idle watchdog.
             // Measure the gap BEFORE resetting — this is the only place the real
             // silence of a recovered turn can still be read.
+            exitStallWarning = undefined;
             const silentBeforeThisEventMs = Date.now() - lastActivityAt;
             lastActivityAt = Date.now();
             // BL-48: the turn came back. Logged at warn because each of these
@@ -4235,9 +4285,15 @@ export class BridgeHandler {
           } catch (err) {
             console.warn("[bridge.handler] memory visibility tail failed (continuing):", err);
           }
+          const mechanicalTailLines = [...memoryVisibilityLines];
+          if (reapedStallLabels.size > 0 && success && !stoppedByUser) {
+            mechanicalTailLines.push(
+              `ℹ️ 已自动清理阻塞退出的挂起后台进程（${[...reapedStallLabels].join("、")}），本次答复完整无损。`,
+            );
+          }
           const cardBodyWithTail =
-            memoryVisibilityLines.length > 0
-              ? `${cardBody}\n\n${memoryVisibilityLines.join("\n")}`
+            mechanicalTailLines.length > 0
+              ? `${cardBody}\n\n${mechanicalTailLines.join("\n")}`
               : cardBody;
           // Adversarial-review fix (major): when the agent declares
           // content_blocks, BOTH final renderers ignore finalText for the
@@ -4250,11 +4306,11 @@ export class BridgeHandler {
           const contentBlocksWithTail =
             declaredContentBlocks &&
             declaredContentBlocks.length > 0 &&
-            memoryVisibilityLines.length > 0 &&
+            mechanicalTailLines.length > 0 &&
             declaredContentBlocks.length < 12
               ? [
                   ...declaredContentBlocks,
-                  { type: "markdown" as const, content: memoryVisibilityLines.join("\n") },
+                  { type: "markdown" as const, content: mechanicalTailLines.join("\n") },
                 ]
               : declaredContentBlocks;
 

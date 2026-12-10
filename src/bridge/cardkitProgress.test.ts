@@ -1107,4 +1107,37 @@ describe("CardKit finalize failure: the card left behind", () => {
     const cardJson = JSON.stringify(updateCall!.args[1]);
     expect(Buffer.byteLength(cardJson, "utf8")).toBeLessThanOrEqual(MAX_CARD_BYTES);
   });
+
+  it("renders post-answer exit-stall warnings cleanly for server and stalled background processes", async () => {
+    const { client, calls } = fakeCardKitClient();
+    const handle = await createCardKitProgressHandle({
+      cardKitClient: client,
+      replyToMessageId: "trigger_message",
+      replyInThread: true,
+      facts,
+      patchIntervalMs: 0,
+    });
+
+    handle.markIdleWaiting(240_000, {
+      hasBubble: true,
+      toolInFlight: false,
+      processSummary: "next dev",
+      stallReason: "server",
+    });
+    await handle.drain();
+    handle.markIdleWaiting(240_000, {
+      hasBubble: false,
+      toolInFlight: false,
+      processSummary: "find",
+      stallReason: "stalled",
+    });
+    await handle.drain();
+    await handle.close();
+
+    const footerUpdates = calls
+      .filter((c) => c.name === "updateElement" && c.args[1] === "footer_md")
+      .map((c) => JSON.stringify(c.args[2]));
+    expect(footerUpdates.some((s) => s.includes("回答已生成，但被未脱离的预览进程（next dev）拖住退出"))).toBe(true);
+    expect(footerUpdates.some((s) => s.includes("回答已生成，但被挂起的后台进程（find）拖住退出"))).toBe(true);
+  });
 });

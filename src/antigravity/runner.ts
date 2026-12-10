@@ -7,6 +7,10 @@ import {
   type AgentRunner, type AgentStreamEvent, type RunHandle, type RunOptions, type TurnUsage,
 } from "../agent/runner.js";
 import { AntigravityTranscriptTailer } from "./transcriptTail.js";
+import {
+  AntigravityExitStallGuard,
+  type ExitStallGuardConfig,
+} from "./exitStallGuard.js";
 
 const DEFAULT_AUTH_RETRY_DELAYS_MS = [1_000, 2_000] as const;
 const DEFAULT_TRANSCRIPT_SILENCE_MS = 30_000;
@@ -54,6 +58,7 @@ export interface AntigravityAttempt {
     readonly sessionId?: string;
     readonly assistantError?: string;
     readonly maxStepIndex?: number;
+    openToolCount?: () => number;
     releaseToolsBefore?: (stepIndex: number) => AgentStreamEvent[];
   };
 }
@@ -78,6 +83,8 @@ export interface AntigravityRunnerOptions {
   sleep?: (ms: number, signal: AbortSignal) => Promise<boolean>;
   /** Sideband `transcript.jsonl` tailer config for stdout-silent background-wakeup turns. */
   transcriptTail?: AntigravityTranscriptTailConfig;
+  /** Fail-closed guard for post-answer exit stalls caused by hung non-daemon children. */
+  exitStallGuard?: ExitStallGuardConfig;
 }
 
 export function antigravityArgs(opts: RunOptions): string[] {
@@ -159,6 +166,14 @@ export class AntigravityTurnDecoder {
   private invalidSession = false;
 
   constructor(private readonly expectedSessionId?: string) {}
+
+  openToolCount(): number {
+    let open = 0;
+    for (const idx of this.tools) {
+      if (!this.completedTools.has(idx)) open += 1;
+    }
+    return open;
+  }
 
   /**
    * Release any open stdout tool steps strictly older than `stepIndex` once the
@@ -315,11 +330,12 @@ export class AntigravityRunner implements AgentRunner {
           const tailEnabled = tailCfg?.enabled !== false;
           const tailSilenceMs = tailCfg?.silenceThresholdMs ?? DEFAULT_TRANSCRIPT_SILENCE_MS;
           const tailPollMs = tailCfg?.pollIntervalMs ?? DEFAULT_TRANSCRIPT_POLL_MS;
+          const exitStallGuard = new AntigravityExitStallGuard(this.options.exitStallGuard);
           let lastStdoutEventAt = Date.now();
           let activeTailer: AntigravityTranscriptTailer | undefined;
           let activeTailerConversationId: string | undefined;
 
-          const ensureTailer = (conversationId: string): void => {
+          const ensureTailer = (conversationId: string, skipSeed: boolean): void => {
             if (!tailEnabled || !conversationId || activeTailerConversationId === conversationId) return;
             activeTailer?.stop();
             activeTailerConversationId = conversationId;
@@ -327,6 +343,7 @@ export class AntigravityRunner implements AgentRunner {
               conversationId,
               homeDir: env.HOME,
               resolvePath: tailCfg?.resolvePath,
+              skipSeed,
               getStdoutWatermark: () => decoder.maxStepIndex ?? -1,
               onPlannerStep: (stepIndex) => {
                 const released = decoder.releaseToolsBefore?.(stepIndex) ?? [];
@@ -347,6 +364,27 @@ export class AntigravityRunner implements AgentRunner {
                   preProgressBuffer.push(tailEv);
                 }
               },
+              onPollTick: () => {
+                if (exitStallGuard.mode === "off") return;
+                const snap = tailer.getExitStallSnapshot();
+                const openTools = (decoder.openToolCount?.() ?? 0) + snap.openTailTools;
+                void exitStallGuard.check(
+                  {
+                    rootPid: handle.pid,
+                    toolsInFlight: openTools,
+                    lastStdoutEventAt,
+                    lastTranscriptActivityAt: snap.lastActivityAtMs,
+                    finalPlanner: snap.finalPlanner,
+                  },
+                  (notice) => {
+                    if (!streaming) return;
+                    events.push({
+                      type: "raw",
+                      raw: { source: "antigravity_exit_stall_guard", ...notice },
+                    });
+                  },
+                );
+              },
               pollIntervalMs: tailPollMs,
             });
             activeTailer = tailer;
@@ -355,13 +393,13 @@ export class AntigravityRunner implements AgentRunner {
             });
           };
 
-          if (opts.resumeSessionId) ensureTailer(opts.resumeSessionId);
+          if (opts.resumeSessionId) ensureTailer(opts.resumeSessionId, false);
 
           try {
             for await (const event of handle.events) {
               lastStdoutEventAt = Date.now();
               if (event.type === "system_init" && event.sessionId) {
-                ensureTailer(event.sessionId);
+                ensureTailer(event.sessionId, !opts.resumeSessionId);
               }
               if (isTurnProgressEvent(event)) {
                 sawTurnProgress = true;
@@ -375,6 +413,7 @@ export class AntigravityRunner implements AgentRunner {
               }
             }
           } finally {
+            exitStallGuard.stop();
             activeTailer?.stop();
             activeTailer = undefined;
           }

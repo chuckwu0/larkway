@@ -408,4 +408,106 @@ describe("Antigravity cold turns", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("reaps a stalled 0%-CPU orphan child branch after final PLANNER_RESPONSE DONE and unlocks the authoritative result", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agy-runner-stall-"));
+    const transcriptFile = join(dir, "transcript.jsonl");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await writeFile(
+        transcriptFile,
+        [
+          JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [{ name: "run_command", args: {} }] }),
+          JSON.stringify({ step_index: 2, type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task with task id: x/task-2" }),
+          JSON.stringify({
+            step_index: 3,
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            content:
+              "结论先行：全站结算已完成，用户反馈的两篇链接实为 0 元，已核实明细与规则，请按此更新客服口径后再同步用户。",
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      const decoder = new AntigravityTurnDecoder();
+      let releaseChild!: () => void;
+      const childExited = new Promise<void>((r) => { releaseChild = r; });
+      const reapedBranches: Array<{ root: number; branch: number }> = [];
+
+      const runner = new AntigravityRunner({
+        transcriptTail: {
+          enabled: true,
+          silenceThresholdMs: 10,
+          pollIntervalMs: 15,
+          resolvePath: () => transcriptFile,
+        },
+        exitStallGuard: {
+          mode: "auto",
+          graceMs: 15,
+          sampleIntervalMs: 10,
+          requiredLowCpuSamples: 2,
+          inspectBranches: async () => [
+            { branchRootPid: 88007, label: "find", maxBranchCpu: 0.0, isServerProcess: false, pids: [88011, 88007] },
+          ],
+          reapBranch: async (root, branch) => {
+            reapedBranches.push({ root, branch });
+            releaseChild();
+            return { reaped: true, signaledPids: [88011, 88007], escalatedKillPids: [] };
+          },
+        },
+        startAttempt: () => {
+          async function* gen(): AsyncGenerator<AgentStreamEvent> {
+            for (const ev of decoder.decodeLine(JSON.stringify({ event: "init", conversation_id: "conv-stall" }))) yield ev;
+            for (const ev of decoder.decodeLine(JSON.stringify({
+              event: "step_update",
+              step_update: { step_index: 1, step_type: "tool", tool_name: "run_command", state: "ACTIVE" },
+            }))) yield ev;
+            for (const ev of decoder.decodeLine(JSON.stringify({
+              event: "step_update",
+              step_update: { step_index: 3, step_type: "agent_response", state: "DONE" },
+            }))) yield ev;
+            // Stuck waiting for hung child branch 88007 to exit before emitting result.
+            await childExited;
+            for (const ev of decoder.decodeLine(JSON.stringify({
+              event: "result",
+              result: { status: "SUCCESS", conversation_id: "conv-stall", response: "最终权威结论" },
+            }))) yield ev;
+          }
+          return {
+            decoder,
+            handle: {
+              pid: 87415,
+              events: gen(),
+              done: childExited.then(() => ({ exitCode: 0, sessionId: "conv-stall" })),
+              processExited: childExited,
+              kill: () => releaseChild(),
+            },
+          };
+        },
+      });
+
+      const handle = runner.run({ prompt: "run" });
+      const seen = await collectEvents(handle.events);
+      const outcome = await handle.done;
+
+      expect(outcome).toEqual({ exitCode: 0, sessionId: "conv-stall" });
+      expect(reapedBranches).toEqual([{ root: 87415, branch: 88007 }]);
+      expect(
+        seen.some(
+          (e) =>
+            e.type === "raw" &&
+            typeof e.raw === "object" &&
+            e.raw !== null &&
+            (e.raw as Record<string, unknown>).source === "antigravity_exit_stall_guard" &&
+            (e.raw as Record<string, unknown>).action === "reaped" &&
+            (e.raw as Record<string, unknown>).label === "find",
+        ),
+      ).toBe(true);
+      expect(seen.find((e) => e.type === "answer_snapshot")).toMatchObject({ text: "最终权威结论" });
+    } finally {
+      warn.mockRestore();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
