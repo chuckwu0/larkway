@@ -102,7 +102,8 @@
 | v0.3.95 | v0.3.95 | patch / 已发布 | fix hostDisk and doctor statfs check to use ctx.larkwayDir with parent fallback |
 | v0.3.96 | v0.3.96 | patch / 已发布 | Antigravity transcript tailer on silent stdout + backgrounded tool release; sanitized active child process inspection on idle waiting cards |
 | v0.3.97 | v0.3.97 | patch / 已发布 | Antigravity ExitStallGuard: fail-closed 4-gate auto-reap for stalled 0%-CPU orphan children after final response, server-process protection, and turn-close contract hygiene |
-| v0.3.98 | v0.3.98 | 当前 patch / 已发布 | set non-interactive defaults (npm_config_yes=false, GIT_TERMINAL_PROMPT=0) in agent child env to prevent headless npx/git prompt hangs |
+| v0.3.98 | v0.3.98 | patch / 已发布 | set non-interactive defaults (npm_config_yes=false, GIT_TERMINAL_PROMPT=0) in agent child env to prevent headless npx/git prompt hangs |
+| v0.3.99 | v0.3.99 | 当前 patch / 已发布 | track active Antigravity subagent transcript growth as turn heartbeats so subagent runs do not trigger false model-silent notices |
 
 ## 使用原则
 
@@ -212,4 +213,5 @@ v0.3.95       = fix hostDisk and doctor statfs check to use ctx.larkwayDir with 
 v0.3.96       = Antigravity transcript tailer on silent stdout + backgrounded tool release; sanitized active child process inspection on idle waiting cards
 v0.3.97       = Antigravity ExitStallGuard: fail-closed 4-gate auto-reap for stalled 0%-CPU orphan children after final response, server-process protection, and turn-close contract hygiene
 v0.3.98       = set non-interactive defaults (npm_config_yes=false, GIT_TERMINAL_PROMPT=0) in agent child env to prevent headless npx/git prompt hangs
+v0.3.99       = track active Antigravity subagent transcript growth as turn heartbeats so subagent runs do not trigger false model-silent notices
 ```
