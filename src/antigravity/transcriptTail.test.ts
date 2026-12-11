@@ -3,7 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgentStreamEvent } from "../agent/runner.js";
-import { AntigravityTranscriptTailer, resolveAntigravityTranscriptPath } from "./transcriptTail.js";
+import {
+  AntigravityTranscriptTailer,
+  extractCreatedSubagentId,
+  resolveAntigravityTranscriptPath,
+} from "./transcriptTail.js";
 
 const tempDirs: string[] = [];
 
@@ -116,6 +120,73 @@ describe("AntigravityTranscriptTailer", () => {
     await appendFile(file, fullLine.slice(30), "utf8");
     expect(await tailer.pollOnce()).toBe(1);
     expect(events[0]).toMatchObject({ type: "tool_use", toolName: "edit_file" });
+    tailer.stop();
+  });
+
+  it("tracks spawned subagents even when created before stdout went silent, emitting heartbeats while subagent transcript grows", async () => {
+    expect(
+      extractCreatedSubagentId(
+        'Created At: 2026-12-11T18:59:01+08:00\nCreated the following subagent:\n{\n  "conversationId":  "7481f83b-62a4-49e3-ba3d-c83543648d87"\n}',
+      ),
+    ).toBe("7481f83b-62a4-49e3-ba3d-c83543648d87");
+    expect(extractCreatedSubagentId("unrelated tool output")).toBeUndefined();
+
+    const parentFile = await makeTempTranscript([
+      {
+        step_index: 5,
+        type: "GENERIC",
+        status: "DONE",
+        content:
+          'Created the following subagent:\n{\n  "conversationId": "sub-conv-1"\n}',
+      },
+      {
+        step_index: 6,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "正在等待子任务返回结果。",
+      },
+    ]);
+    const subFile = await makeTempTranscript([
+      { step_index: 0, type: "PLANNER_RESPONSE", status: "DONE", content: "working" },
+    ]);
+
+    let clock = 10_000;
+    const events: AgentStreamEvent[] = [];
+    const tailer = new AntigravityTranscriptTailer({
+      conversationId: "parent-conv",
+      skipSeed: true,
+      // Parent steps 5 & 6 were already seen on stdout before silence began.
+      getStdoutWatermark: () => 6,
+      resolvePath: (cid) => (cid === "parent-conv" ? parentFile : cid === "sub-conv-1" ? subFile : undefined),
+      isStdoutSilent: () => true,
+      onEvent: (ev) => events.push(ev),
+      now: () => clock,
+    });
+
+    // First silent poll discovers sub-conv-1 from step 5 and observes its initial activity.
+    expect(await tailer.pollOnce()).toBe(1);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      type: "raw",
+      raw: { source: "transcript_tail_subagent", subagentId: "sub-conv-1" },
+    });
+    expect(tailer.getExitStallSnapshot().lastActivityAtMs).toBe(10_000);
+
+    // Next poll with no growth emits nothing (real stalls are never masked).
+    clock = 20_000;
+    expect(await tailer.pollOnce()).toBe(0);
+    expect(tailer.getExitStallSnapshot().lastActivityAtMs).toBe(10_000);
+
+    // Subagent writes another step → heartbeat fires and advances lastActivityAtMs.
+    clock = 30_000;
+    await appendFile(
+      subFile,
+      JSON.stringify({ step_index: 1, type: "GENERIC", status: "DONE", content: "step 2" }) + "\n",
+      "utf8",
+    );
+    expect(await tailer.pollOnce()).toBe(1);
+    expect(events).toHaveLength(2);
+    expect(tailer.getExitStallSnapshot().lastActivityAtMs).toBe(30_000);
     tailer.stop();
   });
 });

@@ -27,6 +27,15 @@ const CONVERSATION_ID_RE = /^[a-zA-Z0-9._-]+$/;
 const MAX_READ_BYTES_PER_POLL = 2 * 1024 * 1024;
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
 const MIN_SUBSTANTIVE_FINAL_CHARS = 40;
+const MAX_TRACKED_SUBAGENTS = 12;
+const SUBAGENT_CREATED_RE =
+  /Created the following subagent:\s*\{[^}]*"conversationId"\s*:\s*"([a-zA-Z0-9._-]+)"/s;
+
+export function extractCreatedSubagentId(content: string): string | undefined {
+  const match = SUBAGENT_CREATED_RE.exec(content);
+  const id = match?.[1]?.trim();
+  return id && CONVERSATION_ID_RE.test(id) ? id : undefined;
+}
 
 const LEADING_PROVISIONAL_WAIT_RE =
   /^(?:正在等待|等待.{0,30}(?:返回|完成|结果|结束|汇报|执行)|已(?:启动|发起|触发|派发).{0,30}(?:等待|后台)|waiting\s+for\b|awaiting\b|standing\s+by\b)/i;
@@ -152,6 +161,10 @@ export class AntigravityTranscriptTailer {
   private maxTrackedStepIndex = -1;
   private lastFinalPlannerResponse: PlannerResponseSnapshot | undefined;
   private lastActivityAtMs = 0;
+  private readonly trackedSubagents = new Map<
+    string,
+    { filePath?: string; lastSize: number; lastMtimeMs: number }
+  >();
 
   constructor(opts: TranscriptTailOptions) {
     this.opts = opts;
@@ -227,31 +240,36 @@ export class AntigravityTranscriptTailer {
         this.byteOffset = 0;
         this.remainder = "";
       }
-      if (fileSize === this.byteOffset) return 0;
-
-      const bytesToRead = Math.min(fileSize - this.byteOffset, MAX_READ_BYTES_PER_POLL);
-      const buf = Buffer.allocUnsafe(bytesToRead);
-      const fh = await open(this.filePath, "r");
-      let bytesRead = 0;
-      try {
-        const res = await fh.read(buf, 0, bytesToRead, this.byteOffset);
-        bytesRead = res.bytesRead;
-      } finally {
-        await fh.close();
-      }
-      if (bytesRead <= 0) return 0;
-      this.byteOffset += bytesRead;
-
-      const text = this.remainder + buf.subarray(0, bytesRead).toString("utf8");
-      const lines = text.split("\n");
-      this.remainder = lines.pop() ?? "";
-
       let emitted = 0;
-      for (const rawLine of lines) {
-        if (this.stopped) break;
-        const line = rawLine.trim();
-        if (!line) continue;
-        emitted += this.processLine(line);
+      if (fileSize > this.byteOffset) {
+        const bytesToRead = Math.min(fileSize - this.byteOffset, MAX_READ_BYTES_PER_POLL);
+        const buf = Buffer.allocUnsafe(bytesToRead);
+        const fh = await open(this.filePath, "r");
+        let bytesRead = 0;
+        try {
+          const res = await fh.read(buf, 0, bytesToRead, this.byteOffset);
+          bytesRead = res.bytesRead;
+        } finally {
+          await fh.close();
+        }
+        if (bytesRead > 0) {
+          this.byteOffset += bytesRead;
+
+          const text = this.remainder + buf.subarray(0, bytesRead).toString("utf8");
+          const lines = text.split("\n");
+          this.remainder = lines.pop() ?? "";
+
+          for (const rawLine of lines) {
+            if (this.stopped) break;
+            const line = rawLine.trim();
+            if (!line) continue;
+            emitted += this.processLine(line);
+          }
+        }
+      }
+
+      if (!this.stopped && this.trackedSubagents.size > 0) {
+        emitted += await this.pollSubagents();
       }
       return emitted;
     } catch {
@@ -269,11 +287,55 @@ export class AntigravityTranscriptTailer {
     }
   }
 
-  private async resolveFilePath(): Promise<string | undefined> {
+  private async resolveFilePath(conversationId = this.opts.conversationId): Promise<string | undefined> {
     if (this.opts.resolvePath) {
-      return await this.opts.resolvePath(this.opts.conversationId);
+      return await this.opts.resolvePath(conversationId);
     }
-    return resolveAntigravityTranscriptPath(this.opts.conversationId, this.opts.homeDir);
+    return resolveAntigravityTranscriptPath(conversationId, this.opts.homeDir);
+  }
+
+  private trackSubagent(subagentId: string): void {
+    if (!subagentId || subagentId === this.opts.conversationId) return;
+    if (this.trackedSubagents.has(subagentId)) return;
+    if (this.trackedSubagents.size >= MAX_TRACKED_SUBAGENTS) {
+      const oldest = this.trackedSubagents.keys().next().value;
+      if (oldest !== undefined) this.trackedSubagents.delete(oldest);
+    }
+    this.trackedSubagents.set(subagentId, { lastSize: 0, lastMtimeMs: 0 });
+  }
+
+  private async pollSubagents(): Promise<number> {
+    let emitted = 0;
+    const nowMs = this.opts.now?.() ?? Date.now();
+    for (const [subagentId, sub] of this.trackedSubagents) {
+      if (this.stopped) break;
+      try {
+        if (!sub.filePath) {
+          const resolved = await this.resolveFilePath(subagentId);
+          if (!resolved) continue;
+          sub.filePath = resolved;
+        }
+        const info = await stat(sub.filePath);
+        if (!info.isFile()) continue;
+        if (info.size > sub.lastSize || info.mtimeMs > sub.lastMtimeMs) {
+          sub.lastSize = info.size;
+          sub.lastMtimeMs = info.mtimeMs;
+          this.lastActivityAtMs = nowMs;
+          this.opts.onEvent({
+            type: "raw",
+            raw: {
+              source: "transcript_tail_subagent",
+              subagentId,
+              bytes: info.size,
+            },
+          });
+          emitted += 1;
+        }
+      } catch {
+        /* best-effort subagent liveness check */
+      }
+    }
+    return emitted;
   }
 
   private releaseOpenTailTools(stepIndex: number | undefined): number {
@@ -313,6 +375,10 @@ export class AntigravityTranscriptTailer {
         this.lastFinalPlannerResponse = snap.isSubstantiveFinal ? snap : undefined;
       } else if (type === "GENERIC" || type === "SYSTEM_MESSAGE" || type === "USER_INPUT") {
         this.lastFinalPlannerResponse = undefined;
+        if (type === "GENERIC" && typeof entry.content === "string") {
+          const subagentId = extractCreatedSubagentId(entry.content);
+          if (subagentId) this.trackSubagent(subagentId);
+        }
       }
     }
 
