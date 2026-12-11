@@ -17,6 +17,7 @@
 
 import { spawn } from "node:child_process";
 import { spawnPiped } from "../platform/spawn.js";
+import { applyNonInteractiveDefaults } from "../agent/childEnv.js";
 import { resolveRunTimeoutMs } from "../agent/runTimeout.js";
 import { createInterface } from "node:readline";
 import { CodexSteering } from "./steering.js";
@@ -93,6 +94,7 @@ export function buildCodexEnv(
   larkCliConfigDir?: string,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
+  applyNonInteractiveDefaults(env);
   delete env["OPENAI_API_KEY"];
   delete env["ANTHROPIC_API_KEY"];
 

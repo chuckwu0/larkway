@@ -1,3 +1,18 @@
+/**
+ * Non-interactive defaults for headless agent subprocesses so package/VCS tools
+ * fail fast instead of hanging forever on TTY confirmation prompts (e.g.
+ * `npm exec` / `npx` "Ok to proceed? (y)" or `git` credential prompts).
+ * Preserves any explicit operator override already present in `env`.
+ */
+export function applyNonInteractiveDefaults(env: NodeJS.ProcessEnv): void {
+  if (env["npm_config_yes"] === undefined) {
+    env["npm_config_yes"] = "false";
+  }
+  if (env["GIT_TERMINAL_PROMPT"] === undefined) {
+    env["GIT_TERMINAL_PROMPT"] = "0";
+  }
+}
+
 /** Common per-bot environment before backend-specific authentication overrides. */
 export function buildAgentEnv(
   botGitIdentity?: { name: string; email: string },
@@ -5,6 +20,7 @@ export function buildAgentEnv(
   larkCliConfigDir?: string,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
+  applyNonInteractiveDefaults(env);
 
   // Point this bot's lark-cli at its private config dir.
   if (larkCliConfigDir !== undefined) {

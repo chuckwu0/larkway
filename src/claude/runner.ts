@@ -27,6 +27,7 @@ import {
   markPerfForEventType,
 } from "../agent/runner.js";
 import { AnswerChannelExtractor } from "../agent/answerChannel.js";
+import { applyNonInteractiveDefaults } from "../agent/childEnv.js";
 import { resolveRunTimeoutMs } from "../agent/runTimeout.js";
 
 // ---------------------------------------------------------------------------
@@ -91,6 +92,7 @@ function buildEnv(
   larkCliConfigDir?: string,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
+  applyNonInteractiveDefaults(env);
   delete env["ANTHROPIC_API_KEY"];
   for (const key of INHERITED_SESSION_ENV) delete env[key];
   for (const key of Object.keys(env)) {
