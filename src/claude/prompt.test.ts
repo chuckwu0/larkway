@@ -633,6 +633,31 @@ describe("mentions and quotes the parsed text drops", () => {
       expect(facts).not.toContain("raw_pointer");
     }
   });
+
+  it("main-chat quote-reply (parent_id = root_id, no omt_* thread_id) opens a topic and points at the quoted message", async () => {
+    const parsed = makeParsed({
+      threadId: "om_msg001",
+      messageId: "om_msg001",
+      text: "查一下原因",
+      raw: {
+        message_id: "om_msg001",
+        chat_id: "oc_test_chat",
+        chat_type: "group",
+        parent_id: "om_forwarded",
+        root_id: "om_forwarded",
+        thread_id: "om_forwarded",
+        mentions: [bot],
+        sender_id: "ou_test_sender",
+        content: JSON.stringify({ text: "查一下原因" }),
+        create_time: "1797218295625",
+      },
+    });
+    const full = await renderPrompt(makeInput({ parsed, isNewThread: true, botOpenId: "ou_test_bot", larkCliProfile: "test-profile" }));
+    const facts = between(full, "thread-context");
+    expect(facts).toContain("trigger_type:     top_level_message");
+    expect(facts).toContain("scene_type:       group_message_opens_topic");
+    expect(facts).toContain("quoted_message:   lark-cli api GET /open-apis/im/v1/messages/om_forwarded --profile test-profile --as bot");
+  });
 });
 
 describe("runtime warnings on continuation", () => {

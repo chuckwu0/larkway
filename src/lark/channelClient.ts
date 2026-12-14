@@ -732,6 +732,7 @@ export function channelMsgToLarkEvent(
   // (see the deliberate exclusion note above resolveThreadIdOf).
   const parent_id =
     (m?.["parent_id"] as string) ??
+    (m?.["reply_to"] as string) ??
     (msg as { replyToMessageId?: string }).replyToMessageId ??
     undefined;
 
@@ -1868,6 +1869,9 @@ export class ChannelClient {
                 root_id:
                   (m["root_id"] as string | undefined) ??
                   (isThreadReply ? recoveredThread ?? undefined : undefined),
+                parent_id:
+                  (m["parent_id"] as string | undefined) ??
+                  (m["reply_to"] as string | undefined),
                 sender_id: sid,
                 content: typeof m["content"] === "string" ? m["content"] : JSON.stringify({ text: "" }),
                 create_time: (m["create_time"] as string | undefined) ?? String(Date.now()),

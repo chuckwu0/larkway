@@ -6814,6 +6814,288 @@ describe("handleOne — v4 task-share root probe", () => {
     expect(prompt()).toContain("open_thread_id=omt_real");
     expect(prompt()).not.toContain("open_thread_id=om_root");
   });
+
+  it("main-chat quote-reply on an ordinary message (parent_id + root_id, no omt_*) opens a new topic on the user's message and resumes on in-topic follow-ups", async () => {
+    const prompts: string[] = [];
+    const resumes: Array<string | undefined> = [];
+    let turn = 0;
+    runClaudeImpl = (opts: unknown) => {
+      const o = opts as { prompt?: string; resumeSessionId?: string };
+      prompts.push(o.prompt ?? "");
+      resumes.push(o.resumeSessionId);
+      turn++;
+      return {
+        events: (async function* () {
+          yield { type: "system_init", sessionId: `sess_q_${turn}`, raw: {} };
+        })(),
+        done: Promise.resolve({ exitCode: 0, sessionId: `sess_q_${turn}` }),
+        kill: () => {},
+      };
+    };
+
+    const { renderer, startArgs } = makeCardRenderer();
+    const { store, puts } = makeSessionStore();
+    const sessions = new Map<string, Record<string, unknown>>();
+    const origPut = store.put.bind(store);
+    store.get = ((tid: string, bid?: string) => sessions.get(`${bid ?? ""}:${tid}`)) as typeof store.get;
+    store.put = (async (rec: Record<string, unknown>) => {
+      sessions.set(`${String(rec["botId"] ?? "")}:${String(rec["threadId"])}`, rec);
+      return origPut(rec as never);
+    }) as typeof store.put;
+
+    const quoteEvent = {
+      message_id: "om_quote_msg",
+      chat_id: "oc_chat",
+      chat_type: "group",
+      parent_id: "om_forwarded",
+      root_id: "om_forwarded",
+      thread_id: "om_forwarded",
+      sender_id: "ou_sender",
+      content: JSON.stringify({ text: "查一下原因" }),
+      create_time: "1797218295625",
+    };
+    const followupEvent = {
+      message_id: "om_topic_followup",
+      chat_id: "oc_chat",
+      chat_type: "group",
+      parent_id: "om_quote_msg",
+      root_id: "om_quote_msg",
+      thread_id: "omt_opened_topic",
+      sender_id: "ou_sender",
+      content: JSON.stringify({ text: "顺便看一下 iOS 端" }),
+      create_time: "1797218395625",
+    };
+
+    let releaseFollowup!: () => void;
+    const followupGate = new Promise<void>((r) => { releaseFollowup = r; });
+    const handled: string[] = [];
+    const client = {
+      async *events() {
+        yield quoteEvent;
+        await followupGate;
+        yield followupEvent;
+      },
+      markHandled(id: string) {
+        handled.push(id);
+        if (id === "om_quote_msg") releaseFollowup();
+      },
+      markUnhandled() {},
+      acknowledgeMessage() {},
+    };
+
+    await seedRepoCachePath();
+    const { lookup } = makeLookup({ msgType: "merge_forward", content: JSON.stringify({}) });
+    const handler = new BridgeHandler({
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      client: client as any,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      cardRenderer: renderer as any,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      sessionStore: store as any,
+      conventions: makeConventions(),
+      botConfig: { id: "frontend", name: "Frontend", turn_taking_limit: 10, backend: "claude" },
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      messageLookup: lookup as any,
+    });
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+
+    // Turn 1: opens a Feishu topic anchored on the quote-reply message itself (NOT om_forwarded)
+    expect(startArgs[0]).toMatchObject({ messageId: "om_quote_msg", replyInThread: true });
+    expect((puts[0] as { threadId?: string } | undefined)?.threadId).toBe("om_quote_msg");
+    expect((puts[0] as { rootText?: string } | undefined)?.rootText).toBe("查一下原因");
+    expect(prompts[0]).toContain("quoted_message:   lark-cli api GET /open-apis/im/v1/messages/om_forwarded");
+    expect(prompts[0]).toContain("scene_type:       group_message_opens_topic");
+    expect(resumes[0]).toBeUndefined();
+
+    // Turn 2: follow-up inside the newly opened topic (root_id = om_quote_msg, thread_id = omt_*)
+    // stays inline in that topic and resumes Turn 1's session!
+    expect(startArgs[1]).toMatchObject({ messageId: "om_topic_followup", replyInThread: false });
+    expect(resumes[1]).toBe("sess_q_1");
+    expect(handled).toEqual(["om_quote_msg", "om_topic_followup"]);
+  });
+
+  it("main-chat quote-reply serializes in-topic follow-ups arriving while turn 1 is still running and honours in-topic /stop", async () => {
+    let killed = false;
+    let resolveTurn1!: () => void;
+    let turn1Started!: () => void;
+    const turn1Running = new Promise<void>((r) => { turn1Started = r; });
+    const turn1Done = new Promise<void>((r) => { resolveTurn1 = r; });
+    const activeOrder: string[] = [];
+
+    runClaudeImpl = (opts: unknown) => {
+      const prompt = (opts as { prompt?: string }).prompt ?? "";
+      const isFirst = prompt.includes("查一下原因");
+      return {
+        events: (async function* () {
+          yield { type: "system_init", sessionId: "sess_live_q", raw: {} };
+          if (isFirst) {
+            activeOrder.push("turn1:start");
+            turn1Started();
+            await turn1Done;
+            activeOrder.push("turn1:end");
+          } else {
+            activeOrder.push("turn2:start");
+          }
+        })(),
+        done: (async () => {
+          if (isFirst) await turn1Done;
+          return { exitCode: killed ? 143 : 0, sessionId: "sess_live_q" };
+        })(),
+        kill: () => {
+          killed = true;
+          resolveTurn1();
+        },
+      };
+    };
+
+    const { renderer } = makeCardRenderer();
+    const { store } = makeSessionStore();
+    const quoteEvent = {
+      message_id: "om_quote_stop",
+      chat_id: "oc_chat",
+      chat_type: "group",
+      parent_id: "om_forwarded",
+      root_id: "om_forwarded",
+      thread_id: "om_forwarded",
+      sender_id: "ou_sender",
+      content: JSON.stringify({ text: "查一下原因" }),
+      create_time: "1797218295625",
+    };
+    const inTopicStop = {
+      message_id: "om_stop_cmd",
+      chat_id: "oc_chat",
+      chat_type: "group",
+      parent_id: "om_quote_stop",
+      root_id: "om_quote_stop",
+      thread_id: "omt_opened_stop",
+      sender_id: "ou_sender",
+      content: JSON.stringify({ text: "/stop" }),
+      create_time: "1797218299000",
+    };
+
+    const client = {
+      async *events() {
+        yield quoteEvent;
+        await turn1Running;
+        yield inTopicStop;
+      },
+      markHandled() {},
+      markUnhandled() {},
+      acknowledgeMessage() {},
+    };
+
+    await seedRepoCachePath();
+    const { lookup } = makeLookup({ msgType: "merge_forward", content: JSON.stringify({}) });
+    const handler = new BridgeHandler({
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      client: client as any,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      cardRenderer: renderer as any,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      sessionStore: store as any,
+      conventions: makeConventions(),
+      botConfig: { id: "frontend", name: "Frontend", turn_taking_limit: 10, backend: "claude" },
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      messageLookup: lookup as any,
+    });
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+
+    expect(killed).toBe(true);
+    expect(activeOrder).toEqual(["turn1:start", "turn1:end"]);
+  });
+
+  it("main-chat quote-reply serializes an in-topic follow-up arriving while turn 1 is still running (no concurrent same-session run)", async () => {
+    let resolveTurn1!: () => void;
+    let turn1Started!: () => void;
+    const turn1Running = new Promise<void>((r) => { turn1Started = r; });
+    const turn1Done = new Promise<void>((r) => { resolveTurn1 = r; });
+    const eventsOrder: string[] = [];
+
+    runClaudeImpl = (opts: unknown) => {
+      const prompt = (opts as { prompt?: string }).prompt ?? "";
+      const isFirst = prompt.includes("查一下原因");
+      return {
+        events: (async function* () {
+          yield { type: "system_init", sessionId: "sess_serial_q", raw: {} };
+          if (isFirst) {
+            eventsOrder.push("turn1:start");
+            turn1Started();
+            await turn1Done;
+            eventsOrder.push("turn1:end");
+          } else {
+            eventsOrder.push("turn2:start");
+          }
+        })(),
+        done: (async () => {
+          if (isFirst) await turn1Done;
+          return { exitCode: 0, sessionId: "sess_serial_q" };
+        })(),
+        kill: () => {},
+      };
+    };
+
+    const { renderer } = makeCardRenderer();
+    const { store } = makeSessionStore();
+    const quoteEvent = {
+      message_id: "om_quote_serial",
+      chat_id: "oc_chat",
+      chat_type: "group",
+      parent_id: "om_forwarded",
+      root_id: "om_forwarded",
+      thread_id: "om_forwarded",
+      sender_id: "ou_sender",
+      content: JSON.stringify({ text: "查一下原因" }),
+      create_time: "1797218295625",
+    };
+    const inTopicFollowup = {
+      message_id: "om_followup_while_running",
+      chat_id: "oc_chat",
+      chat_type: "group",
+      parent_id: "om_quote_serial",
+      root_id: "om_quote_serial",
+      thread_id: "omt_opened_serial",
+      sender_id: "ou_sender",
+      content: JSON.stringify({ text: "再补一条信息" }),
+      create_time: "1797218299000",
+    };
+
+    const client = {
+      async *events() {
+        yield quoteEvent;
+        await turn1Running;
+        yield inTopicFollowup;
+        // Give the event loop a chance to wrongly launch turn2 concurrently if
+        // queue serialization were missing, then release turn1.
+        await new Promise((r) => setTimeout(r, 30));
+        expect(eventsOrder).toEqual(["turn1:start"]);
+        resolveTurn1();
+      },
+      markHandled() {},
+      markUnhandled() {},
+      acknowledgeMessage() {},
+    };
+
+    await seedRepoCachePath();
+    const { lookup } = makeLookup({ msgType: "merge_forward", content: JSON.stringify({}) });
+    const handler = new BridgeHandler({
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      client: client as any,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      cardRenderer: renderer as any,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      sessionStore: store as any,
+      conventions: makeConventions(),
+      botConfig: { id: "frontend", name: "Frontend", turn_taking_limit: 10, backend: "claude" },
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      messageLookup: lookup as any,
+    });
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+
+    expect(eventsOrder).toEqual(["turn1:start", "turn1:end", "turn2:start"]);
+  });
 });
 
 // ---------------------------------------------------------------------------

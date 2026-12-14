@@ -1,4 +1,4 @@
-import type { ParsedMessage } from "../lark/message.js";
+import { isMainChatQuoteReply, type ParsedMessage } from "../lark/message.js";
 
 export interface TriggerFacts {
   triggerType: "top_level_message" | "topic_continuation" | "card_action";
@@ -80,14 +80,18 @@ export function mentionedOthers(parsed: ParsedMessage, selfOpenId?: string): Men
 }
 
 /**
- * The message a reply quotes when that is not the topic root: an in-topic
- * quote-reply to one specific earlier message (a live quote-reply push may
- * omit `root_id` altogether). The parsed text never shows the quoted content.
+ * The message a reply quotes when that is not the topic root: either a
+ * main-chat quote-reply (which opens a new topic on the user's message rather
+ * than belonging to the quoted message's chain) or an in-topic quote-reply to
+ * one specific earlier message (a live quote-reply push may omit `root_id`
+ * altogether). The parsed text never shows the quoted content.
  */
 export function quotedMessageId(parsed: ParsedMessage): string | undefined {
   const raw = parsed.raw as Record<string, unknown>;
   const parentId = stringField(raw["parent_id"]);
-  if (!parentId || parentId === stringField(raw["root_id"]) || parentId === parsed.threadId) return undefined;
+  if (!parentId) return undefined;
+  if (isMainChatQuoteReply(parsed.raw)) return parentId;
+  if (parentId === stringField(raw["root_id"]) || parentId === parsed.threadId) return undefined;
   return parentId;
 }
 
@@ -113,10 +117,11 @@ export function deriveTriggerFacts(
   const feishuRootId = stringField(raw["root_id"]);
   const feishuThreadId = stringField(raw["thread_id"]);
   const chatType = stringField(raw["chat_type"]) ?? "unknown";
+  const mainChatQuote = isMainChatQuoteReply(parsed.raw);
   const triggerType =
     raw["larkway_trigger_type"] === "card_action"
       ? "card_action"
-      : feishuRootId || !isNewThread
+      : (feishuRootId && !mainChatQuote) || !isNewThread
         ? "topic_continuation"
         : "top_level_message";
   const profileFlag = larkCliProfile ? ` --profile ${larkCliProfile}` : "";

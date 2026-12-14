@@ -396,7 +396,7 @@ describe("isStopCommand (BL-42 /stop)", () => {
 // 批F (F1) — deriveSessionKey / isSyntheticSessionKey
 // ---------------------------------------------------------------------------
 
-import { deriveSessionKey, isSyntheticSessionKey } from "./message.js";
+import { deriveSessionKey, isMainChatQuoteReply, isSyntheticSessionKey } from "./message.js";
 
 describe("deriveSessionKey (批F F1 sticky p2p sessions)", () => {
   const base = {
@@ -456,5 +456,54 @@ describe("isSyntheticSessionKey", () => {
     expect(isSyntheticSessionKey("p2p-oc_chat1")).toBe(true);
     expect(isSyntheticSessionKey("om_msg1")).toBe(false);
     expect(isSyntheticSessionKey("omt_topic1")).toBe(false);
+  });
+});
+
+describe("isMainChatQuoteReply & main-chat quote-reply session keying", () => {
+  const base = {
+    message_id: "om_quote",
+    chat_id: "oc_group1",
+    chat_type: "group",
+    sender_id: "ou_sender",
+    content: JSON.stringify({ text: "查一下原因" }),
+    create_time: "1797218295625",
+  };
+
+  it("treats a main-chat quote-reply (parent_id + root_id, no omt_* thread_id) as a new per-message session", () => {
+    const ev = { ...base, parent_id: "om_fwd", root_id: "om_fwd", thread_id: "om_fwd" };
+    expect(isMainChatQuoteReply(ev)).toBe(true);
+    expect(deriveSessionKey(ev)).toBe("om_quote");
+    expect(parseMessage(ev).threadId).toBe("om_quote");
+  });
+
+  it("treats a live quote-reply without root_id (parent_id only) as a main-chat quote-reply", () => {
+    const ev = { ...base, parent_id: "om_fwd" };
+    expect(isMainChatQuoteReply(ev)).toBe(true);
+    expect(deriveSessionKey(ev)).toBe("om_quote");
+    expect(parseMessage(ev).threadId).toBe("om_quote");
+  });
+
+  it("keeps an in-topic quote-reply (omt_* thread_id) on root_id", () => {
+    const ev = { ...base, parent_id: "om_earlier", root_id: "om_topic_root", thread_id: "omt_real123" };
+    expect(isMainChatQuoteReply(ev)).toBe(false);
+    expect(deriveSessionKey(ev)).toBe("om_topic_root");
+    expect(parseMessage(ev).threadId).toBe("om_topic_root");
+  });
+
+  it("never misclassifies synthetic triggers or root_id-only continuations without parent_id", () => {
+    const rootOnly: LarkMessageEvent = { ...base, root_id: "om_root" };
+    const synthetic: LarkMessageEvent = {
+      ...base,
+      parent_id: "om_card",
+      root_id: "om_root",
+      larkway_trigger_type: "card_action",
+    };
+    expect(isMainChatQuoteReply(rootOnly)).toBe(false);
+    expect(isMainChatQuoteReply(synthetic)).toBe(false);
+  });
+
+  it("keeps p2p main-chat quote-replies non-sticky even when root_id is present", () => {
+    const ev = { ...base, chat_type: "p2p", parent_id: "om_quoted", root_id: "om_quoted", thread_id: "om_quoted" };
+    expect(deriveSessionKey(ev, { p2pStickySession: true })).toBe("om_quote");
   });
 });

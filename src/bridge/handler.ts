@@ -26,6 +26,7 @@ import type { CardRenderer } from "../lark/card.js";
 import type { SessionStore } from "../claude/sessionStore.js";
 import {
   deriveSessionKey,
+  isMainChatQuoteReply,
   isStopCommand,
   isSyntheticSessionKey,
   parseMessage,
@@ -896,14 +897,21 @@ export class BridgeHandler {
 
     const routing = new Map<string, Promise<void>>();
     const stopEpoch = new Map<string, number>();
-    const enqueue = (event: import("../lark/transport.js").LarkMessageEvent, key: string, keyOpts: SessionKeyOptions): void => {
+    const enqueue = (
+      event: import("../lark/transport.js").LarkMessageEvent,
+      key: string,
+      keyOpts: SessionKeyOptions,
+      extraQueueKey?: string,
+    ): void => {
       let pendingList = pendingByKey.get(key);
       if (pendingList == null) {
         pendingList = [];
         pendingByKey.set(key, pendingList);
       }
       pendingList.push(event);
-      const prev = threadQueues.get(key) ?? Promise.resolve();
+      const prevPrimary = threadQueues.get(key) ?? Promise.resolve();
+      const prevExtra = extraQueueKey ? threadQueues.get(extraQueueKey) : undefined;
+      const prev = prevExtra ? Promise.all([prevPrimary, prevExtra]).then(() => undefined) : prevPrimary;
       const next = prev
         .then(() => acquire())
         .then(() => {
@@ -928,6 +936,7 @@ export class BridgeHandler {
         .finally(() => {
           release();
           if (threadQueues.get(key) === next) threadQueues.delete(key);
+          if (extraQueueKey && threadQueues.get(extraQueueKey) === next) threadQueues.delete(extraQueueKey);
           if ((pendingByKey.get(key)?.length ?? 0) === 0) pendingByKey.delete(key);
           this.inFlightTurns.delete(next);
         });
@@ -935,6 +944,7 @@ export class BridgeHandler {
       // whenAllTurnsSettled() can await it.
       this.inFlightTurns.add(next);
       threadQueues.set(key, next);
+      if (extraQueueKey) threadQueues.set(extraQueueKey, next);
     };
 
     for await (const event of this.deps.client.events()) {
@@ -960,12 +970,19 @@ export class BridgeHandler {
         p2pStickySession: this.deps.botConfig?.p2pStickySession === true,
       };
       const sessionKey = deriveSessionKey(event, keyOpts);
+      const mainChatQuote = isMainChatQuoteReply(event);
       const key =
         (typeof event.root_id === "string" && event.root_id)
           ? event.root_id
           : (typeof event.parent_id === "string" && event.parent_id)
             ? event.parent_id
             : sessionKey;
+      // A main-chat quote-reply starts queued under the quoted root (`key`) so
+      // a `todo` task-card hit stays serialized with the card's topic, AND also
+      // reserves its own `sessionKey` (message_id) so follow-ups arriving inside
+      // the newly opened topic while turn 1 is still running strictly wait for
+      // turn 1 instead of racing on the same session.
+      const extraQueueKey = mainChatQuote && sessionKey !== key ? sessionKey : undefined;
       // BL-42 /stop: a bare "/stop" is a channel-level control command (the
       // Feishu COT card's ⏹ button auto-sends `@bot /stop`), NOT a prompt for
       // the agent. Handled here, out of band: kill the in-flight turn on this
@@ -1020,10 +1037,10 @@ export class BridgeHandler {
         const consumed = await this.deliverToActiveTurn(event, sessionKey);
         if (consumed) return;
         if (epoch !== (stopEpoch.get(key) ?? 0)) { this.deps.client.markHandled?.(event.message_id); return; }
-        if (threadQueues.has(key)) {
+        if (threadQueues.has(key) || (extraQueueKey !== undefined && threadQueues.has(extraQueueKey))) {
           void this.deps.client.addProcessingReaction?.(event.message_id).catch((err: unknown) => console.warn("[bridge.handler] input reaction failed:", err));
         }
-        enqueue(event, key, keyOpts);
+        enqueue(event, key, keyOpts, extraQueueKey);
       }).catch(async (err: unknown) => {
         console.error("[bridge.handler] input routing failed; held for reconciliation:", err);
         // Fail closed: a durable send might already have happened.
@@ -1141,6 +1158,7 @@ export class BridgeHandler {
     // next gap-fill window can re-dispatch it. messageId comes straight off the
     // raw event (== parsed.messageId) so it's available even before parsing.
     const settleMessageId = event.message_id;
+    let stopKey = queueKey;
     let settled = false;
     // Set once a runner returns a terminal result (handle.done resolved), not
     // proof of process death. A failure AFTER this point (render/teardown blips)
@@ -1293,6 +1311,7 @@ export class BridgeHandler {
     // Task-share lookup supplies source facts only. Recognition must not claim
     // work on the agent's behalf; explicit state declarations retain that API.
 
+    const mainChatQuote = isMainChatQuoteReply(parsed.raw);
     {
       const realTopic = realTopicThreadId(parsed.raw.thread_id);
       const rootCandidate =
@@ -1320,6 +1339,10 @@ export class BridgeHandler {
         }
       }
     }
+    // For a non-todo main-chat quote-reply, the topic opens on `messageId`
+    // (`threadId = messageId`), so an in-topic `/stop` arrives with
+    // `root_id = messageId` (run()'s key = messageId, not the quoted root).
+    stopKey = queueKey ? (mainChatQuote && !taskCardAnchorId ? threadId : queueKey) : undefined;
     // v3.3 adversarial review round 2 (docs/task-handle.md §13.4): capture
     // THIS turn's own receipt timestamp NOW, at turn start — not by re-
     // reading `this.threadReceivedAt` later at writeback/finalize time. A
@@ -1449,12 +1472,13 @@ export class BridgeHandler {
       (modelFirstMode === "continuation" &&
         typeof parsed.raw.root_id === "string" &&
         parsed.raw.root_id.length > 0 &&
+        !mainChatQuote &&
         !taskCardAnchorId &&
         this.deps.sessionStore.get(threadId, botId) !== undefined);
     if (modelFirst) turnPerf.preRunner.modelFirst = true;
 
     const triggerType =
-      typeof parsed.raw.root_id === "string" && parsed.raw.root_id
+      typeof parsed.raw.root_id === "string" && parsed.raw.root_id && !mainChatQuote
         ? "thread_reply"
         : "mention";
     await recordEvent({
@@ -1613,9 +1637,13 @@ export class BridgeHandler {
     }
 
     // Step 3: create "thinking" card — get handle.
-    // Top-level @bot (no root_id): pass --reply-in-thread to open a Feishu topic
-    // anchored on the user's message. Thread-replies pass false.
-    const isTopLevel = !(typeof parsed.raw.root_id === "string" && parsed.raw.root_id);
+    // Top-level @bot (no root_id) and main-chat quote-replies (parent_id set,
+    // no omt_* topic yet, not retargeted onto a todo card): pass
+    // reply_in_thread=true to open a Feishu topic anchored on the user's
+    // message. In-topic replies pass false.
+    const isTopLevel =
+      !(typeof parsed.raw.root_id === "string" && parsed.raw.root_id) ||
+      (mainChatQuote && !taskCardAnchorId);
     let replyInThread = isTopLevel;
     // The message id every reply surface (card/cardkit/post fallback) anchors
     // on. Default: the triggering message itself. A v4 任务派单 probe hit
@@ -1956,7 +1984,8 @@ export class BridgeHandler {
       // the same treatment a brand-new topic already gets.
       const triggerIsRealMessage =
         typeof parsed.raw.message_id === "string" && parsed.raw.message_id.startsWith("om_");
-      const preCardBubble = !isNewThread && triggerIsRealMessage && (triggerInTopic || !taskCardAnchorId);
+      const preCardBubble =
+        !isNewThread && triggerIsRealMessage && (triggerInTopic || (!taskCardAnchorId && !mainChatQuote));
       // WP-10: a model-first turn makes it in its surface lane, right before
       // the card (chainCardStep below). Its runner may emit before either
       // bubble exists, so the sink that holds those events is made now, ahead
@@ -2569,8 +2598,8 @@ export class BridgeHandler {
         // kill hook is gone by now and the retry's is not registered yet, so
         // a /stop meanwhile is held for the retry's runner.
         if (attempt > 1 && surfaceReady) {
-          if (queueKey) {
-            this.activeTurnStops.set(queueKey, () => {
+          if (stopKey) {
+            this.activeTurnStops.set(stopKey, () => {
               stopRequestedBeforeRetry = true;
             });
           }
@@ -3215,7 +3244,7 @@ export class BridgeHandler {
 
         // BL-42 /stop: expose this turn's kill switch to run()'s intercept.
         // Cleared on both watchdog-teardown paths + handleOne's outer finally.
-        if (queueKey) {
+        if (stopKey) {
           const stopTurn = (): void => {
             stoppedByUser = true;
             this.activeInputs.delete(threadId);
@@ -3225,7 +3254,7 @@ export class BridgeHandler {
               /* best-effort — finalization below still renders 已停止 */
             }
           };
-          this.activeTurnStops.set(queueKey, stopTurn);
+          this.activeTurnStops.set(stopKey, stopTurn);
           if (stopRequestedBeforeRetry) stopTurn();
         }
 
@@ -3428,7 +3457,7 @@ export class BridgeHandler {
             clearInterval(idleWatchdog);
             idleWatchdog = undefined;
           }
-          if (queueKey) this.activeTurnStops.delete(queueKey);
+          if (stopKey) this.activeTurnStops.delete(stopKey);
           if (this.activeInputs.get(threadId)?.handle === handle) this.activeInputs.delete(threadId);
           // WP-10: everything below reads or finalizes the surfaces — a
           // model-first turn waits for its lane (the card, and the early events
@@ -4763,7 +4792,7 @@ export class BridgeHandler {
             clearInterval(idleWatchdog);
             idleWatchdog = undefined;
           }
-          if (queueKey) this.activeTurnStops.delete(queueKey);
+          if (stopKey) this.activeTurnStops.delete(stopKey);
           if (this.activeInputs.get(threadId)?.handle === handle) this.activeInputs.delete(threadId);
           // Stale-session fallback: if the backend rejected --resume/thread
           // resume with a ghost session, purge the record and retry once
@@ -5055,7 +5084,7 @@ export class BridgeHandler {
       }
       // BL-42: drop this turn's /stop kill hook on every exit path (no-op if
       // the happy path already deleted it).
-      if (queueKey) this.activeTurnStops.delete(queueKey);
+      if (stopKey) this.activeTurnStops.delete(stopKey);
       // Safety net for EVERY exit path of handleOne. The success site calls
       // settle(true) and the failure catch calls settle(false); both make
       // settled=true so this is a no-op for them. But if anything threw BEFORE

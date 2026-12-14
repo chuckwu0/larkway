@@ -7,6 +7,7 @@
  */
 
 import type { LarkMessageEvent } from "./transport.js";
+import { realTopicThreadId } from "./messageLookupClient.js";
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -378,16 +379,21 @@ export function parseMessage(event: LarkMessageEvent): ParsedMessage {
   const attachments = extractAttachments(event, parsedContent);
   const feishuDocLinks = extractFeishuDocLinks(text);
 
+  const mainChatQuote = isMainChatQuoteReply(event);
+
   return {
     // Session key — groups all messages in the same logical conversation:
-    //   - top-level @bot      → root_id is empty   → use message_id (this msg IS the root)
-    //   - reply inside thread → root_id is set     → use root_id (points back to the first @)
+    //   - top-level @bot        → root_id is empty   → use message_id (this msg IS the root)
+    //   - main-chat quote-reply → parent_id set, no omt_* topic → use message_id
+    //     (reply_in_thread opens a new topic anchored on this message; v4 task-share
+    //     probe may later rekey onto a `todo` card)
+    //   - reply inside thread   → root_id is set     → use root_id (points back to the first @)
     // This makes session continuity match what the user expects: "this whole
     // back-and-forth is one task". Field name stays threadId for compatibility,
     // but its semantic is now "session key", not strictly Feishu thread_id.
     // 批F (F1): p2p sticky rekeying happens LATER, in the handler, via
     // deriveSessionKey below — parseMessage stays config-free.
-    threadId: (typeof event.root_id === "string" && event.root_id)
+    threadId: (!mainChatQuote && typeof event.root_id === "string" && event.root_id)
                 ? event.root_id
                 : event.message_id,
     chatId: event.chat_id,
@@ -423,6 +429,40 @@ export interface SessionKeyOptions {
 }
 
 /**
+ * Whether an inbound event is a QUOTE REPLY outside any Feishu topic thread
+ * (e.g. a user quotes a message or merge_forward in the main group stream and
+ * `@bot ...`).
+ *
+ * Feishu distinguishes two kinds of replies:
+ *   1. In-topic reply: carries a real `omt_*` `thread_id` (and `root_id` = topic root).
+ *   2. Main-chat quote-reply: carries `parent_id` (and may also carry `root_id`
+ *      pointing to the quoted message/chain), with NO `omt_*` `thread_id`.
+ *
+ * Verified live (2026-12-14): calling `reply_in_thread: true` on a main-chat
+ * quote-reply B (which quoted A) leaves A untouched, opens a new topic anchored
+ * on B (`B.thread_id = omt_*`, `B.thread_message_position = -1`), and delivers
+ * subsequent in-topic follow-ups with `root_id = B` and `thread_id = omt_*`.
+ * Unless the v4 task-share probe retargets onto a `todo` card, B therefore
+ * opens a new topic/session keyed by B (`event.message_id`).
+ *
+ * Requires `parent_id`, no `omt_*` `thread_id`, and no synthetic
+ * `larkway_trigger_type`, so in-topic continuations (`omt_*`), synthetic turns
+ * (`card_action` / `task_comment` / `task_stall`), and minimal root_id-only
+ * fixtures remain continuations on `root_id`.
+ */
+export function isMainChatQuoteReply(
+  event: Pick<LarkMessageEvent, "parent_id" | "thread_id"> & { larkway_trigger_type?: unknown },
+): boolean {
+  const parentId =
+    typeof event.parent_id === "string" && event.parent_id.length > 0
+      ? event.parent_id
+      : undefined;
+  if (!parentId) return false;
+  if (event.larkway_trigger_type !== undefined) return false;
+  return realTopicThreadId(event.thread_id) === undefined;
+}
+
+/**
  * Derive the larkway session key for a raw message event.
  *
  * MUST remain a PURE function of the event itself — no clocks, no store
@@ -436,10 +476,16 @@ export interface SessionKeyOptions {
  * the housekeeping GC hard-require that charset for session dir names.
  */
 export function deriveSessionKey(
-  event: Pick<LarkMessageEvent, "message_id" | "root_id" | "parent_id" | "chat_id" | "chat_type">,
+  event: Pick<
+    LarkMessageEvent,
+    "message_id" | "root_id" | "parent_id" | "thread_id" | "chat_id" | "chat_type"
+  > & { larkway_trigger_type?: unknown },
   opts?: SessionKeyOptions,
 ): string {
-  const rootId = typeof event.root_id === "string" && event.root_id ? event.root_id : undefined;
+  const rootId =
+    !isMainChatQuoteReply(event) && typeof event.root_id === "string" && event.root_id
+      ? event.root_id
+      : undefined;
   if (rootId) return rootId;
   const parentId =
     typeof event.parent_id === "string" && event.parent_id ? event.parent_id : undefined;

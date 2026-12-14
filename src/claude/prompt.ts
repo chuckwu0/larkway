@@ -1,6 +1,6 @@
 /** Feishu facts + minimal output transport contract for a native agent runtime. */
 import type { ParsedMessage } from "../lark/message.js";
-import { isSyntheticSessionKey } from "../lark/message.js";
+import { isMainChatQuoteReply, isSyntheticSessionKey } from "../lark/message.js";
 import {
   DEFAULT_CONTINUATION_TRIGGER_TYPE,
   DEFAULT_MENTION_TYPES,
@@ -349,7 +349,9 @@ function renderMentioned(person: { name?: string; openId?: string }): string {
 
 function sceneFacts(parsed: ParsedMessage, isNewThread: boolean): string {
   if (parsed.raw.chat_type === "p2p") return "p2p_direct_message";
-  return !parsed.raw.root_id && isNewThread ? "group_message_opens_topic" : "topic_continuation";
+  return (!parsed.raw.root_id || isMainChatQuoteReply(parsed.raw)) && isNewThread
+    ? "group_message_opens_topic"
+    : "topic_continuation";
 }
 
 /** Native history carries static context; continuation turns need only fresh facts. */
