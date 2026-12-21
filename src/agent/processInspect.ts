@@ -7,6 +7,7 @@
  */
 
 import { execFile } from "node:child_process";
+import { readFile } from "node:fs/promises";
 import { basename } from "node:path";
 
 /**
@@ -99,7 +100,9 @@ export function sanitizeCommandSummary(commandLine: string): string | undefined 
           idx = nextIdx + 1;
         }
       } else if (nextTok.includes("/") && !SECRET_HINT_RE.test(nextTok)) {
-        const scriptName = basename(nextTok).replace(/\.(m?js|cjs|ts|py)$/i, "");
+        const scriptName = basename(nextTok)
+          .replace(/\.(m?js|cjs|ts|py)$/i, "")
+          .replace(/^_+/, "");
         if (scriptName && scriptName !== "cli" && scriptName !== "index" && scriptName !== "main" && SAFE_SUBCMD_RE.test(scriptName)) {
           exe = scriptName;
           idx = nextIdx;
@@ -186,9 +189,15 @@ function parsePsRows(psOutput: string): { rows: PsRow[]; childrenByParent: Map<n
 /**
  * Pure BFS parser for `ps -ax -o pid=,ppid=,pcpu=,command=`. Returns all
  * descendants of `rootPid` annotated with branch ownership, helper flags, and
- * dev-server classification.
+ * dev-server classification. When `cpuOverrides` is provided (e.g. from Linux
+ * `/proc/<pid>/stat` instantaneous delta sampling), it replaces the lifetime-
+ * average `pcpu` reported by Linux `ps`.
  */
-export function listDescendantProcesses(psOutput: string, rootPid: number): DescendantProcessInfo[] {
+export function listDescendantProcesses(
+  psOutput: string,
+  rootPid: number,
+  cpuOverrides?: ReadonlyMap<number, number>,
+): DescendantProcessInfo[] {
   if (!Number.isInteger(rootPid) || rootPid <= 0) return [];
   const { rows, childrenByParent } = parsePsRows(psOutput);
   if (rows.length === 0) return [];
@@ -212,10 +221,12 @@ export function listDescendantProcesses(psOutput: string, rootPid: number): Desc
       const isShell = SHELL_BINARIES.has(firstWord);
       const isPassiveHelper = PASSIVE_HELPER_RE.test(kid.command);
       const isServerProcess = isServerCommand(kid.command, summary);
+      const overrideCpu = cpuOverrides?.get(kid.pid);
+      const pcpu = overrideCpu !== undefined && Number.isFinite(overrideCpu) ? overrideCpu : kid.pcpu;
       descendants.push({
         pid: kid.pid,
         ppid: kid.ppid,
-        pcpu: kid.pcpu,
+        pcpu,
         depth,
         command: kid.command,
         summary,
@@ -238,8 +249,9 @@ export function listDescendantProcesses(psOutput: string, rootPid: number): Desc
 export function summarizeDescendantBranches(
   psOutput: string,
   rootPid: number,
+  cpuOverrides?: ReadonlyMap<number, number>,
 ): DescendantBranchSummary[] {
-  const all = listDescendantProcesses(psOutput, rootPid);
+  const all = listDescendantProcesses(psOutput, rootPid, cpuOverrides);
   if (all.length === 0) return [];
 
   const byBranch = new Map<number, DescendantProcessInfo[]>();
@@ -292,8 +304,12 @@ export function summarizeDescendantBranches(
  * informative active descendant of `rootPid` (preferring non-shell,
  * non-passive-helper workers with highest CPU, breaking ties by tree depth).
  */
-export function summarizeDescendantProcess(psOutput: string, rootPid: number): string | undefined {
-  const all = listDescendantProcesses(psOutput, rootPid);
+export function summarizeDescendantProcess(
+  psOutput: string,
+  rootPid: number,
+  cpuOverrides?: ReadonlyMap<number, number>,
+): string | undefined {
+  const all = listDescendantProcesses(psOutput, rootPid, cpuOverrides);
   const nonPassive = all.filter((p) => !p.isPassiveHelper && p.summary.length > 0);
   if (nonPassive.length === 0) return undefined;
 
@@ -323,6 +339,129 @@ function runPsSnapshot(): Promise<string | undefined> {
   });
 }
 
+const DEFAULT_LINUX_CLK_TCK = 100;
+const LINUX_CPU_SAMPLE_MS = 250;
+let cachedLinuxClkTckPromise: Promise<number> | undefined;
+
+/**
+ * Parses `utime + stime` (in clock ticks) from a Linux `/proc/<pid>/stat` line.
+ * Anchors on the last `)` so process names containing spaces or parentheses are
+ * handled safely.
+ */
+export function parseProcStatCpuTicks(statContent: string): number | undefined {
+  const rparen = statContent.lastIndexOf(")");
+  if (rparen === -1) return undefined;
+  const rest = statContent.slice(rparen + 1).trim();
+  if (!rest) return undefined;
+  const fields = rest.split(/\s+/);
+  // After `(comm)`, field[0] is state (field 3), so utime (field 14) is index 11
+  // and stime (field 15) is index 12.
+  const utime = Number(fields[11]);
+  const stime = Number(fields[12]);
+  if (!Number.isFinite(utime) || !Number.isFinite(stime) || utime < 0 || stime < 0) {
+    return undefined;
+  }
+  return utime + stime;
+}
+
+function getLinuxClkTck(): Promise<number> {
+  if (!cachedLinuxClkTckPromise) {
+    cachedLinuxClkTckPromise = new Promise((resolve) => {
+      execFile("getconf", ["CLK_TCK"], { timeout: 1_000 }, (err, stdout) => {
+        const parsed = err ? NaN : Number.parseInt(stdout.trim(), 10);
+        resolve(Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_LINUX_CLK_TCK);
+      });
+    });
+  }
+  return cachedLinuxClkTckPromise;
+}
+
+async function defaultReadProcStat(pid: number): Promise<string | undefined> {
+  try {
+    return await readFile(`/proc/${pid}/stat`, "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+export interface SampleLinuxProcCpuOptions {
+  sampleMs?: number;
+  clkTck?: number;
+  readProcStat?: (pid: number) => Promise<string | undefined>;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+}
+
+/**
+ * Samples instantaneous CPU% for a set of PIDs on Linux by taking two short
+ * `/proc/<pid>/stat` snapshots separated by `sampleMs` (default 250ms).
+ *
+ * Unlike `ps -o pcpu=` on Linux (which computes lifetime average `cputime/etime`
+ * and keeps reporting 80%+ long after a process hangs in `ep_poll`), a delta
+ * sample reports 0% immediately when a process stops consuming CPU.
+ */
+export async function sampleLinuxProcCpu(
+  pids: readonly number[],
+  options: SampleLinuxProcCpuOptions = {},
+): Promise<Map<number, number>> {
+  const uniquePids = [...new Set(pids.filter((pid) => Number.isInteger(pid) && pid > 0))];
+  const result = new Map<number, number>();
+  if (uniquePids.length === 0) return result;
+
+  const readProcStat = options.readProcStat ?? defaultReadProcStat;
+  const sleep = options.sleep ?? defaultSleep;
+  const now = options.now ?? (() => Date.now());
+  const sampleMs = options.sampleMs ?? LINUX_CPU_SAMPLE_MS;
+  const clkTck = options.clkTck ?? (await getLinuxClkTck());
+  if (!Number.isFinite(clkTck) || clkTck <= 0) return result;
+
+  const t1 = now();
+  const firstReads = await Promise.all(
+    uniquePids.map(async (pid) => {
+      const content = await readProcStat(pid);
+      return [pid, content ? parseProcStatCpuTicks(content) : undefined] as const;
+    }),
+  );
+  const before = new Map<number, number>();
+  for (const [pid, ticks] of firstReads) {
+    if (ticks !== undefined) before.set(pid, ticks);
+  }
+  if (before.size === 0) return result;
+
+  if (sampleMs > 0) await sleep(sampleMs);
+
+  const t2 = now();
+  const elapsedSec = (t2 - t1) / 1_000;
+  if (elapsedSec <= 0) return result;
+
+  const activePids = [...before.keys()];
+  const secondReads = await Promise.all(
+    activePids.map(async (pid) => {
+      const content = await readProcStat(pid);
+      return [pid, content ? parseProcStatCpuTicks(content) : undefined] as const;
+    }),
+  );
+  for (const [pid, ticks2] of secondReads) {
+    const ticks1 = before.get(pid);
+    if (ticks1 === undefined || ticks2 === undefined || ticks2 < ticks1) continue;
+    const pct = ((ticks2 - ticks1) / clkTck / elapsedSec) * 100;
+    result.set(pid, Math.round(pct * 10) / 10);
+  }
+  return result;
+}
+
+async function maybeSampleLinuxDescendantCpu(
+  psOutput: string,
+  rootPid: number,
+): Promise<Map<number, number> | undefined> {
+  if (process.platform !== "linux") return undefined;
+  const descendants = listDescendantProcesses(psOutput, rootPid);
+  const pids = descendants.filter((p) => !p.isPassiveHelper).map((p) => p.pid);
+  if (pids.length === 0) return undefined;
+  const sampled = await sampleLinuxProcCpu(pids);
+  return sampled.size > 0 ? sampled : undefined;
+}
+
 /**
  * Best-effort POSIX child-process inspector invoked only when a turn has been
  * silent past the idle threshold. Bounded by a short timeout and never throws.
@@ -333,7 +472,8 @@ export async function inspectActiveChildProcess(rootPid: number): Promise<string
   }
   const stdout = await runPsSnapshot();
   if (!stdout) return undefined;
-  return summarizeDescendantProcess(stdout, rootPid);
+  const cpuOverrides = await maybeSampleLinuxDescendantCpu(stdout, rootPid);
+  return summarizeDescendantProcess(stdout, rootPid, cpuOverrides);
 }
 
 /**
@@ -348,7 +488,8 @@ export async function inspectDescendantBranches(
   }
   const stdout = await runPsSnapshot();
   if (!stdout) return [];
-  return summarizeDescendantBranches(stdout, rootPid);
+  const cpuOverrides = await maybeSampleLinuxDescendantCpu(stdout, rootPid);
+  return summarizeDescendantBranches(stdout, rootPid, cpuOverrides);
 }
 
 export interface ReapBranchDeps {

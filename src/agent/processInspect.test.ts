@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   isServerCommand,
+  parseProcStatCpuTicks,
   reapDescendantBranch,
+  sampleLinuxProcCpu,
   sanitizeCommandSummary,
   summarizeDescendantBranches,
   summarizeDescendantProcess,
@@ -16,6 +18,7 @@ describe("sanitizeCommandSummary", () => {
     expect(sanitizeCommandSummary("xcodebuild -workspace App.xcworkspace -scheme Release")).toBe("xcodebuild");
     expect(sanitizeCommandSummary("API_TOKEN=supersecret curl -H Authorization:Bearer_xyz https://api.example.com/v1")).toBe("curl");
     expect(sanitizeCommandSummary("env NODE_ENV=production node /opt/app/vitest run")).toBe("vitest run");
+    expect(sanitizeCommandSummary("/home/user/.nvm/bin/node /repo/node_modules/mocha/bin/_mocha --require @babel/register ./test/a.js")).toBe("mocha");
   });
 
   it("drops tokens containing secret hints or file paths", () => {
@@ -50,6 +53,64 @@ describe("summarizeDescendantProcess", () => {
       "201   200  0.0 npm exec react-native start --port 3041",
     ].join("\n");
     expect(summarizeDescendantProcess(ps, 200)).toBe("react-native start");
+  });
+
+  it("uses instantaneous CPU overrides to expose hung processes despite high lifetime ps pcpu", () => {
+    const ps = [
+      "300     1  0.8 /home/dev/.local/bin/agy --conversation abc",
+      "301   300 84.9 /home/dev/.nvm/bin/node /repo/node_modules/mocha/bin/_mocha --require @babel/register ./test/a.js",
+    ].join("\n");
+    // Without override, Linux ps lifetime average misleads as CPU 85%.
+    expect(summarizeDescendantProcess(ps, 300)).toBe("mocha · CPU 85%");
+    // With instantaneous override = 0%, CPU suffix disappears and branches report 0%.
+    const overrides = new Map([[301, 0]]);
+    expect(summarizeDescendantProcess(ps, 300, overrides)).toBe("mocha");
+    const branches = summarizeDescendantBranches(ps, 300, overrides);
+    expect(branches).toHaveLength(1);
+    expect(branches[0]!.maxBranchCpu).toBe(0);
+    expect(branches[0]!.label).toBe("mocha");
+  });
+});
+
+describe("parseProcStatCpuTicks & sampleLinuxProcCpu", () => {
+  it("parses utime+stime safely even when comm contains spaces and parentheses", () => {
+    const stat =
+      "3488008 (npm run (pre)) S 3488001 3487481 3487481 34816 3487481 4194304 1610711 208759 1 15 94093 1796 869 193 20 0 7 0";
+    expect(parseProcStatCpuTicks(stat)).toBe(94093 + 1796);
+    expect(parseProcStatCpuTicks("malformed line")).toBeUndefined();
+  });
+
+  it("computes instantaneous CPU% delta for active vs hung PIDs", async () => {
+    let clock = 1_000;
+    let pass = 0;
+    const makeStat = (pid: number, utime: number, stime: number) =>
+      `${pid} (node) S 1 1 1 0 1 0 0 0 0 0 ${utime} ${stime} 0 0 20 0 1 0`;
+
+    const sampled = await sampleLinuxProcCpu([1001, 1002, 1003], {
+      sampleMs: 250,
+      clkTck: 100,
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms;
+        pass += 1;
+      },
+      readProcStat: async (pid) => {
+        if (pid === 1001) {
+          // Hung in ep_poll: zero ticks delta despite large historical ticks.
+          return makeStat(pid, 94093, 1796);
+        }
+        if (pid === 1002) {
+          // Actively burning ~80% of 1 core: 20 ticks over 250ms at 100Hz.
+          return pass === 0 ? makeStat(pid, 500, 10) : makeStat(pid, 518, 12);
+        }
+        // Exited before second sample.
+        return pass === 0 ? makeStat(pid, 100, 0) : undefined;
+      },
+    });
+
+    expect(sampled.get(1001)).toBe(0);
+    expect(sampled.get(1002)).toBe(80);
+    expect(sampled.has(1003)).toBe(false);
   });
 });
 
