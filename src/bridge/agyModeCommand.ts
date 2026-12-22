@@ -251,12 +251,13 @@ const FEISHU_SWARM_CONTRACT = [
   "2. 派发 workers 后持续跟进直至全部 workers 通过 @coordinator 汇报 [done] 且 verifier 验收通过（首轮 swarm add 后可结束该子回合等待看板唤醒，后续子回合使用 swarm_wait 与 read_board 跟进）。",
   "3. 协作推进或等待 worker 期间，阶段进展一律写入 state.json 的 card_progress（message_id 填本轮入站 message_id）；不要在等待唤醒前的对话正文输出“已派发/正在等待/中间进度”等过渡句，待全部完成后再一次性输出完整清晰的最终交付结论。",
   "4. 仅在确实遇到必须由用户拍板的阻塞问题时，在飞书明确提问后结束本轮；用户后续回复会恢复同一会话继续协调。",
+  "5. 开启 /swarm 不豁免当前 workspace 已约定的工程与协作门禁（如任务/工单登记、分支与评审规范），进入代码改造或交付收尾前仍须按 workspace 规则补齐。",
   "</feishu-mode-contract>",
 ].join("\n");
 
 const FEISHU_GOAL_CONTRACT = [
   "<feishu-mode-contract>",
-  "当前运行在飞书无头通道。请按目标与验收标准持续推进直至全部交付物经真实输出核验通过；期间有实质进展变化时通过 state.json 的 card_progress（message_id 填本轮入站 message_id）同步，不要在未达成目标前输出中间过渡正文，最终一次性输出完整清晰的交付结论。",
+  "当前运行在飞书无头通道。请按目标与验收标准持续推进直至全部交付物经真实输出核验通过；期间有实质进展变化时通过 state.json 的 card_progress（message_id 填本轮入站 message_id）同步，不要在未达成目标前输出中间过渡正文，最终一次性输出完整清晰的交付结论。开启 /goal 不豁免当前 workspace 已约定的工程与协作门禁（如任务/工单登记、分支与评审规范）。",
   "</feishu-mode-contract>",
 ].join("\n");
 
@@ -267,6 +268,7 @@ const FEISHU_SWARM_GOAL_CONTRACT = [
   "2. 派发 workers 后持续跟进（首轮 swarm add 后可结束该子回合等待看板唤醒，后续子回合使用 swarm_wait 与 read_board 跟进），结合 Goal 审计要求核对每项交付物的真实输出与验证证据，直至全部 workers 完成（[done]）且 verifier 验收全部通过。",
   "3. 协作、等待与自检推进期间，阶段进展一律写入 state.json 的 card_progress（message_id 填本轮入站 message_id）；不要在等待唤醒或自检延续前于对话正文输出“已派发/正在等待/中间总结”等过渡句，待全部验收通过后再一次性输出完整清晰的最终交付结论。",
   "4. 仅在确实遇到必须由用户拍板的阻塞问题时，在飞书明确提问后再暂停等待用户回复。",
+  "5. 开启 /swarm / /goal 不豁免当前 workspace 已约定的工程与协作门禁（如任务/工单登记、分支与评审规范），进入代码改造或交付收尾前仍须按 workspace 规则补齐。",
   "</feishu-mode-contract>",
 ].join("\n");
 

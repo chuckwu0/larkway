@@ -193,10 +193,12 @@ describe("hoistAgyModePrompt, sanitizeAntigravityControlMarkers, and card hints"
     expect(hoistedSwarm).toContain("swarm_wait");
     expect(hoistedSwarm).toContain("card_progress");
     expect(hoistedSwarm).toContain("不要输出 open_board 链接");
+    expect(hoistedSwarm).toContain("不豁免当前 workspace 已约定的工程与协作门禁");
     expect(hoistedSwarm).toContain("<thread-context>");
 
     const hoistedGoal = hoistAgyModePrompt("goal", "修完全部单测", "<thread-context>\nx\n</thread-context>");
     expect(hoistedGoal.startsWith("/goal 修完全部单测\n\n<feishu-mode-contract>")).toBe(true);
+    expect(hoistedGoal).toContain("不豁免当前 workspace 已约定的工程与协作门禁");
     expect(hoistedGoal).toContain("<thread-context>");
 
     const hoistedBoth = hoistAgyModePrompt("swarm+goal", "并行重构并跑绿全量回归", "<thread-context>\nx\n</thread-context>");
@@ -204,6 +206,7 @@ describe("hoistAgyModePrompt, sanitizeAntigravityControlMarkers, and card hints"
     expect(hoistedBoth).toContain("swarm_wait");
     expect(hoistedBoth).toContain("Goal 审计");
     expect(hoistedBoth).toContain("card_progress");
+    expect(hoistedBoth).toContain("不豁免当前 workspace 已约定的工程与协作门禁");
     expect(hoistedBoth).toContain("<thread-context>");
   });
 
