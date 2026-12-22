@@ -207,6 +207,12 @@ export interface RunOptions {
    * invoked a leading `/swarm` or `/goal` command.
    */
   disableSlashCommands?: boolean;
+  /**
+   * Antigravity-only: enable eager zero-token Swarm live board polling in the
+   * transcript tailer so the Feishu card displays live member/board progress
+   * while the coordinator waits on parallel workers.
+   */
+  enableSwarmProgress?: boolean;
   /** Codex native per-turn tier; null clears a previously selected tier. */
   serviceTier?: string | null;
   /**

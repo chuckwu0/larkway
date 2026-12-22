@@ -2966,7 +2966,17 @@ export class BridgeHandler {
         markIdleWaiting: (silentMs, idleOpts) => cardKitProgress?.markIdleWaiting(silentMs, idleOpts),
         clearIdleWaiting: () => cardKitProgress?.clearIdleWaiting(),
       });
-      taskCardProgress?.start((text) => surface.handle({ type: "progress_snapshot", text, raw: null }));
+      let latestTaskCardProgress = "";
+      let latestSwarmProgress = "";
+      const emitCombinedProgress = (): void => {
+        const parts = [latestTaskCardProgress, latestSwarmProgress].filter((p) => p.length > 0);
+        if (parts.length === 0) return;
+        surface.handle({ type: "progress_snapshot", text: parts.join("\n\n"), raw: null });
+      };
+      taskCardProgress?.start((text) => {
+        latestTaskCardProgress = text.trim();
+        emitCombinedProgress();
+      });
       if (!modelFirst) {
         surface.attach();
         createDeferredBubble();
@@ -3357,6 +3367,9 @@ export class BridgeHandler {
           // pass `--disable-slash-commands` so mid-sentence mentions of `/goal`
           // never accidentally activate the goal stop hook (skills remain discoverable).
           ...(backend === "antigravity" && agyMode === null ? { disableSlashCommands: true } : {}),
+          ...(backend === "antigravity" && (agyMode === "swarm" || agyMode === "swarm+goal")
+            ? { enableSwarmProgress: true }
+            : {}),
           onPerfMarker: (marker, atMs) => {
             if (!(marker in perfMarkers)) perfMarkers[marker] = atMs;
           },
@@ -3825,7 +3838,18 @@ export class BridgeHandler {
             // Through `surface` (WP-10): straight to the live card handle,
             // or held until the model-first lane has the card.
             // Unaddressed native commentary is diagnostic output. Only an
-            // explicit card_progress declaration updates this task card.
+            // explicit card_progress declaration (or deterministic Swarm board
+            // live snapshot) updates this task card.
+            if (
+              ev.type === "raw" &&
+              ev.raw !== null &&
+              typeof ev.raw === "object" &&
+              (ev.raw as Record<string, unknown>).source === "transcript_tail_swarm_progress" &&
+              typeof (ev.raw as Record<string, unknown>).markdown === "string"
+            ) {
+              latestSwarmProgress = ((ev.raw as Record<string, unknown>).markdown as string).trim();
+              emitCombinedProgress();
+            }
             surface.handle(ev);
             // COT is a parallel channel, not an either/or with the card: feed
             // it every event regardless of which primary surface is live

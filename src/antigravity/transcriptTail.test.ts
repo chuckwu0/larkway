@@ -242,4 +242,123 @@ describe("AntigravityTranscriptTailer", () => {
     expect(tailer.getExitStallSnapshot().lastActivityAtMs).toBe(60_000);
     tailer.stop();
   });
+
+  it("emits zero-token live Swarm board progress eagerly, throttles step-only ticks, and stays silent on stale resumed swarms", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "larkway-agy-swarm-live-"));
+    tempDirs.push(dir);
+    const coordDir = join(dir, "coord", ".system_generated");
+    const swarmDir = join(coordDir, "swarm");
+    const coordLogs = join(coordDir, "logs");
+    const workerLogs = join(dir, "worker-1", ".system_generated", "logs");
+    await mkdir(swarmDir, { recursive: true });
+    await mkdir(coordLogs, { recursive: true });
+    await mkdir(workerLogs, { recursive: true });
+
+    const coordFile = join(coordLogs, "transcript.jsonl");
+    const workerFile = join(workerLogs, "transcript.jsonl");
+    await writeFile(coordFile, JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "/swarm" }) + "\n", "utf8");
+    await writeFile(
+      workerFile,
+      JSON.stringify({ step_index: 9, type: "PLANNER_RESPONSE", tool_calls: [{ name: "read_file" }] }) + "\n",
+      "utf8",
+    );
+    await writeFile(
+      join(swarmDir, "members.json"),
+      JSON.stringify({
+        title: "Live Board Test",
+        members: {
+          coordinator: { conversation_id: "coord", role: "coordinator", phase: "RUNNING", wake_mode: "mentions", killed: false },
+          builder: { conversation_id: "worker-1", role: "worker", phase: "RUNNING", wake_mode: "working", killed: false },
+        },
+      }),
+      "utf8",
+    );
+    await writeFile(
+      join(swarmDir, "board.jsonl"),
+      JSON.stringify({ seq: 1, agent: "coordinator", kind: "brief", text: "@builder fix", time: "2026-12-22 18:30:00" }) + "\n",
+      "utf8",
+    );
+
+    const resolvePath = (cid: string) => (cid === "coord" ? coordFile : cid === "worker-1" ? workerFile : undefined);
+    let clock = 100_000;
+    const events: AgentStreamEvent[] = [];
+    const tailer = new AntigravityTranscriptTailer({
+      conversationId: "coord",
+      skipSeed: true,
+      enableSwarmProgress: true,
+      swarmProgressIntervalMs: 15_000,
+      resolvePath,
+      // Even while stdout is still active, Swarm progress emits eagerly.
+      isStdoutSilent: () => false,
+      onEvent: (ev) => events.push(ev),
+      now: () => clock,
+    });
+
+    // Poll 1: immediately emits initial Swarm board snapshot
+    expect(await tailer.pollOnce()).toBe(1);
+    expect(events[0]).toMatchObject({
+      type: "raw",
+      raw: { source: "transcript_tail_swarm_progress", boardMaxSeq: 1 },
+    });
+    expect((events[0]!.raw as { markdown: string }).markdown).toContain("🔄 `builder`：执行中（第 10 步 · read_file）");
+
+    // Poll 2 (+5s): step advances, but within 15s throttle → no duplicate spam
+    clock = 105_000;
+    await writeFile(
+      workerFile,
+      JSON.stringify({ step_index: 24, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file" }] }) + "\n",
+      "utf8",
+    );
+    expect(await tailer.pollOnce()).toBe(0);
+
+    // Poll 3 (+16s): throttle elapsed → emits updated step/tool
+    clock = 116_000;
+    expect(await tailer.pollOnce()).toBe(1);
+    expect((events[1]!.raw as { markdown: string }).markdown).toContain("🔄 `builder`：执行中（第 25 步 · edit_file）");
+
+    // Poll 4 (+2s): structural change (worker posts [done]) bypasses 15s throttle immediately!
+    clock = 118_000;
+    await writeFile(
+      join(swarmDir, "members.json"),
+      JSON.stringify({
+        title: "Live Board Test",
+        members: {
+          coordinator: { conversation_id: "coord", role: "coordinator", phase: "RUNNING", wake_mode: "mentions", killed: false },
+          builder: { conversation_id: "worker-1", role: "worker", phase: "RUNNING", wake_mode: "mentions", killed: false },
+        },
+      }),
+      "utf8",
+    );
+    await writeFile(
+      join(swarmDir, "board.jsonl"),
+      [
+        JSON.stringify({ seq: 1, agent: "coordinator", kind: "brief", text: "@builder fix", time: "2026-12-22 18:30:00" }),
+        JSON.stringify({ seq: 2, agent: "builder", text: "@coordinator [done] fixed module A", time: "2026-12-22 18:31:58" }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    expect(await tailer.pollOnce()).toBe(2); // transcript_tail_swarm + transcript_tail_swarm_progress
+    const progressEvents = events.filter(
+      (e) => e.type === "raw" && (e.raw as { source?: string }).source === "transcript_tail_swarm_progress",
+    );
+    const progressEv = progressEvents[progressEvents.length - 1];
+    expect((progressEv!.raw as { markdown: string }).markdown).toContain("✅ `builder`：fixed module A（18:31）");
+    tailer.stop();
+
+    // Resumed non-Swarm turn on the same conversation with static old swarm/ dir: emits ZERO stale progress
+    const resumedEvents: AgentStreamEvent[] = [];
+    const resumedTailer = new AntigravityTranscriptTailer({
+      conversationId: "coord",
+      skipSeed: false,
+      enableSwarmProgress: false,
+      resolvePath,
+      isStdoutSilent: () => true,
+      onEvent: (ev) => resumedEvents.push(ev),
+      now: () => 200_000,
+    });
+    await resumedTailer.seed();
+    expect(await resumedTailer.pollOnce()).toBe(0);
+    expect(resumedEvents).toHaveLength(0);
+    resumedTailer.stop();
+  });
 });

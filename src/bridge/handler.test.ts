@@ -9790,4 +9790,74 @@ describe("Antigravity /swarm and /goal commands", () => {
     expect(cards.finalizeArgs[1]!.finalText).not.toContain("🎯 Goal");
     expect(cards.finalizeArgs[1]!.finalText).toContain("🧠 当前话题已锁定 xhigh");
   });
+
+  it("enables eager Swarm progress on /swarm turns and forwards transcript_tail_swarm_progress into progress_snapshot", async () => {
+    await seedRepoCachePath();
+    const { SessionStore } = await import("../claude/sessionStore.js");
+    const realStore = await SessionStore.load(join(root, "swarm-live-progress.json"));
+    const recordedRunOpts: Array<{ enableSwarmProgress?: boolean }> = [];
+    runClaudeImpl = (opts: unknown) => {
+      const o = opts as { enableSwarmProgress?: boolean };
+      recordedRunOpts.push({ enableSwarmProgress: o.enableSwarmProgress });
+      return {
+        events: (async function* () {
+          yield { type: "system_init", sessionId: "sess-sw-live", raw: {} };
+          yield {
+            type: "raw",
+            raw: {
+              source: "transcript_tail_swarm_progress",
+              markdown: "**🐝 Swarm 实时进展**（已完成 1/2 · 1 个执行中 · 看板 #2）\n- 🔄 `worker-b`：执行中（第 12 步）",
+              boardMaxSeq: 2,
+            },
+          };
+          yield { type: "answer_snapshot", text: "最终 Swarm 交付结论", raw: {} };
+        })(),
+        done: Promise.resolve({ exitCode: 0, sessionId: "sess-sw-live" }),
+        kill: () => {},
+      };
+    };
+
+    const seenProgressSnapshots: string[] = [];
+    const cards = makeCardRenderer();
+    const baseStart = cards.renderer.start.bind(cards.renderer);
+    cards.renderer.start = async (...args: Parameters<typeof baseStart>) => {
+      const handle = await baseStart(...args);
+      const origHandle = handle.handle.bind(handle);
+      handle.handle = ((ev: unknown) => {
+        const e = ev as { type?: string; text?: string };
+        if (e.type === "progress_snapshot" && typeof e.text === "string") {
+          seenProgressSnapshots.push(e.text);
+        }
+        return (origHandle as (event: unknown) => void)(ev);
+      }) as typeof handle.handle;
+      return handle;
+    };
+
+    const client = {
+      async *events() {
+        yield { ...makeEvent(), message_id: "om_swlive1", content: JSON.stringify({ text: "/swarm 并行修两块" }) };
+      },
+      markHandled: () => {},
+      acknowledgeMessage: () => {},
+      close: async () => {},
+    };
+    const post = makePostClient();
+    const handler = new BridgeHandler({
+      client: client as never,
+      cardRenderer: cards.renderer as never,
+      sessionStore: realStore,
+      conventions: makeConventions(),
+      postClient: post.client,
+      botConfig: { id: "bot-agy", name: "AgyBot", backend: "antigravity", model: "gemini-4-neon", effort: "high" },
+    });
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+    await realStore.close();
+
+    expect(recordedRunOpts).toEqual([{ enableSwarmProgress: true }]);
+    expect(seenProgressSnapshots.some((t) => t.includes("**🐝 Swarm 实时进展**") && t.includes("worker-b"))).toBe(true);
+    expect(cards.finalizeArgs[0]!.finalText).toContain("最终 Swarm 交付结论");
+    expect(cards.finalizeArgs[0]!.finalText).toContain("🐝 Swarm 多智能体协作完成");
+    expect(cards.finalizeArgs[0]!.finalText).not.toContain("Swarm 实时进展");
+  });
 });

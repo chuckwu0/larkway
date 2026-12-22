@@ -346,6 +346,7 @@ export class AntigravityRunner implements AgentRunner {
               homeDir: env.HOME,
               resolvePath: tailCfg?.resolvePath,
               skipSeed,
+              enableSwarmProgress: opts.enableSwarmProgress,
               getStdoutWatermark: () => decoder.maxStepIndex ?? -1,
               onPlannerStep: (stepIndex) => {
                 const released = decoder.releaseToolsBefore?.(stepIndex) ?? [];

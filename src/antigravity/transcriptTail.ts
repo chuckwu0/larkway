@@ -22,10 +22,12 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { ANSWER_BEGIN_MARKER, ANSWER_END_MARKER } from "../agent/answerChannel.js";
 import type { AgentStreamEvent } from "../agent/runner.js";
+import { readSwarmLiveSnapshot } from "./swarmProgress.js";
 
 const CONVERSATION_ID_RE = /^[a-zA-Z0-9._-]+$/;
 const MAX_READ_BYTES_PER_POLL = 2 * 1024 * 1024;
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
+const DEFAULT_SWARM_PROGRESS_INTERVAL_MS = 15_000;
 const MIN_SUBSTANTIVE_FINAL_CHARS = 40;
 const MAX_TRACKED_SUBAGENTS = 12;
 const SUBAGENT_CREATED_RE =
@@ -137,6 +139,17 @@ export interface TranscriptTailOptions {
   /** Invoked at the end of every silent poll tick (even if no new bytes arrived). */
   onPollTick?: () => void;
   pollIntervalMs?: number;
+  /**
+   * When true (explicit `/swarm` or `/swarm + /goal` turn), poll `.system_generated/swarm/`
+   * on every tick even while stdout is active so the Feishu card renders the live
+   * Swarm team board within seconds of worker creation.
+   */
+  enableSwarmProgress?: boolean;
+  /**
+   * Minimum interval (ms) between pure step/tool-count Swarm card refreshes
+   * when no member status or board message changed. Defaults to 15_000.
+   */
+  swarmProgressIntervalMs?: number;
   now?: () => number;
 }
 
@@ -185,6 +198,11 @@ export class AntigravityTranscriptTailer {
     { filePath?: string; lastSize: number; lastMtimeMs: number }
   >();
   private lastSwarmDirFingerprint = "";
+  private swarmExistedAtSeed = false;
+  private swarmActiveThisTurn = false;
+  private lastSwarmProgressMarkdown = "";
+  private lastSwarmStructuralKey = "";
+  private lastSwarmProgressEmitAtMs = 0;
 
   constructor(opts: TranscriptTailOptions) {
     this.opts = opts;
@@ -214,6 +232,11 @@ export class AntigravityTranscriptTailer {
       if (info.isFile()) {
         this.filePath = resolved;
         this.byteOffset = info.size;
+        const dirInfo = await this.computeSwarmDirFingerprint();
+        if (dirInfo) {
+          this.lastSwarmDirFingerprint = dirInfo.fp;
+          this.swarmExistedAtSeed = true;
+        }
       }
     } catch {
       /* best-effort */
@@ -238,7 +261,10 @@ export class AntigravityTranscriptTailer {
   }
 
   async pollOnce(): Promise<number> {
-    if (this.stopped || this.polling || !this.opts.isStdoutSilent()) return 0;
+    if (this.stopped || this.polling) return 0;
+    const stdoutSilent = this.opts.isStdoutSilent();
+    const shouldPollSwarmEarly = !stdoutSilent && (this.opts.enableSwarmProgress === true || this.swarmActiveThisTurn);
+    if (!stdoutSilent && !shouldPollSwarmEarly) return 0;
     this.polling = true;
     try {
       if (!this.seeded) await this.seed();
@@ -246,6 +272,9 @@ export class AntigravityTranscriptTailer {
         const resolved = await this.resolveFilePath();
         if (!resolved) return 0;
         this.filePath = resolved;
+      }
+      if (shouldPollSwarmEarly) {
+        return await this.pollSwarmArtifacts();
       }
       let fileSize: number;
       try {
@@ -300,7 +329,7 @@ export class AntigravityTranscriptTailer {
       return 0;
     } finally {
       this.polling = false;
-      if (!this.stopped) {
+      if (!this.stopped && stdoutSilent) {
         try {
           this.opts.onPollTick?.();
         } catch {
@@ -361,17 +390,12 @@ export class AntigravityTranscriptTailer {
     return emitted;
   }
 
-  /**
-   * Best-effort heartbeat for active `/swarm` sessions: while the coordinator
-   * sleeps in `swarm_wait`, `.system_generated/swarm/` files (plan.json, board
-   * updates) still mutate on disk. Treat any mtime/size advance as activity.
-   */
-  private async pollSwarmArtifacts(): Promise<number> {
-    if (!this.filePath) return 0;
+  private async computeSwarmDirFingerprint(): Promise<{ swarmDir: string; fp: string; files: number } | undefined> {
+    if (!this.filePath) return undefined;
     const swarmDir = join(dirname(dirname(this.filePath)), "swarm");
     try {
       const entries = await readdir(swarmDir);
-      if (entries.length === 0) return 0;
+      if (entries.length === 0) return undefined;
       const parts: string[] = [];
       for (const name of entries.sort().slice(0, 32)) {
         try {
@@ -381,23 +405,75 @@ export class AntigravityTranscriptTailer {
           /* skip vanishing temp file */
         }
       }
-      if (parts.length === 0) return 0;
-      const fp = parts.join("|");
-      if (this.lastSwarmDirFingerprint === "") {
-        this.lastSwarmDirFingerprint = fp;
-        return 0;
-      }
-      if (fp === this.lastSwarmDirFingerprint) return 0;
+      if (parts.length === 0) return undefined;
+      return { swarmDir, fp: parts.join("|"), files: parts.length };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Best-effort heartbeat + zero-token live board progress for active `/swarm`
+   * sessions: while the coordinator sleeps waiting for workers/verifier,
+   * `.system_generated/swarm/` (`members.json`, `board.jsonl`) and worker
+   * transcripts keep mutating on disk.
+   */
+  private async pollSwarmArtifacts(): Promise<number> {
+    const dirInfo = await this.computeSwarmDirFingerprint();
+    if (!dirInfo) return 0;
+
+    let emitted = 0;
+    const nowMs = this.opts.now?.() ?? Date.now();
+    const { swarmDir, fp, files } = dirInfo;
+
+    if (this.lastSwarmDirFingerprint === "") {
       this.lastSwarmDirFingerprint = fp;
-      this.lastActivityAtMs = this.opts.now?.() ?? Date.now();
+      if (this.opts.enableSwarmProgress === true && !this.swarmExistedAtSeed) {
+        this.swarmActiveThisTurn = true;
+      }
+    } else if (fp !== this.lastSwarmDirFingerprint) {
+      this.lastSwarmDirFingerprint = fp;
+      this.swarmActiveThisTurn = true;
+      this.lastActivityAtMs = nowMs;
       this.opts.onEvent({
         type: "raw",
-        raw: { source: "transcript_tail_swarm", files: parts.length },
+        raw: { source: "transcript_tail_swarm", files },
       });
-      return 1;
-    } catch {
-      return 0;
+      emitted += 1;
     }
+
+    if (!this.swarmActiveThisTurn || this.stopped) return emitted;
+
+    const snap = await readSwarmLiveSnapshot(swarmDir, (cid) => this.resolveFilePath(cid));
+    if (!snap || this.stopped) return emitted;
+
+    for (const cid of snap.memberConversationIds) {
+      this.trackSubagent(cid);
+    }
+
+    if (snap.markdown === this.lastSwarmProgressMarkdown) return emitted;
+
+    const structuralChanged = snap.structuralKey !== this.lastSwarmStructuralKey;
+    const minIntervalMs = this.opts.swarmProgressIntervalMs ?? DEFAULT_SWARM_PROGRESS_INTERVAL_MS;
+    const throttleElapsed =
+      this.lastSwarmProgressEmitAtMs === 0 || nowMs - this.lastSwarmProgressEmitAtMs >= minIntervalMs;
+
+    if (!structuralChanged && !throttleElapsed) return emitted;
+
+    this.lastSwarmProgressMarkdown = snap.markdown;
+    this.lastSwarmStructuralKey = snap.structuralKey;
+    this.lastSwarmProgressEmitAtMs = nowMs;
+    this.lastActivityAtMs = nowMs;
+    this.opts.onEvent({
+      type: "raw",
+      raw: {
+        source: "transcript_tail_swarm_progress",
+        markdown: snap.markdown,
+        boardMaxSeq: snap.boardMaxSeq,
+      },
+    });
+    emitted += 1;
+    return emitted;
   }
 
   private releaseOpenTailTools(stepIndex: number | undefined): number {
