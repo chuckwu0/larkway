@@ -211,6 +211,14 @@ interface StoredRecord {
 interface StoreFile {
   version: number;
   records: Record<string, StoredRecord>;
+  /**
+   * Optional per-(threadId, botId) `/effort` overrides. Stored separately from
+   * `records` so a bare `/effort <level>` sent before a thread's first turn can
+   * persist immediately without synthesizing a fake SessionRecord (which would
+   * skew `isNewThread`, `rootText` capture, and housekeeping GC). Omitted from
+   * JSON when empty so `sessions.json` stays byte-identical on untouched bots.
+   */
+  effortOverrides?: Record<string, string>;
 }
 
 // ---------------------------------------------------------------------------
@@ -220,6 +228,7 @@ interface StoreFile {
 export class SessionStore {
   readonly #filePath: string;
   readonly #map: Map<string, StoredRecord>;
+  readonly #effortOverrides: Map<string, string>;
 
   /**
    * Serializes every #flush() through one chain — mirrors TaskHandleStore's
@@ -240,9 +249,14 @@ export class SessionStore {
   #touchDirty = false;
   #touchTimer: ReturnType<typeof setTimeout> | undefined;
 
-  private constructor(filePath: string, map: Map<string, StoredRecord>) {
+  private constructor(
+    filePath: string,
+    map: Map<string, StoredRecord>,
+    effortOverrides: Map<string, string> = new Map(),
+  ) {
     this.#filePath = filePath;
     this.#map = map;
+    this.#effortOverrides = effortOverrides;
   }
 
   // -------------------------------------------------------------------------
@@ -337,7 +351,21 @@ export class SessionStore {
       map.set(key, value);
     }
 
-    return new SessionStore(filePath, map);
+    const effortOverrides = new Map<string, string>();
+    const rawOverrides = (file as { effortOverrides?: unknown }).effortOverrides;
+    if (typeof rawOverrides === "object" && rawOverrides !== null && !Array.isArray(rawOverrides)) {
+      for (const [key, value] of Object.entries(rawOverrides as Record<string, unknown>)) {
+        if (typeof value === "string" && value.trim().length > 0) {
+          effortOverrides.set(key, value.trim());
+        } else {
+          console.warn(
+            `[SessionStore] ${filePath} effortOverrides["${key}"] has unexpected shape — skipping it.`,
+          );
+        }
+      }
+    }
+
+    return new SessionStore(filePath, map, effortOverrides);
   }
 
   /**
@@ -547,11 +575,44 @@ export class SessionStore {
   }
 
   /**
-   * Delete a session record.
+   * Look up a persisted thread-level `/effort` override for (threadId, botId).
+   * Returns `undefined` when the thread follows the bot's default effort.
+   */
+  getEffortOverride(threadId: string, botId?: string): string | undefined {
+    return this.#effortOverrides.get(SessionStore.#makeKey(threadId, botId ?? LEGACY_BOT_ID));
+  }
+
+  /**
+   * Persist (or clear, when `effort` is undefined/empty) a thread-level
+   * `/effort` override for (threadId, botId). Atomic-flushes only on change.
+   */
+  async setEffortOverride(
+    threadId: string,
+    botId: string | undefined,
+    effort: string | undefined,
+  ): Promise<void> {
+    const key = SessionStore.#makeKey(threadId, botId ?? LEGACY_BOT_ID);
+    const normalized = effort?.trim();
+    const prev = this.#effortOverrides.get(key);
+    if (!normalized) {
+      if (prev === undefined) return;
+      this.#effortOverrides.delete(key);
+      await this.#flush();
+      return;
+    }
+    if (prev === normalized) return;
+    this.#effortOverrides.set(key, normalized);
+    await this.#flush();
+  }
+
+  /**
+   * Delete a session record (and any companion effort override for the same thread).
    * `botId` defaults to "v1-default" so V1 call sites compile unchanged.
    */
   async delete(threadId: string, botId?: string): Promise<void> {
-    this.#map.delete(SessionStore.#makeKey(threadId, botId ?? LEGACY_BOT_ID));
+    const key = SessionStore.#makeKey(threadId, botId ?? LEGACY_BOT_ID);
+    this.#map.delete(key);
+    this.#effortOverrides.delete(key);
     await this.#flush();
   }
 
@@ -610,6 +671,9 @@ export class SessionStore {
     const file: StoreFile = {
       version: STORE_VERSION,
       records: Object.fromEntries(this.#map),
+      ...(this.#effortOverrides.size > 0
+        ? { effortOverrides: Object.fromEntries(this.#effortOverrides) }
+        : {}),
     };
     const json = JSON.stringify(file, null, 2);
     const tmpPath = `${this.#filePath}.tmp.${process.pid}.${this.#tmpCounter++}`;

@@ -1140,4 +1140,33 @@ describe("CardKit finalize failure: the card left behind", () => {
     expect(footerUpdates.some((s) => s.includes("回答已生成，但被未脱离的预览进程（next dev）拖住退出"))).toBe(true);
     expect(footerUpdates.some((s) => s.includes("回答已生成，但被挂起的后台进程（find）拖住退出"))).toBe(true);
   });
+
+  it("preserves optional statusSuffix across initial card, tool_use updates, and idle recovery", async () => {
+    const { client, calls } = fakeCardKitClient();
+    const handle = await createCardKitProgressHandle({
+      cardKitClient: client,
+      replyToMessageId: "trigger_message",
+      replyInThread: true,
+      facts,
+      statusSuffix: " · ⚡ 思考深度: xhigh（话题锁定）",
+      patchIntervalMs: 0,
+    });
+
+    const createCall = calls.find((c) => c.name === "createCardEntity");
+    expect(JSON.stringify(createCall?.args[0])).toContain("努力回答中... · ⚡ 思考深度: xhigh（话题锁定）");
+
+    handle.handle({ type: "tool_use", toolName: "shell", toolInput: {}, raw: {} });
+    await handle.drain();
+    handle.markIdleWaiting(200_000, { hasBubble: false, toolInFlight: false });
+    await handle.drain();
+    handle.clearIdleWaiting();
+    await handle.drain();
+    handle.close();
+
+    const footerUpdates = calls
+      .filter((c) => c.name === "updateElement" && c.args[1] === "footer_md")
+      .map((c) => (c.args[2] as { content: string }).content);
+    expect(footerUpdates[0]).toBe("努力回答中... · 已用 1 个工具 · ⚡ 思考深度: xhigh（话题锁定）");
+    expect(footerUpdates.at(-1)).toBe("努力回答中... · 已用 1 个工具 · ⚡ 思考深度: xhigh（话题锁定）");
+  });
 });

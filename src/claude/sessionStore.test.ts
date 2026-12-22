@@ -674,3 +674,62 @@ describe("SessionStore needsFreshStart (批H H1)", () => {
     expect(store.list()).toHaveLength(1);
   });
 });
+
+describe("thread effortOverrides persistence", () => {
+  it("persists and reloads effort overrides without synthesizing fake SessionRecords", async () => {
+    const store = await SessionStore.load(sessionsPath);
+    await store.setEffortOverride("om_new_topic", "bot-a", "xhigh");
+    expect(store.getEffortOverride("om_new_topic", "bot-a")).toBe("xhigh");
+    expect(store.getEffortOverride("om_new_topic", "bot-b")).toBeUndefined();
+    // Crucial: bare /effort before turn 1 must NOT create a SessionRecord.
+    expect(store.get("om_new_topic", "bot-a")).toBeUndefined();
+    expect(store.list()).toHaveLength(0);
+
+    const reloaded = await SessionStore.load(sessionsPath);
+    expect(reloaded.getEffortOverride("om_new_topic", "bot-a")).toBe("xhigh");
+
+    await reloaded.setEffortOverride("om_new_topic", "bot-a", undefined);
+    expect(reloaded.getEffortOverride("om_new_topic", "bot-a")).toBeUndefined();
+    // When empty, effortOverrides is omitted from JSON to keep legacy layout clean.
+    const raw = JSON.parse(await readFile(sessionsPath, "utf-8")) as Record<string, unknown>;
+    expect(raw).not.toHaveProperty("effortOverrides");
+  });
+
+  it("preserves effortOverride across markNeedsFreshStart and clears it on delete", async () => {
+    const store = await SessionStore.load(sessionsPath);
+    await store.put({
+      threadId: "om_eff",
+      botId: "bot-a",
+      sessionId: "sess-1",
+      createdTs: 100,
+      lastActiveTs: 200,
+    });
+    await store.setEffortOverride("om_eff", "bot-a", "xhigh");
+
+    await store.markNeedsFreshStart("om_eff", "bot-a", "history-limit", 300);
+    expect(store.getEffortOverride("om_eff", "bot-a")).toBe("xhigh");
+
+    await store.delete("om_eff", "bot-a");
+    expect(store.getEffortOverride("om_eff", "bot-a")).toBeUndefined();
+  });
+
+  it("skips malformed effortOverrides entries safely on load", async () => {
+    await writeFile(
+      sessionsPath,
+      JSON.stringify({
+        version: 2,
+        records: {},
+        effortOverrides: {
+          "om_good::bot-a": "xhigh",
+          "om_bad::bot-a": 123,
+          "om_empty::bot-a": "   ",
+        },
+      }),
+      "utf-8",
+    );
+    const store = await SessionStore.load(sessionsPath);
+    expect(store.getEffortOverride("om_good", "bot-a")).toBe("xhigh");
+    expect(store.getEffortOverride("om_bad", "bot-a")).toBeUndefined();
+    expect(store.getEffortOverride("om_empty", "bot-a")).toBeUndefined();
+  });
+});

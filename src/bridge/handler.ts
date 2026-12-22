@@ -67,6 +67,20 @@ import {
   snapshotMemoryMtimes,
   type MemoryMtimeSnapshot,
 } from "./memoryVisibility.js";
+import {
+  formatEffortFinalTailLine,
+  formatEffortProgressSuffix,
+  formatEffortResetReply,
+  formatEffortSetReply,
+  formatEffortStatusReply,
+  hasEffortInlinePayload,
+  isEffortCommand,
+  normalizeEffortForBackend,
+  parseEffortCommand,
+  resolveEffortCommand,
+  type EffortOverridePolicy,
+  type ResolveEffortResult,
+} from "./effortCommand.js";
 import type { MemoryMetricEvent } from "./memoryMetrics.js";
 import { ensureAgentWorkspace } from "../agent/workspaceStore.js";
 import {
@@ -359,6 +373,8 @@ export interface BridgeHandlerDeps {
     /** Perf plan 批C model/effort knobs — passed through to RunOptions verbatim. */
     model?: string;
     effort?: string;
+    /** Optional per-bot gate for thread-level `/effort` switching. */
+    effort_override?: EffortOverridePolicy;
     /** Explicit opt-in to the host's shared organization knowledge. */
     sharedKnowledge?: boolean;
     /** 批E (E1) continuation-prompt mode — see BotConfig.promptMode. */
@@ -585,6 +601,8 @@ export class BridgeHandler {
   private readonly activeInputs = new Map<string, { handle: RunHandle; chatId: string; sessionPath: string; taskMessageId: string; replyMessageId: () => string | undefined }>();
   private readonly inputDeliveries: InputDeliveryStore;
   private readonly activeTurnStops = new Map<string, () => void>();
+  /** Fallback map used only when an injected SessionStore test double omits effort-override methods. */
+  private readonly fallbackEffortOverrides = new Map<string, string>();
   /** Finished cold turns whose process death has not yet been confirmed. */
   private readonly coldProcessLifetimes = new Set<{
     threadId: string;
@@ -697,6 +715,9 @@ export class BridgeHandler {
   /** Runs outside the work semaphore; only an exact canonical session can receive input. */
   private async deliverToActiveTurn(event: import("../lark/transport.js").LarkMessageEvent, sessionKey: string): Promise<boolean> {
     if ((event.larkway_trigger_type != null && event.larkway_trigger_type !== "card_action") || event.reply_anchor_message_id != null) return false;
+    // Never steer an explicit `/effort ...` command into an already-running turn
+    // (which runs at the previous effort); let it queue cleanly as the next turn.
+    if (isEffortCommand(event)) return false;
     const previous = await this.inputDeliveries.get(event.message_id);
     if (previous && previous.status !== "rejected") {
       this.deps.client.markHandled?.(event.message_id);
@@ -994,6 +1015,44 @@ export class BridgeHandler {
         this.handleStopCommand(key, event, pendingByKey);
         continue;
       }
+      // Thread-level `/effort` command:
+      //   - Bare `/effort`, `/effort <level>`, `/effort default|reset`, and any
+      //     invalid/disallowed `/effort ...` are handled out-of-band (0 token,
+      //     instant reply, never interrupts an in-flight turn or steers into it).
+      //   - Valid inline `/effort <level> <prompt>` (or with attachments) flows
+      //     into normal turn dispatch, where handleOne locks the thread, strips
+      //     the prefix, and executes immediately at the requested effort.
+      const effortCmd = event.larkway_trigger_type == null ? parseEffortCommand(event) : null;
+      if (effortCmd !== null) {
+        const effortResolution = resolveEffortCommand(effortCmd, {
+          backend: this.deps.botConfig?.backend,
+          model: this.deps.botConfig?.model,
+          policy: this.deps.botConfig?.effort_override,
+          senderOpenId: parseMessage(event).senderOpenId,
+          ownerOpenId: this.deps.botConfig?.owner_open_id,
+        });
+        const inlinePayload = hasEffortInlinePayload(effortCmd, event);
+        if (!effortResolution.ok || !inlinePayload) {
+          const inFlight =
+            this.activeTurnStops.has(key) ||
+            this.activeTurnStops.has(sessionKey) ||
+            threadQueues.has(key);
+          const task = this.handleEffortOutOfBand({
+            event,
+            sessionKey,
+            effortResolution,
+            inFlight,
+          })
+            .catch((err: unknown) => {
+              console.error("[bridge.handler] /effort handling failed:", err);
+            })
+            .finally(() => {
+              this.inFlightTurns.delete(task);
+            });
+          this.inFlightTurns.add(task);
+          continue;
+        }
+      }
       // Stamp "received" here — synchronously, before acquire()/handleOne()
       // — so this reflects arrival, not dispatch. See threadReceivedAt above.
       // Stamped under BOTH the queue key and the session key: an ordinary
@@ -1124,6 +1183,204 @@ export class BridgeHandler {
           (droppedCount > 0 ? `; dropped ${droppedCount} queued message(s)` : " (nothing to do)"),
       );
     }
+  }
+
+  private getThreadEffortOverride(threadId: string, botId: string | undefined): string | undefined {
+    const getter = (this.deps.sessionStore as Partial<SessionStore>).getEffortOverride;
+    if (typeof getter === "function") {
+      return getter.call(this.deps.sessionStore, threadId, botId);
+    }
+    return this.fallbackEffortOverrides.get(`${threadId}::${botId ?? "v1-default"}`);
+  }
+
+  private async setThreadEffortOverride(
+    threadId: string,
+    botId: string | undefined,
+    effort: string | undefined,
+  ): Promise<void> {
+    const setter = (this.deps.sessionStore as Partial<SessionStore>).setEffortOverride;
+    if (typeof setter === "function") {
+      await setter.call(this.deps.sessionStore, threadId, botId, effort);
+      return;
+    }
+    const key = `${threadId}::${botId ?? "v1-default"}`;
+    if (effort) this.fallbackEffortOverrides.set(key, effort);
+    else this.fallbackEffortOverrides.delete(key);
+  }
+
+  private async sendEffortReply(
+    event: import("../lark/transport.js").LarkMessageEvent,
+    threadId: string,
+    text: string,
+    opts: { replyInThread: boolean; ok: boolean },
+  ): Promise<void> {
+    try {
+      if (this.deps.postClient) {
+        await this.deps.postClient.createPostReply(
+          event.message_id,
+          buildPostContent({ text, mentions: [], links: [] }),
+          {
+            replyInThread: opts.replyInThread,
+            idempotencyKey: safeIdempotencyKey(
+              `effort-reply:${this.deps.botConfig?.id ?? "default"}:${event.message_id}`,
+            ),
+          },
+        );
+        return;
+      }
+      const card = await this.deps.cardRenderer.start(event.message_id, {
+        replyInThread: opts.replyInThread,
+        threadId,
+      });
+      await card.finalize({
+        finalText: text,
+        success: opts.ok,
+        titleOverride: opts.ok ? "思考深度" : "参数无效",
+        colorOverride: opts.ok ? "neutral" : undefined,
+      });
+    } catch (err) {
+      console.warn("[bridge.handler] /effort reply failed:", err);
+    }
+  }
+
+  private async handleEffortOutOfBand(opts: {
+    event: import("../lark/transport.js").LarkMessageEvent;
+    sessionKey: string;
+    effortResolution: ResolveEffortResult;
+    inFlight: boolean;
+  }): Promise<void> {
+    const { event, sessionKey, effortResolution, inFlight } = opts;
+    this.deps.client.acknowledgeMessage(event.message_id);
+    const botId = this.deps.botConfig?.id;
+    const stickyP2p = isSyntheticSessionKey(sessionKey);
+    const normalizedDefault = normalizeEffortForBackend(
+      this.deps.botConfig?.effort,
+      this.deps.botConfig?.backend,
+      this.deps.botConfig?.model,
+    );
+    const receivedAt = new Date().toISOString();
+    const triggerType =
+      typeof event.root_id === "string" && event.root_id && !isMainChatQuoteReply(event)
+        ? "thread_reply"
+        : "mention";
+
+    if (!effortResolution.ok) {
+      await this.sendEffortReply(event, sessionKey, effortResolution.message, {
+        replyInThread: false,
+        ok: false,
+      });
+      await this.deps.recordRuntimeEvent?.({
+        id: event.message_id,
+        botId,
+        botName: this.deps.botConfig?.name,
+        messageId: event.message_id,
+        threadId: sessionKey,
+        chatId: event.chat_id,
+        senderId: parseMessage(event).senderOpenId,
+        triggerType,
+        textPreview: parseMessage(event).text.slice(0, 120),
+        status: "completed",
+        receivedAt,
+        finishedAt: new Date().toISOString(),
+        statusPath: ["已收到", "/effort 校验未通过"],
+        reason: effortResolution.message,
+      }).catch(() => {});
+      return;
+    }
+
+    if (effortResolution.kind === "query") {
+      const threadOverride = this.getThreadEffortOverride(sessionKey, botId);
+      const reply = formatEffortStatusReply({
+        threadOverride,
+        defaultEffort: normalizedDefault,
+        model: this.deps.botConfig?.model,
+        spec: effortResolution.spec,
+        allowedLevels: effortResolution.allowedLevels,
+        enabled: effortResolution.enabled,
+        stickyP2p,
+      });
+      await this.sendEffortReply(event, sessionKey, reply, { replyInThread: false, ok: true });
+      await this.deps.recordRuntimeEvent?.({
+        id: event.message_id,
+        botId,
+        botName: this.deps.botConfig?.name,
+        messageId: event.message_id,
+        threadId: sessionKey,
+        chatId: event.chat_id,
+        senderId: parseMessage(event).senderOpenId,
+        triggerType,
+        textPreview: "/effort",
+        status: "completed",
+        receivedAt,
+        finishedAt: new Date().toISOString(),
+        effectiveEffort: threadOverride ?? normalizedDefault,
+        effortSource: threadOverride ? "thread" : "default",
+        statusPath: ["已收到", "/effort 状态查询"],
+      }).catch(() => {});
+      return;
+    }
+
+    if (effortResolution.kind === "set") {
+      const opensNewTopic = !stickyP2p && !(typeof event.root_id === "string" && event.root_id);
+      await this.setThreadEffortOverride(sessionKey, botId, effortResolution.level);
+      const reply = formatEffortSetReply({
+        level: effortResolution.level,
+        defaultEffort: normalizedDefault,
+        aliasedFrom: effortResolution.aliasedFrom,
+        inFlight,
+        openedNewTopic: opensNewTopic,
+        stickyP2p,
+      });
+      await this.sendEffortReply(event, sessionKey, reply, {
+        replyInThread: opensNewTopic,
+        ok: true,
+      });
+      await this.deps.recordRuntimeEvent?.({
+        id: event.message_id,
+        botId,
+        botName: this.deps.botConfig?.name,
+        messageId: event.message_id,
+        threadId: sessionKey,
+        chatId: event.chat_id,
+        senderId: parseMessage(event).senderOpenId,
+        triggerType,
+        textPreview: parseMessage(event).text.slice(0, 120),
+        status: "completed",
+        receivedAt,
+        finishedAt: new Date().toISOString(),
+        effectiveEffort: effortResolution.level,
+        effortSource: "thread",
+        statusPath: ["已收到", `/effort 锁定 ${effortResolution.level}`],
+      }).catch(() => {});
+      return;
+    }
+
+    const hadOverride = this.getThreadEffortOverride(sessionKey, botId) !== undefined;
+    await this.setThreadEffortOverride(sessionKey, botId, undefined);
+    const reply = formatEffortResetReply({
+      defaultEffort: normalizedDefault,
+      hadOverride,
+      inFlight,
+      stickyP2p,
+    });
+    await this.sendEffortReply(event, sessionKey, reply, { replyInThread: false, ok: true });
+    await this.deps.recordRuntimeEvent?.({
+      id: event.message_id,
+      botId,
+      botName: this.deps.botConfig?.name,
+      messageId: event.message_id,
+      threadId: sessionKey,
+      chatId: event.chat_id,
+      senderId: parseMessage(event).senderOpenId,
+      triggerType,
+      textPreview: parseMessage(event).text.slice(0, 120),
+      status: "completed",
+      receivedAt,
+      finishedAt: new Date().toISOString(),
+      effectiveEffort: normalizedDefault,
+      effortSource: "default",
+      statusPath: ["已收到", "/effort 恢复默认"],
+    }).catch(() => {});
   }
 
   // ---------------------------------------------------------------------------
@@ -1343,6 +1600,52 @@ export class BridgeHandler {
     // (`threadId = messageId`), so an in-topic `/stop` arrives with
     // `root_id = messageId` (run()'s key = messageId, not the quoted root).
     stopKey = queueKey ? (mainChatQuote && !taskCardAnchorId ? threadId : queueKey) : undefined;
+    // Inline `/effort <level> <prompt>` (or `/effort default <prompt>`): runs
+    // AFTER task-card rekeying so the lock binds to the final canonical
+    // `threadId`. Strips the command prefix from `parsed.text` before any
+    // prompt rendering, transcript write, or rootText capture.
+    const inlineEffortCmd = event.larkway_trigger_type == null ? parseEffortCommand(event) : null;
+    if (inlineEffortCmd && inlineEffortCmd.kind !== "query") {
+      const inlineEffortRes = resolveEffortCommand(inlineEffortCmd, {
+        backend: this.deps.botConfig?.backend,
+        model: this.deps.botConfig?.model,
+        policy: this.deps.botConfig?.effort_override,
+        senderOpenId,
+        ownerOpenId: this.deps.botConfig?.owner_open_id,
+      });
+      if (inlineEffortRes.ok) {
+        if (inlineEffortRes.kind === "set") {
+          await this.setThreadEffortOverride(threadId, botId, inlineEffortRes.level);
+          parsed.text = inlineEffortRes.prompt;
+        } else if (inlineEffortRes.kind === "reset") {
+          await this.setThreadEffortOverride(threadId, botId, undefined);
+          parsed.text = inlineEffortRes.prompt;
+        }
+      }
+    }
+    const threadEffortOverride = this.getThreadEffortOverride(threadId, botId);
+    const configuredDefaultEffort = this.deps.botConfig?.effort;
+    const normalizedDefaultEffort = normalizeEffortForBackend(
+      configuredDefaultEffort,
+      this.deps.botConfig?.backend,
+      this.deps.botConfig?.model,
+    );
+    const effectiveEffort = threadEffortOverride ?? configuredDefaultEffort;
+    const effortSource: "thread" | "default" = threadEffortOverride ? "thread" : "default";
+    const normalizedEffectiveEffort = normalizeEffortForBackend(
+      effectiveEffort,
+      this.deps.botConfig?.backend,
+      this.deps.botConfig?.model,
+    );
+    const isNonDefaultEffort =
+      Boolean(threadEffortOverride) &&
+      normalizedEffectiveEffort !== normalizedDefaultEffort;
+    const effortStatusSuffix = isNonDefaultEffort
+      ? formatEffortProgressSuffix(threadEffortOverride!)
+      : "";
+    const effortTailLine = isNonDefaultEffort
+      ? formatEffortFinalTailLine(threadEffortOverride!, normalizedDefaultEffort)
+      : undefined;
     // v3.3 adversarial review round 2 (docs/task-handle.md §13.4): capture
     // THIS turn's own receipt timestamp NOW, at turn start — not by re-
     // reading `this.threadReceivedAt` later at writeback/finalize time. A
@@ -1492,6 +1795,8 @@ export class BridgeHandler {
       textPreview: parsed.text.slice(0, 120),
       status: "received",
       receivedAt: new Date(this.perfEnqueueAt.get(event) ?? eventStartedAt).toISOString(),
+      effectiveEffort: normalizedEffectiveEffort,
+      effortSource,
       statusPath: ["已收到"],
       reason: "已进入 bridge，准备创建处理卡片。",
     });
@@ -2018,6 +2323,7 @@ export class BridgeHandler {
                 triggerMessageId: messageId,
               },
               initialStatusText: "努力回答中...",
+              ...(effortStatusSuffix ? { statusSuffix: effortStatusSuffix } : {}),
               cot: cotCardOption,
               onCotPanelCreated: (elementId) => {
                 // Persist the reasoning panel's element id (cardkitFile's
@@ -2949,7 +3255,8 @@ export class BridgeHandler {
             ? { larkCliConfigDir: resolveBotLarkCliDir(this.deps.botConfig.id) }
             : {}),
           model: this.deps.botConfig?.model,
-          effort: this.deps.botConfig?.effort,
+          effort: effectiveEffort,
+          ...(threadEffortOverride ? { effortOverride: true } : {}),
           onPerfMarker: (marker, atMs) => {
             if (!(marker in perfMarkers)) perfMarkers[marker] = atMs;
           },
@@ -3513,6 +3820,8 @@ export class BridgeHandler {
             promptChars: prompt.length,
             wrapperChars: prompt.length - userTextChars,
             promptMode: currentIsNewThread || forceFreshSession || promptMode === "full" ? "full" : "delta",
+            ...(normalizedEffectiveEffort ? { effectiveEffort: normalizedEffectiveEffort } : {}),
+            ...(threadEffortOverride ? { effortSource } : {}),
             exitCode: result.exitCode,
             toolUseCount: toolUseTotalCount,
             // Spawn → done: not the lane wait or the cleanup above.
@@ -4319,6 +4628,9 @@ export class BridgeHandler {
             mechanicalTailLines.push(
               `ℹ️ 已自动清理阻塞退出的挂起后台进程（${[...reapedStallLabels].join("、")}），本次答复完整无损。`,
             );
+          }
+          if (effortTailLine) {
+            mechanicalTailLines.push(effortTailLine);
           }
           const cardBodyWithTail =
             mechanicalTailLines.length > 0

@@ -112,6 +112,8 @@ export interface PerfSample {
   /** Size of the submitted prompt in JS characters; never a token estimate. */
   promptChars?: number;
   promptMode?: "full" | "delta";
+  effectiveEffort?: string;
+  effortSource?: "default" | "thread";
   /** Time to the first trusted answer event, excluding internal narration. */
   spawnToFirstAnswerMs?: number;
   /** Native runner result; absent for a rejected attempt. */

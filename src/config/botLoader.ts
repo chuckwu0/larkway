@@ -505,6 +505,20 @@ export const BotConfigSchema = z.object({
   effort: z.string().min(1).optional(),
 
   /**
+   * Optional gate for thread-level `/effort` switching in Feishu.
+   * Omitted = enabled for all users who can mention this bot, across all
+   * levels supported by the configured backend/model.
+   */
+  effort_override: z
+    .object({
+      enabled: z.boolean().optional(),
+      allowed_levels: z.array(z.string().min(1)).optional(),
+      xhigh_owner_only: z.boolean().optional(),
+    })
+    .strict()
+    .optional(),
+
+  /**
    * 批E (E1) — continuation-prompt mode. "delta" renders continuation turns
    * as dynamic facts + a 3-line contract anchor instead of re-sending every
    * static block (state contract, L2 memory, workspace block, peers) that is
@@ -767,7 +781,11 @@ export async function loadBotsDetailed(botsDir: string): Promise<LoadBotsResult>
     // otherwise silently reach the CLI and fail the bot's spawn every turn
     // with no upfront signal. Advisory only — matches the existing
     // doctor/warn style (never blocks startup over it).
-    if (bot.effort && !KNOWN_EFFORT_VALUES.has(bot.effort) && !(bot.backend === "antigravity" && bot.effort === "xhigh")) {
+    if (
+      bot.effort &&
+      !KNOWN_EFFORT_VALUES.has(bot.effort) &&
+      !((bot.backend === "antigravity" || bot.backend === "codex" || bot.backend === "pi") && bot.effort === "xhigh")
+    ) {
       console.warn(
         `[botLoader] Bot "${bot.id}" effort "${bot.effort}" is not one of the known values ` +
           `(${[...KNOWN_EFFORT_VALUES].join(", ")}). Continuing — the value is still passed ` +

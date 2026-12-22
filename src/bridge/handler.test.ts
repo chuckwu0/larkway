@@ -9226,3 +9226,320 @@ describe("live topic input and progress", () => {
     }
   });
 });
+
+describe("thread-level /effort command", () => {
+  it("handles bare /effort query out-of-band with 0 runner spawns", async () => {
+    const event = { ...makeEvent(), content: JSON.stringify({ text: "/effort" }) };
+    const { client } = makeClient(event);
+    const { renderer } = makeCardRenderer();
+    const { store } = makeSessionStore();
+    const post = makePostClient();
+    const handler = new BridgeHandler({
+      client: client as never,
+      cardRenderer: renderer as never,
+      sessionStore: store as never,
+      conventions: makeConventions(),
+      postClient: post.client,
+      botConfig: {
+        id: "bot-eff",
+        name: "EffBot",
+        backend: "antigravity",
+        model: "gemini-4-neon",
+        effort: "high",
+      },
+    });
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+    expect(runnerBackends).toHaveLength(0);
+    expect(post.calls).toHaveLength(1);
+    expect(JSON.stringify(post.calls[0])).toContain("当前思考深度：high（跟随默认 · gemini-4-neon）");
+    expect(JSON.stringify(post.calls[0])).toContain("low · medium · high · xhigh");
+  });
+
+  it("locks entire thread on inline /effort xhigh <prompt>, strips prefix, shows card hints, and resets on /effort default", async () => {
+    await seedRepoCachePath();
+    const { SessionStore } = await import("../claude/sessionStore.js");
+    const realStore = await SessionStore.load(join(root, "effort-sessions.json"));
+    const recordedRunOpts: Array<{ prompt: string; effort?: string; effortOverride?: boolean }> = [];
+    runClaudeImpl = (opts: unknown) => {
+      const o = opts as { prompt: string; effort?: string; effortOverride?: boolean };
+      recordedRunOpts.push({ prompt: o.prompt, effort: o.effort, effortOverride: o.effortOverride });
+      return {
+        events: (async function* () {
+          yield { type: "system_init", sessionId: "sess-eff-1", raw: {} };
+          yield { type: "answer_snapshot", text: "评审结论 OK", raw: {} };
+        })(),
+        done: Promise.resolve({ exitCode: 0, sessionId: "sess-eff-1" }),
+        kill: () => {},
+      };
+    };
+
+    const events = [
+      // Turn 1: new topic with inline `/effort xhigh 帮我评审方案`
+      { ...makeEvent(), message_id: "om_t1", content: JSON.stringify({ text: "@_user_1 /effort xhigh 帮我评审方案" }) },
+      // Turn 2: normal follow-up inside the topic — must inherit xhigh
+      { ...makeEvent(), message_id: "om_t2", root_id: "om_t1", content: JSON.stringify({ text: "再补一下安全风险" }) },
+      // Bare `/effort default` inside the topic — 0 spawn reset
+      { ...makeEvent(), message_id: "om_reset", root_id: "om_t1", content: JSON.stringify({ text: "/effort default" }) },
+      // Turn 3: follow-up after reset — must run at default high with zero tail hint
+      { ...makeEvent(), message_id: "om_t3", root_id: "om_t1", content: JSON.stringify({ text: "写完结论收尾吧" }) },
+    ];
+    let idx = 0;
+    const client = {
+      async *events() {
+        for (const ev of events) {
+          idx++;
+          yield ev;
+          // Let each step finish so the serial sequence is deterministic in this test.
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      },
+      markHandled: () => {},
+      acknowledgeMessage: () => {},
+      close: async () => {},
+    };
+    const cards = makeCardRenderer();
+    const post = makePostClient();
+    const handler = new BridgeHandler({
+      client: client as never,
+      cardRenderer: cards.renderer as never,
+      sessionStore: realStore,
+      conventions: makeConventions(),
+      postClient: post.client,
+      botConfig: {
+        id: "bot-eff",
+        name: "EffBot",
+        backend: "antigravity",
+        model: "gemini-4-neon",
+        effort: "high",
+      },
+    });
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+    await realStore.close();
+
+    expect(idx).toBe(4);
+    expect(recordedRunOpts).toHaveLength(3);
+    // Turn 1: xhigh + stripped prefix
+    expect(recordedRunOpts[0]!.effort).toBe("xhigh");
+    expect(recordedRunOpts[0]!.effortOverride).toBe(true);
+    expect(recordedRunOpts[0]!.prompt).toContain("帮我评审方案");
+    expect(recordedRunOpts[0]!.prompt).not.toContain("/effort xhigh");
+    // Turn 2: inherited xhigh
+    expect(recordedRunOpts[1]!.effort).toBe("xhigh");
+    expect(recordedRunOpts[1]!.effortOverride).toBe(true);
+    // Turn 3: back to default high
+    expect(recordedRunOpts[2]!.effort).toBe("high");
+    expect(recordedRunOpts[2]!.effortOverride).toBeUndefined();
+
+    // rootText captured without `/effort xhigh` prefix
+    expect(realStore.get("om_t1", "bot-eff")?.rootText).toBe("帮我评审方案");
+
+    // Non-default turns carry the light tail hint; default turn stays zero-noise.
+    expect(cards.finalizeArgs[0]!.finalText).toContain("⚡ 当前话题已锁定 xhigh · 发 /effort default 恢复默认 high");
+    expect(cards.finalizeArgs[1]!.finalText).toContain("⚡ 当前话题已锁定 xhigh · 发 /effort default 恢复默认 high");
+    expect(cards.finalizeArgs[2]!.finalText).not.toContain("⚡ 当前话题已锁定");
+
+    // Bare `/effort default` sent a 0-token post receipt
+    expect(post.calls).toHaveLength(1);
+    expect(JSON.stringify(post.calls[0])).toContain("已恢复跟随 Bot 默认思考深度（high）");
+  });
+
+  it("opens a new topic on bare /effort xhigh in group main chat and inherits on first topic reply", async () => {
+    await seedRepoCachePath();
+    const { SessionStore } = await import("../claude/sessionStore.js");
+    const realStore = await SessionStore.load(join(root, "effort-mainchat.json"));
+    const recordedRunOpts: Array<{ effort?: string; effortOverride?: boolean }> = [];
+    runClaudeImpl = (opts: unknown) => {
+      const o = opts as { effort?: string; effortOverride?: boolean };
+      recordedRunOpts.push({ effort: o.effort, effortOverride: o.effortOverride });
+      return {
+        events: (async function* () {
+          yield { type: "system_init", sessionId: "sess-new-topic", raw: {} };
+          yield { type: "answer_snapshot", text: "好的", raw: {} };
+        })(),
+        done: Promise.resolve({ exitCode: 0, sessionId: "sess-new-topic" }),
+        kill: () => {},
+      };
+    };
+
+    const client = {
+      async *events() {
+        yield { ...makeEvent(), message_id: "om_lock_root", content: JSON.stringify({ text: "/effort xhigh" }) };
+        await new Promise((r) => setTimeout(r, 25));
+        yield { ...makeEvent(), message_id: "om_first_q", root_id: "om_lock_root", content: JSON.stringify({ text: "分析这个问题" }) };
+      },
+      markHandled: () => {},
+      acknowledgeMessage: () => {},
+      close: async () => {},
+    };
+    const cards = makeCardRenderer();
+    const post = makePostClient();
+    const handler = new BridgeHandler({
+      client: client as never,
+      cardRenderer: cards.renderer as never,
+      sessionStore: realStore,
+      conventions: makeConventions(),
+      postClient: post.client,
+      botConfig: { id: "bot-eff", name: "EffBot", backend: "antigravity", model: "gemini-4-neon", effort: "high" },
+    });
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+    await realStore.close();
+
+    expect(post.calls).toHaveLength(1);
+    expect(post.calls[0]!.replyInThread).toBe(true);
+    expect(JSON.stringify(post.calls[0])).toContain("已在此话题锁定思考深度为 xhigh");
+    expect(recordedRunOpts).toEqual([{ effort: "xhigh", effortOverride: true }]);
+  });
+
+  it("handles bare /effort out-of-band without interrupting or steering an in-flight turn, and does not steer inline /effort", async () => {
+    await seedRepoCachePath();
+    const { SessionStore } = await import("../claude/sessionStore.js");
+    const realStore = await SessionStore.load(join(root, "effort-inflight.json"));
+    let started!: () => void;
+    let finishFirst!: () => void;
+    const firstStarted = new Promise<void>((r) => { started = r; });
+    const firstGate = new Promise<void>((r) => { finishFirst = r; });
+    const steer = vi.fn(async () => ({ status: "accepted" as const, threadId: "t1", turnId: "turn1" }));
+    const recordedEfforts: Array<string | undefined> = [];
+    let runs = 0;
+    runClaudeImpl = (opts: unknown) => {
+      const o = opts as { effort?: string };
+      recordedEfforts.push(o.effort);
+      runs++;
+      const isFirst = runs === 1;
+      return {
+        events: (async function* () {
+          yield { type: "system_init", sessionId: "sess-inflight", raw: {} };
+          if (isFirst) {
+            started();
+            await firstGate;
+          }
+          yield { type: "answer_snapshot", text: isFirst ? "turn1 done" : "turn2 done", raw: {} };
+        })(),
+        done: (isFirst ? firstGate : Promise.resolve()).then(() => ({ exitCode: 0, sessionId: "sess-inflight" })),
+        kill: finishFirst,
+        steer,
+      };
+    };
+
+    const post = makePostClient();
+    const client = {
+      async *events() {
+        yield { ...makeEvent(), message_id: "om_root", content: JSON.stringify({ text: "跑一个长任务" }) };
+        await firstStarted;
+        // Bare /effort xhigh while turn 1 is running → instant 0-token reply, no kill/steer
+        yield { ...makeEvent(), message_id: "om_oob_set", root_id: "om_root", content: JSON.stringify({ text: "/effort xhigh" }) };
+        await new Promise((r) => setTimeout(r, 20));
+        // Inline /effort low <prompt> while turn 1 is running → must NOT steer into turn 1; queues for turn 2
+        yield { ...makeEvent(), message_id: "om_inline_q", root_id: "om_root", content: JSON.stringify({ text: "/effort low 下一步简答" }) };
+        await new Promise((r) => setTimeout(r, 20));
+        finishFirst();
+      },
+      markHandled: () => {},
+      acknowledgeMessage: () => {},
+      close: async () => {},
+    };
+    const cards = makeCardRenderer();
+    const handler = new BridgeHandler({
+      client: client as never,
+      cardRenderer: cards.renderer as never,
+      sessionStore: realStore,
+      conventions: makeConventions(),
+      postClient: post.client,
+      botConfig: { id: "bot-eff", name: "EffBot", backend: "codex", model: "gpt-5.4", effort: "high" },
+    });
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+    await realStore.close();
+
+    expect(steer).not.toHaveBeenCalled();
+    expect(post.calls).toHaveLength(1);
+    expect(JSON.stringify(post.calls[0])).toContain("下一轮起生效");
+    expect(recordedEfforts).toEqual(["high", "low"]);
+  });
+
+  it("rejects invalid inline /effort out-of-band without spawning agent or mutating existing override", async () => {
+    const { SessionStore } = await import("../claude/sessionStore.js");
+    const realStore = await SessionStore.load(join(root, "effort-invalid.json"));
+    await realStore.setEffortOverride("om_root", "bot-eff", "xhigh");
+
+    const event = {
+      ...makeEvent(),
+      message_id: "om_bad",
+      root_id: "om_root",
+      content: JSON.stringify({ text: "/effort ultra 帮我评审" }),
+    };
+    const { client } = makeClient(event);
+    const { renderer } = makeCardRenderer();
+    const post = makePostClient();
+    const handler = new BridgeHandler({
+      client: client as never,
+      cardRenderer: renderer as never,
+      sessionStore: realStore,
+      conventions: makeConventions(),
+      postClient: post.client,
+      botConfig: { id: "bot-eff", name: "EffBot", backend: "antigravity", model: "gemini-4-neon", effort: "high" },
+    });
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+    await realStore.close();
+
+    expect(runnerBackends).toHaveLength(0);
+    expect(realStore.getEffortOverride("om_root", "bot-eff")).toBe("xhigh");
+    expect(post.calls).toHaveLength(1);
+    expect(post.calls[0]!.content).toContain('不支持的思考深度 \\"ultra\\"');
+  });
+
+  it("does not coalesce a queued /effort command into an earlier queued normal message", async () => {
+    const { canCoalesceFollowup } = await import("./turnHelpers.js");
+    const primary = { ...makeEvent(), message_id: "om_a", root_id: "om_root", content: JSON.stringify({ text: "先查下日志" }) } as never;
+    const normalCandidate = { ...makeEvent(), message_id: "om_b", root_id: "om_root", content: JSON.stringify({ text: "顺便看下配置" }) } as never;
+    const effortCandidate = { ...makeEvent(), message_id: "om_c", root_id: "om_root", content: JSON.stringify({ text: "/effort xhigh 顺便深度审查" }) } as never;
+
+    expect(canCoalesceFollowup(primary, normalCandidate)).toBe(true);
+    expect(canCoalesceFollowup(primary, effortCandidate)).toBe(false);
+  });
+
+  it("ignores synthetic card_action events whose text starts with /effort", async () => {
+    await seedRepoCachePath();
+    const recordedRunOpts: Array<{ prompt: string; effort?: string }> = [];
+    runClaudeImpl = (opts: unknown) => {
+      const o = opts as { prompt: string; effort?: string };
+      recordedRunOpts.push({ prompt: o.prompt, effort: o.effort });
+      return {
+        events: (async function* () {
+          yield { type: "system_init", sessionId: "sess-card-act", raw: {} };
+          yield { type: "answer_snapshot", text: "收到选择", raw: {} };
+        })(),
+        done: Promise.resolve({ exitCode: 0, sessionId: "sess-card-act" }),
+        kill: () => {},
+      };
+    };
+    const event = {
+      ...makeEvent(),
+      message_id: "om_card_act",
+      root_id: "om_root",
+      larkway_trigger_type: "card_action",
+      content: JSON.stringify({ text: "/effort xhigh" }),
+    };
+    const { client } = makeClient(event);
+    const { renderer } = makeCardRenderer();
+    const { store } = makeSessionStore();
+    const post = makePostClient();
+    const handler = new BridgeHandler({
+      client: client as never,
+      cardRenderer: renderer as never,
+      sessionStore: store as never,
+      conventions: makeConventions(),
+      postClient: post.client,
+      botConfig: { id: "bot-eff", name: "EffBot", backend: "antigravity", model: "gemini-4-neon", effort: "high" },
+    });
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+    expect(post.calls).toHaveLength(0);
+    expect(recordedRunOpts).toHaveLength(1);
+    expect(recordedRunOpts[0]!.effort).toBe("high");
+  });
+});

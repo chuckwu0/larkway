@@ -46,6 +46,8 @@ export interface RuntimeEventRecord {
   startedAt?: string;
   finishedAt?: string;
   durationMs?: number;
+  effectiveEffort?: string;
+  effortSource?: "default" | "thread";
   statusPath: string[];
 }
 
@@ -81,6 +83,8 @@ export interface RuntimeEventPatch {
   startedAt?: string;
   finishedAt?: string;
   durationMs?: number;
+  effectiveEffort?: string;
+  effortSource?: "default" | "thread";
   statusPath?: string[];
   appendPath?: string | string[];
 }
@@ -158,6 +162,8 @@ async function upsertRuntimeEventUnlocked(
     startedAt: patch.startedAt ?? prev?.startedAt,
     finishedAt: patch.finishedAt ?? prev?.finishedAt,
     durationMs: patch.durationMs ?? prev?.durationMs,
+    effectiveEffort: patch.effectiveEffort ?? prev?.effectiveEffort,
+    effortSource: patch.effortSource ?? prev?.effortSource,
     statusPath,
   };
 

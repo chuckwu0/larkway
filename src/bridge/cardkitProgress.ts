@@ -114,6 +114,12 @@ export interface CreateCardKitProgressHandleOpts {
     triggerMessageId: string;
   };
   initialStatusText?: string;
+  /**
+   * Optional suffix appended to the normal progress status line (both initial
+   * and after tool_use / idle recovery), e.g. ` · ⚡ 思考深度: xhigh（话题锁定）`
+   * when a thread overrides the bot's default effort. Absent/empty = unchanged.
+   */
+  statusSuffix?: string;
   patchIntervalMs?: number;
   /** Soft budget before patch cadence backs off (A6) — no longer a hard stop. */
   maxProgressUpdates?: number;
@@ -176,10 +182,11 @@ function summarizeError(err: unknown): string {
   return message.replace(/\s+/g, " ").trim().slice(0, 240) || "unknown error";
 }
 
-function toolStatusText(toolUseCount: number): string {
-  return toolUseCount > 0
+function toolStatusText(toolUseCount: number, statusSuffix = ""): string {
+  const base = toolUseCount > 0
     ? `努力回答中... · 已用 ${toolUseCount} 个工具`
     : "努力回答中...";
+  return statusSuffix ? `${base}${statusSuffix}` : base;
 }
 
 /** Human-readable silence, seconds under two minutes so short waits aren't rounded up. */
@@ -321,6 +328,7 @@ class LiveCardKitProgressHandle implements CardKitProgressHandle {
   private cotQueued = false;
   /** WP-4: footer text the latest status update asked for / the card shows. */
   private statusText: string;
+  private readonly statusSuffix: string;
   /**
    * undefined after a failed update: CardKit may or may not have applied it
    * (e.g. the call landed but onSequenceCommitted threw), so the next status
@@ -366,6 +374,7 @@ class LiveCardKitProgressHandle implements CardKitProgressHandle {
     maxProgressUpdates: number;
     /** Footer the card was created with. */
     initialStatusText: string;
+    statusSuffix?: string;
     cot?: { detail: "brief" | "detailed" };
     onCotPanelCreated?: (elementId: string) => void;
     onSequenceCommitted?: (sequence: number) => Promise<void>;
@@ -381,6 +390,7 @@ class LiveCardKitProgressHandle implements CardKitProgressHandle {
     this.patchIntervalMs = opts.patchIntervalMs;
     this.maxProgressUpdates = opts.maxProgressUpdates;
     this.statusText = opts.initialStatusText;
+    this.statusSuffix = opts.statusSuffix ?? "";
     this.lastCommittedStatus = opts.initialStatusText;
     this.cotDetail = opts.cot?.detail;
     this.onCotPanelCreated = opts.onCotPanelCreated;
@@ -411,7 +421,7 @@ class LiveCardKitProgressHandle implements CardKitProgressHandle {
     if (this.cotDetail) this.handleCot(event);
     if (event.type === "tool_use") {
       this.recordToolUse();
-      this.patchStatus(toolStatusText(this.metrics.toolUseCount));
+      this.patchStatus(toolStatusText(this.metrics.toolUseCount, this.statusSuffix));
       return;
     }
     if (event.type === "answer_delta") {
@@ -608,7 +618,7 @@ class LiveCardKitProgressHandle implements CardKitProgressHandle {
     // Back to the normal line. Repatched explicitly because the answer path
     // patches the ANSWER element, not the footer — without this a turn that
     // resumes with pure token output would keep showing 仍在等待 to the end.
-    this.patchStatus(toolStatusText(this.metrics.toolUseCount));
+    this.patchStatus(toolStatusText(this.metrics.toolUseCount, this.statusSuffix));
   }
 
   // ── COT-in-card (方案 B) ────────────────────────────────────────────────
@@ -1017,7 +1027,8 @@ export async function createCardKitProgressHandle(
   opts: CreateCardKitProgressHandleOpts,
 ): Promise<CardKitProgressHandle> {
   const key = idempotencyKey(opts.facts);
-  const initialStatusText = opts.initialStatusText ?? "努力回答中...";
+  const statusSuffix = opts.statusSuffix ?? "";
+  const initialStatusText = `${opts.initialStatusText ?? "努力回答中..."}${statusSuffix}`;
   const initialCard = buildCardKitInitialCard({ footerText: initialStatusText });
   const created = opts.cardKitClient.createCardReply
     ? await opts.cardKitClient.createCardReply(
@@ -1050,6 +1061,7 @@ export async function createCardKitProgressHandle(
     patchIntervalMs: opts.patchIntervalMs ?? DEFAULT_PATCH_INTERVAL_MS,
     maxProgressUpdates: opts.maxProgressUpdates ?? DEFAULT_MAX_PROGRESS_UPDATES,
     initialStatusText,
+    statusSuffix,
     cot: opts.cot,
     onCotPanelCreated: opts.onCotPanelCreated,
     onSequenceCommitted: opts.onSequenceCommitted,

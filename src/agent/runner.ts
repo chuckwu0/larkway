@@ -190,7 +190,16 @@ export interface RunOptions {
    * mapping).
    * @default undefined
    */
+  /**
+   * Optional per-turn effort/thinking level passed to the backend CLI.
+   * For `LiveCodexRunner`, this is normally the boot-time bot default and is
+   * superseded by live-reloaded `prepared.settings.effort`; set
+   * `effortOverride: true` when this value came from an explicit thread-level
+   * `/effort` command so it takes precedence over the bot/host default.
+   */
   effort?: string;
+  /** True when `effort` is an explicit per-thread `/effort` override. */
+  effortOverride?: boolean;
   /** Codex native per-turn tier; null clears a previously selected tier. */
   serviceTier?: string | null;
   /**

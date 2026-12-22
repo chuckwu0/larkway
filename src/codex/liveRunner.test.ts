@@ -373,4 +373,24 @@ describe("stat-cached native settings fast path", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("honors explicit per-thread effortOverride over live-reloaded default effort", async () => {
+    const f = fixture();
+    f.set({ model: "gpt-5.4", effort: "high" });
+    const t1 = f.runner.run({ prompt: "locked", effort: "xhigh", effortOverride: true });
+    await tick();
+    expect(f.pools[0]!.calls[0]).toMatchObject({ model: "gpt-5.4", effort: "xhigh" });
+    expect(f.runner.status.activeTurns[0]?.effort).toBe("xhigh");
+    f.pools[0]!.finish();
+    await t1.done;
+
+    // Without effortOverride, live-reloaded bot/host default still wins.
+    f.set({ model: "gpt-5.4", effort: "medium" });
+    const t2 = f.runner.run({ prompt: "default", effort: "stale-boot-high" });
+    await tick();
+    expect(f.pools[0]!.calls[1]).toMatchObject({ model: "gpt-5.4", effort: "medium" });
+    expect(f.runner.status.activeTurns[0]?.effort).toBe("medium");
+    f.pools[0]!.finish();
+    await t2.done;
+  });
 });

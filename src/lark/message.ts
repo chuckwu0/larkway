@@ -146,7 +146,7 @@ export function parseTodoShareContent(rawContent: string): TodoShareContent | nu
  * Parse event.content (a JSON string) and extract plain text.
  * Falls back to the raw content string and emits a console.warn on parse error.
  */
-function extractText(event: LarkMessageEvent): string {
+export function extractText(event: LarkMessageEvent): string {
   let parsed: Record<string, unknown>;
   try {
     parsed = JSON.parse(event.content) as Record<string, unknown>;

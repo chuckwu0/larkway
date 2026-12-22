@@ -1041,6 +1041,7 @@ async function runV2Mode({
         taskHandle: effectiveTaskHandleTasklistGuid ? { tasklistGuid: effectiveTaskHandleTasklistGuid } : undefined,
         model: bot.model,
         effort: bot.effort,
+        effort_override: bot.effort_override,
         sharedKnowledge: bot.sharedKnowledge,
         promptMode: bot.promptMode,
         p2pStickySession: bot.p2pStickySession,
