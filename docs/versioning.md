@@ -105,7 +105,8 @@
 | v0.3.98 | v0.3.98 | patch / 已发布 | set non-interactive defaults (npm_config_yes=false, GIT_TERMINAL_PROMPT=0) in agent child env to prevent headless npx/git prompt hangs |
 | v0.3.99 | v0.3.99 | patch / 已发布 | track active Antigravity subagent transcript growth as turn heartbeats so subagent runs do not trigger false model-silent notices |
 | v0.3.100 | v0.3.100 | patch / 已发布 | main-chat quote-replies open a Feishu topic thread on the user's message with aligned session key, quoted_message pointer, and in-topic serialization |
-| v0.3.101 | v0.3.101 | 当前 patch / 已发布 | sample instantaneous Linux /proc CPU% for background process inspection and recognize _mocha |
+| v0.3.101 | v0.3.101 | patch / 已发布 | sample instantaneous Linux /proc CPU% for background process inspection and recognize _mocha |
+| v0.3.102 | v0.3.102 | 当前 patch / 已发布 | feat(bridge): thread-level /effort switching across backends, persistent thread overrides, and non-default CardKit hints |
 
 ## 使用原则
 
@@ -218,4 +219,5 @@ v0.3.98       = set non-interactive defaults (npm_config_yes=false, GIT_TERMINAL
 v0.3.99       = track active Antigravity subagent transcript growth as turn heartbeats so subagent runs do not trigger false model-silent notices
 v0.3.100      = main-chat quote-replies open a Feishu topic thread on the user's message with aligned session key, quoted_message pointer, and in-topic serialization
 v0.3.101      = sample instantaneous Linux /proc CPU% for background process inspection and recognize _mocha
+v0.3.102      = feat(bridge): thread-level /effort switching across backends, persistent thread overrides, and non-default CardKit hints
 ```
