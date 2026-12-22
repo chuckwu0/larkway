@@ -48,6 +48,7 @@ export interface RuntimeEventRecord {
   durationMs?: number;
   effectiveEffort?: string;
   effortSource?: "default" | "thread";
+  agyMode?: "swarm" | "goal" | "swarm+goal";
   statusPath: string[];
 }
 
@@ -85,6 +86,7 @@ export interface RuntimeEventPatch {
   durationMs?: number;
   effectiveEffort?: string;
   effortSource?: "default" | "thread";
+  agyMode?: "swarm" | "goal" | "swarm+goal";
   statusPath?: string[];
   appendPath?: string | string[];
 }
@@ -164,6 +166,7 @@ async function upsertRuntimeEventUnlocked(
     durationMs: patch.durationMs ?? prev?.durationMs,
     effectiveEffort: patch.effectiveEffort ?? prev?.effectiveEffort,
     effortSource: patch.effortSource ?? prev?.effortSource,
+    agyMode: patch.agyMode ?? prev?.agyMode,
     statusPath,
   };
 

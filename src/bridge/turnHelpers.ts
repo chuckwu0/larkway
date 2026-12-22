@@ -11,7 +11,7 @@ import {
   parseMessage,
   type SessionKeyOptions,
 } from "../lark/message.js";
-import { isEffortCommand } from "./effortCommand.js";
+import { hasLeadingBridgeCommand } from "./agyModeCommand.js";
 import { mentionedOthers, quotedMessageId } from "../agent/triggerFacts.js";
 import type { OutboundPostClient } from "../lark/outboundPostClient.js";
 import { buildPostContent } from "../lark/postContent.js";
@@ -170,9 +170,9 @@ export function canCoalesceFollowup(
   if (primary.larkway_trigger_type != null || candidate.larkway_trigger_type != null) return false;
   if (primary.reply_anchor_message_id != null || candidate.reply_anchor_message_id != null) return false;
   if (deriveSessionKey(primary, keyOpts) !== deriveSessionKey(candidate, keyOpts)) return false;
-  // Never merge an explicit `/effort ...` command into an earlier turn: it
-  // switches or resets the thread's effort tier and must execute as its own turn.
-  if (isEffortCommand(candidate)) return false;
+  // Never merge an explicit leading `/effort`, `/swarm`, or `/goal` command into
+  // an earlier turn: it changes execution mode or effort tier and must run cleanly.
+  if (hasLeadingBridgeCommand(candidate)) return false;
   try {
     const parsed = parseMessage(candidate);
     if (parsed.attachments.length > 0) return false;

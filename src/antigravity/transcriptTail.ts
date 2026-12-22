@@ -17,9 +17,9 @@
  * the sole authoritative answer channel).
  */
 
-import { open, stat } from "node:fs/promises";
+import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { ANSWER_BEGIN_MARKER, ANSWER_END_MARKER } from "../agent/answerChannel.js";
 import type { AgentStreamEvent } from "../agent/runner.js";
 
@@ -30,11 +30,30 @@ const MIN_SUBSTANTIVE_FINAL_CHARS = 40;
 const MAX_TRACKED_SUBAGENTS = 12;
 const SUBAGENT_CREATED_RE =
   /Created the following subagent:\s*\{[^}]*"conversationId"\s*:\s*"([a-zA-Z0-9._-]+)"/s;
+const CHILD_CONVERSATION_ID_RE =
+  /"conversation(?:Id|_id)"\s*:\s*"([a-zA-Z0-9._-]{8,})"/g;
 
 export function extractCreatedSubagentId(content: string): string | undefined {
   const match = SUBAGENT_CREATED_RE.exec(content);
   const id = match?.[1]?.trim();
   return id && CONVERSATION_ID_RE.test(id) ? id : undefined;
+}
+
+/**
+ * Extract all valid child conversation IDs referenced in tool output (covering
+ * both `invoke_subagent` and `/swarm` worker `add`/`status` JSON responses).
+ */
+export function extractChildConversationIds(content: string): string[] {
+  const found = new Set<string>();
+  const single = extractCreatedSubagentId(content);
+  if (single) found.add(single);
+  if (content.includes("conversationId") || content.includes("conversation_id")) {
+    for (const match of content.matchAll(CHILD_CONVERSATION_ID_RE)) {
+      const id = match[1]?.trim();
+      if (id && CONVERSATION_ID_RE.test(id)) found.add(id);
+    }
+  }
+  return [...found];
 }
 
 const LEADING_PROVISIONAL_WAIT_RE =
@@ -165,6 +184,7 @@ export class AntigravityTranscriptTailer {
     string,
     { filePath?: string; lastSize: number; lastMtimeMs: number }
   >();
+  private lastSwarmDirFingerprint = "";
 
   constructor(opts: TranscriptTailOptions) {
     this.opts = opts;
@@ -271,6 +291,9 @@ export class AntigravityTranscriptTailer {
       if (!this.stopped && this.trackedSubagents.size > 0) {
         emitted += await this.pollSubagents();
       }
+      if (!this.stopped && this.filePath) {
+        emitted += await this.pollSwarmArtifacts();
+      }
       return emitted;
     } catch {
       /* best-effort sideband — never disrupt a live turn */
@@ -338,6 +361,45 @@ export class AntigravityTranscriptTailer {
     return emitted;
   }
 
+  /**
+   * Best-effort heartbeat for active `/swarm` sessions: while the coordinator
+   * sleeps in `swarm_wait`, `.system_generated/swarm/` files (plan.json, board
+   * updates) still mutate on disk. Treat any mtime/size advance as activity.
+   */
+  private async pollSwarmArtifacts(): Promise<number> {
+    if (!this.filePath) return 0;
+    const swarmDir = join(dirname(dirname(this.filePath)), "swarm");
+    try {
+      const entries = await readdir(swarmDir);
+      if (entries.length === 0) return 0;
+      const parts: string[] = [];
+      for (const name of entries.sort().slice(0, 32)) {
+        try {
+          const info = await stat(join(swarmDir, name));
+          parts.push(`${name}:${info.size}:${Math.trunc(info.mtimeMs)}`);
+        } catch {
+          /* skip vanishing temp file */
+        }
+      }
+      if (parts.length === 0) return 0;
+      const fp = parts.join("|");
+      if (this.lastSwarmDirFingerprint === "") {
+        this.lastSwarmDirFingerprint = fp;
+        return 0;
+      }
+      if (fp === this.lastSwarmDirFingerprint) return 0;
+      this.lastSwarmDirFingerprint = fp;
+      this.lastActivityAtMs = this.opts.now?.() ?? Date.now();
+      this.opts.onEvent({
+        type: "raw",
+        raw: { source: "transcript_tail_swarm", files: parts.length },
+      });
+      return 1;
+    } catch {
+      return 0;
+    }
+  }
+
   private releaseOpenTailTools(stepIndex: number | undefined): number {
     let emitted = 0;
     while (this.openTailTools > 0) {
@@ -376,8 +438,9 @@ export class AntigravityTranscriptTailer {
       } else if (type === "GENERIC" || type === "SYSTEM_MESSAGE" || type === "USER_INPUT") {
         this.lastFinalPlannerResponse = undefined;
         if (type === "GENERIC" && typeof entry.content === "string") {
-          const subagentId = extractCreatedSubagentId(entry.content);
-          if (subagentId) this.trackSubagent(subagentId);
+          for (const childId of extractChildConversationIds(entry.content)) {
+            this.trackSubagent(childId);
+          }
         }
       }
     }

@@ -200,6 +200,13 @@ export interface RunOptions {
   effort?: string;
   /** True when `effort` is an explicit per-thread `/effort` override. */
   effortOverride?: boolean;
+  /**
+   * Antigravity-only: pass `--disable-slash-commands` to `agy` so ordinary
+   * messages mentioning `/goal` or `/swarm` mid-sentence never accidentally
+   * trigger slash-command expansion. Omitted/false when the user explicitly
+   * invoked a leading `/swarm` or `/goal` command.
+   */
+  disableSlashCommands?: boolean;
   /** Codex native per-turn tier; null clears a previously selected tier. */
   serviceTier?: string | null;
   /**

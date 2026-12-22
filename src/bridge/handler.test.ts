@@ -9336,9 +9336,9 @@ describe("thread-level /effort command", () => {
     expect(realStore.get("om_t1", "bot-eff")?.rootText).toBe("帮我评审方案");
 
     // Non-default turns carry the light tail hint; default turn stays zero-noise.
-    expect(cards.finalizeArgs[0]!.finalText).toContain("⚡ 当前话题已锁定 xhigh · 发 /effort default 恢复默认 high");
-    expect(cards.finalizeArgs[1]!.finalText).toContain("⚡ 当前话题已锁定 xhigh · 发 /effort default 恢复默认 high");
-    expect(cards.finalizeArgs[2]!.finalText).not.toContain("⚡ 当前话题已锁定");
+    expect(cards.finalizeArgs[0]!.finalText).toContain("🧠 当前话题已锁定 xhigh · 发 /effort default 恢复默认 high");
+    expect(cards.finalizeArgs[1]!.finalText).toContain("🧠 当前话题已锁定 xhigh · 发 /effort default 恢复默认 high");
+    expect(cards.finalizeArgs[2]!.finalText).not.toContain("🧠 当前话题已锁定");
 
     // Bare `/effort default` sent a 0-token post receipt
     expect(post.calls).toHaveLength(1);
@@ -9541,5 +9541,253 @@ describe("thread-level /effort command", () => {
     expect(post.calls).toHaveLength(0);
     expect(recordedRunOpts).toHaveLength(1);
     expect(recordedRunOpts[0]!.effort).toBe("high");
+  });
+});
+
+describe("Antigravity /swarm and /goal commands", () => {
+  it("hoists /swarm to byte 0, disables --disable-slash-commands, runs single-turn only, and restores disableSlashCommands on next turn", async () => {
+    await seedRepoCachePath();
+    const { SessionStore } = await import("../claude/sessionStore.js");
+    const realStore = await SessionStore.load(join(root, "swarm-sessions.json"));
+    const recordedRunOpts: Array<{ prompt: string; effort?: string; disableSlashCommands?: boolean }> = [];
+    runClaudeImpl = (opts: unknown) => {
+      const o = opts as { prompt: string; effort?: string; disableSlashCommands?: boolean };
+      recordedRunOpts.push({
+        prompt: o.prompt,
+        effort: o.effort,
+        disableSlashCommands: o.disableSlashCommands,
+      });
+      return {
+        events: (async function* () {
+          yield { type: "system_init", sessionId: "sess-swarm-1", raw: {} };
+          yield { type: "answer_snapshot", text: "双端修复与验收均已通过。", raw: {} };
+        })(),
+        done: Promise.resolve({ exitCode: 0, sessionId: "sess-swarm-1" }),
+        kill: () => {},
+      };
+    };
+
+    const client = {
+      async *events() {
+        yield { ...makeEvent(), message_id: "om_sw1", content: JSON.stringify({ text: "@_user_1 /swarm 并行重构 auth 与 billing" }) };
+        await new Promise((r) => setTimeout(r, 30));
+        // Normal follow-up mentioning /goal mid-sentence → must NOT activate /goal or /swarm
+        yield { ...makeEvent(), message_id: "om_sw2", root_id: "om_sw1", content: JSON.stringify({ text: "顺便介绍一下 /goal 是干嘛的" }) };
+      },
+      markHandled: () => {},
+      acknowledgeMessage: () => {},
+      close: async () => {},
+    };
+    const cards = makeCardRenderer();
+    const post = makePostClient();
+    const handler = new BridgeHandler({
+      client: client as never,
+      cardRenderer: cards.renderer as never,
+      sessionStore: realStore,
+      conventions: makeConventions(),
+      postClient: post.client,
+      botConfig: { id: "bot-agy", name: "AgyBot", backend: "antigravity", model: "gemini-4-neon", effort: "high" },
+    });
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+    await realStore.close();
+
+    expect(recordedRunOpts).toHaveLength(2);
+    // Turn 1: hoisted /swarm at byte 0 + Feishu headless contract + slash commands enabled
+    expect(recordedRunOpts[0]!.prompt.startsWith("/swarm 并行重构 auth 与 billing\n\n<feishu-mode-contract>")).toBe(true);
+    expect(recordedRunOpts[0]!.disableSlashCommands).toBeUndefined();
+    expect(realStore.get("om_sw1", "bot-agy")?.rootText).toBe("并行重构 auth 与 billing");
+    expect(cards.finalizeArgs[0]!.finalText).toContain("🐝 Swarm 多智能体协作完成");
+
+    // Turn 2: normal turn with --disable-slash-commands=true, zero swarm/goal chrome
+    expect(recordedRunOpts[1]!.prompt.startsWith("/swarm")).toBe(false);
+    expect(recordedRunOpts[1]!.prompt.startsWith("/goal")).toBe(false);
+    expect(recordedRunOpts[1]!.disableSlashCommands).toBe(true);
+    expect(cards.finalizeArgs[1]!.finalText).not.toContain("🐝 Swarm");
+    expect(cards.finalizeArgs[1]!.finalText).not.toContain("🎯 Goal");
+  });
+
+  it("supports /effort xhigh /goal and /goal /effort xhigh combos, strips GOAL_COMPLETE markers, and locks effort across turns", async () => {
+    await seedRepoCachePath();
+    const { SessionStore } = await import("../claude/sessionStore.js");
+    const realStore = await SessionStore.load(join(root, "goal-combo-sessions.json"));
+    const recordedRunOpts: Array<{ prompt: string; effort?: string; effortOverride?: boolean; disableSlashCommands?: boolean }> = [];
+    runClaudeImpl = (opts: unknown) => {
+      const o = opts as { prompt: string; effort?: string; effortOverride?: boolean; disableSlashCommands?: boolean };
+      recordedRunOpts.push({
+        prompt: o.prompt,
+        effort: o.effort,
+        effortOverride: o.effortOverride,
+        disableSlashCommands: o.disableSlashCommands,
+      });
+      return {
+        events: (async function* () {
+          yield { type: "system_init", sessionId: "sess-goal-1", raw: {} };
+          yield { type: "answer_snapshot", text: "12 处单测全部修绿。\n\n<!-- GOAL_COMPLETE -->\n", raw: {} };
+        })(),
+        done: Promise.resolve({ exitCode: 0, sessionId: "sess-goal-1" }),
+        kill: () => {},
+      };
+    };
+
+    const client = {
+      async *events() {
+        yield { ...makeEvent(), message_id: "om_g1", content: JSON.stringify({ text: "/goal /effort xhigh 修完全部单测" }) };
+        await new Promise((r) => setTimeout(r, 30));
+        yield { ...makeEvent(), message_id: "om_g2", root_id: "om_g1", content: JSON.stringify({ text: "把变更说明也整理一下" }) };
+      },
+      markHandled: () => {},
+      acknowledgeMessage: () => {},
+      close: async () => {},
+    };
+    const cards = makeCardRenderer();
+    const post = makePostClient();
+    const handler = new BridgeHandler({
+      client: client as never,
+      cardRenderer: cards.renderer as never,
+      sessionStore: realStore,
+      conventions: makeConventions(),
+      postClient: post.client,
+      botConfig: { id: "bot-agy", name: "AgyBot", backend: "antigravity", model: "gemini-4-neon", effort: "high" },
+    });
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+    await realStore.close();
+
+    expect(recordedRunOpts).toHaveLength(2);
+    expect(recordedRunOpts[0]!.prompt.startsWith("/goal 修完全部单测\n\n<feishu-mode-contract>")).toBe(true);
+    expect(recordedRunOpts[0]!.effort).toBe("xhigh");
+    expect(recordedRunOpts[0]!.effortOverride).toBe(true);
+    expect(recordedRunOpts[0]!.disableSlashCommands).toBeUndefined();
+    // Final card stripped GOAL_COMPLETE and carries both goal & locked-effort tail lines
+    expect(cards.finalizeArgs[0]!.finalText).not.toContain("GOAL_COMPLETE");
+    expect(cards.finalizeArgs[0]!.finalText).toContain("🎯 Goal 模式已完成验收");
+    expect(cards.finalizeArgs[0]!.finalText).toContain("🧠 当前话题已锁定 xhigh");
+
+    // Turn 2 inherits xhigh effort lock, runs as normal turn (not goal) with slash commands disabled
+    expect(recordedRunOpts[1]!.effort).toBe("xhigh");
+    expect(recordedRunOpts[1]!.disableSlashCommands).toBe(true);
+    expect(cards.finalizeArgs[1]!.finalText).not.toContain("🎯 Goal");
+    expect(cards.finalizeArgs[1]!.finalText).toContain("🧠 当前话题已锁定 xhigh");
+  });
+
+  it("rejects /swarm on non-antigravity backends and bare /swarm without mutating effort or spawning runner", async () => {
+    const { SessionStore } = await import("../claude/sessionStore.js");
+    const realStore = await SessionStore.load(join(root, "swarm-reject-sessions.json"));
+
+    const codexEvent = { ...makeEvent(), message_id: "om_codex_sw", content: JSON.stringify({ text: "/swarm 并行分析" }) };
+    const { client: c1 } = makeClient(codexEvent);
+    const { renderer: r1 } = makeCardRenderer();
+    const p1 = makePostClient();
+    const h1 = new BridgeHandler({
+      client: c1 as never,
+      cardRenderer: r1 as never,
+      sessionStore: realStore,
+      conventions: makeConventions(),
+      postClient: p1.client,
+      botConfig: { id: "bot-codex", name: "CodexBot", backend: "codex", effort: "high" },
+    });
+    await h1.run();
+    await h1.whenAllTurnsSettled();
+    expect(runnerBackends).toHaveLength(0);
+    expect(p1.calls).toHaveLength(1);
+    expect(p1.calls[0]!.content).toContain("仅支持 Antigravity（Gemini）底座");
+
+    // Bare `/effort xhigh /swarm` with no task text → rejected out-of-band without locking effort
+    const bareCombo = { ...makeEvent(), message_id: "om_bare_sw", root_id: "om_topic_bare", content: JSON.stringify({ text: "/effort xhigh /swarm" }) };
+    const { client: c2 } = makeClient(bareCombo);
+    const { renderer: r2 } = makeCardRenderer();
+    const p2 = makePostClient();
+    const h2 = new BridgeHandler({
+      client: c2 as never,
+      cardRenderer: r2 as never,
+      sessionStore: realStore,
+      conventions: makeConventions(),
+      postClient: p2.client,
+      botConfig: { id: "bot-agy", name: "AgyBot", backend: "antigravity", model: "gemini-4-neon", effort: "high" },
+    });
+    await h2.run();
+    await h2.whenAllTurnsSettled();
+    await realStore.close();
+
+    expect(runnerBackends).toHaveLength(0);
+    expect(realStore.getEffortOverride("om_topic_bare", "bot-agy")).toBeUndefined();
+    expect(p2.calls).toHaveLength(1);
+    expect(p2.calls[0]!.content).toContain("启动多智能体并行协作");
+  });
+
+  it("refuses to coalesce queued /swarm or /goal into an earlier queued normal message", async () => {
+    const { canCoalesceFollowup } = await import("./turnHelpers.js");
+    const primary = { ...makeEvent(), message_id: "om_p", root_id: "om_root", content: JSON.stringify({ text: "先查一下配置" }) } as never;
+    const swarmCand = { ...makeEvent(), message_id: "om_s", root_id: "om_root", content: JSON.stringify({ text: "/swarm 并行修两个模块" }) } as never;
+    const goalCand = { ...makeEvent(), message_id: "om_g", root_id: "om_root", content: JSON.stringify({ text: "/goal 修完全部单测" }) } as never;
+    expect(canCoalesceFollowup(primary, swarmCand)).toBe(false);
+    expect(canCoalesceFollowup(primary, goalCand)).toBe(false);
+  });
+
+  it("supports triple combo /effort xhigh /goal /swarm, hoists as /swarm /goal at byte 0, strips GOAL_COMPLETE, and restores normal mode next turn", async () => {
+    await seedRepoCachePath();
+    const { SessionStore } = await import("../claude/sessionStore.js");
+    const realStore = await SessionStore.load(join(root, "swarm-goal-combo.json"));
+    const recordedRunOpts: Array<{ prompt: string; effort?: string; effortOverride?: boolean; disableSlashCommands?: boolean }> = [];
+    runClaudeImpl = (opts: unknown) => {
+      const o = opts as { prompt: string; effort?: string; effortOverride?: boolean; disableSlashCommands?: boolean };
+      recordedRunOpts.push({
+        prompt: o.prompt,
+        effort: o.effort,
+        effortOverride: o.effortOverride,
+        disableSlashCommands: o.disableSlashCommands,
+      });
+      return {
+        events: (async function* () {
+          yield { type: "system_init", sessionId: "sess-sg-1", raw: {} };
+          yield { type: "answer_snapshot", text: "Swarm 全部成员与 Goal 验收均通过。\n<!-- GOAL_COMPLETE -->", raw: {} };
+        })(),
+        done: Promise.resolve({ exitCode: 0, sessionId: "sess-sg-1" }),
+        kill: () => {},
+      };
+    };
+
+    const client = {
+      async *events() {
+        yield { ...makeEvent(), message_id: "om_sg1", content: JSON.stringify({ text: "/effort xhigh /goal /swarm 并行重构并跑绿全量验证" }) };
+        await new Promise((r) => setTimeout(r, 30));
+        yield { ...makeEvent(), message_id: "om_sg2", root_id: "om_sg1", content: JSON.stringify({ text: "总结一下关键变更" }) };
+      },
+      markHandled: () => {},
+      acknowledgeMessage: () => {},
+      close: async () => {},
+    };
+    const cards = makeCardRenderer();
+    const post = makePostClient();
+    const handler = new BridgeHandler({
+      client: client as never,
+      cardRenderer: cards.renderer as never,
+      sessionStore: realStore,
+      conventions: makeConventions(),
+      postClient: post.client,
+      botConfig: { id: "bot-agy", name: "AgyBot", backend: "antigravity", model: "gemini-4-neon", effort: "high" },
+    });
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+    await realStore.close();
+
+    expect(recordedRunOpts).toHaveLength(2);
+    // Turn 1: /swarm ALWAYS placed at byte 0 followed by /goal, slash commands enabled, effort xhigh locked
+    expect(recordedRunOpts[0]!.prompt.startsWith("/swarm /goal 并行重构并跑绿全量验证\n\n<feishu-mode-contract>")).toBe(true);
+    expect(recordedRunOpts[0]!.effort).toBe("xhigh");
+    expect(recordedRunOpts[0]!.effortOverride).toBe(true);
+    expect(recordedRunOpts[0]!.disableSlashCommands).toBeUndefined();
+    expect(realStore.get("om_sg1", "bot-agy")?.rootText).toBe("并行重构并跑绿全量验证");
+    expect(cards.finalizeArgs[0]!.finalText).not.toContain("GOAL_COMPLETE");
+    expect(cards.finalizeArgs[0]!.finalText).toContain("🐝 Swarm + 🎯 Goal 协作完成");
+    expect(cards.finalizeArgs[0]!.finalText).toContain("🧠 当前话题已锁定 xhigh");
+
+    // Turn 2: effort lock persists, swarm+goal does NOT persist, --disable-slash-commands re-enabled
+    expect(recordedRunOpts[1]!.effort).toBe("xhigh");
+    expect(recordedRunOpts[1]!.disableSlashCommands).toBe(true);
+    expect(cards.finalizeArgs[1]!.finalText).not.toContain("🐝 Swarm");
+    expect(cards.finalizeArgs[1]!.finalText).not.toContain("🎯 Goal");
+    expect(cards.finalizeArgs[1]!.finalText).toContain("🧠 当前话题已锁定 xhigh");
   });
 });

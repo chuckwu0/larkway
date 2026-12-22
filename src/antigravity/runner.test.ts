@@ -510,4 +510,26 @@ describe("Antigravity cold turns", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("passes --disable-slash-commands only when requested and strips GOAL_COMPLETE markers from final responses", () => {
+    expect(antigravityArgs({ prompt: "normal", disableSlashCommands: true })).toContain("--disable-slash-commands");
+    expect(antigravityArgs({ prompt: "/swarm task" })).not.toContain("--disable-slash-commands");
+
+    const decoder = new AntigravityTurnDecoder();
+    const out = [
+      ...decoder.decodeLine(
+        JSON.stringify({
+          event: "result",
+          result: {
+            status: "SUCCESS",
+            conversation_id: "goal-conv-1",
+            response: "全部单测已修完并构建通过。\n\n<!-- GOAL_COMPLETE -->\n",
+          },
+        }),
+      ),
+    ];
+    expect(out.find((e) => e.type === "answer_snapshot")).toMatchObject({
+      text: "全部单测已修完并构建通过。",
+    });
+  });
 });

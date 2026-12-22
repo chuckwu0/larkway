@@ -1042,6 +1042,7 @@ async function runV2Mode({
         model: bot.model,
         effort: bot.effort,
         effort_override: bot.effort_override,
+        agy_commands: bot.agy_commands,
         sharedKnowledge: bot.sharedKnowledge,
         promptMode: bot.promptMode,
         p2pStickySession: bot.p2pStickySession,

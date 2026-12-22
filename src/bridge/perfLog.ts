@@ -114,6 +114,7 @@ export interface PerfSample {
   promptMode?: "full" | "delta";
   effectiveEffort?: string;
   effortSource?: "default" | "thread";
+  agyMode?: "swarm" | "goal" | "swarm+goal";
   /** Time to the first trusted answer event, excluding internal narration. */
   spawnToFirstAnswerMs?: number;
   /** Native runner result; absent for a rejected attempt. */

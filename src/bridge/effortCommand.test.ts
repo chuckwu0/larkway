@@ -232,12 +232,12 @@ describe("effort reply & card hint formatters", () => {
       }),
     ).toContain("当前单聊粘性会话已恢复跟随 Bot 默认思考深度（high）");
 
-    expect(formatEffortProgressSuffix("xhigh")).toBe(" · ⚡ 思考深度: xhigh（话题锁定）");
+    expect(formatEffortProgressSuffix("xhigh")).toBe(" · 🧠 思考深度: xhigh（话题锁定）");
     expect(formatEffortFinalTailLine("xhigh", "high")).toBe(
-      "⚡ 当前话题已锁定 xhigh · 发 /effort default 恢复默认 high",
+      "🧠 当前话题已锁定 xhigh · 发 /effort default 恢复默认 high",
     );
     expect(formatEffortFinalTailLine("xhigh", undefined)).toBe(
-      "⚡ 当前话题已锁定 xhigh · 发 /effort default 恢复默认",
+      "🧠 当前话题已锁定 xhigh · 发 /effort default 恢复默认",
     );
   });
 });

@@ -11,6 +11,7 @@ import {
   AntigravityExitStallGuard,
   type ExitStallGuardConfig,
 } from "./exitStallGuard.js";
+import { sanitizeAntigravityControlMarkers } from "../bridge/agyModeCommand.js";
 
 const DEFAULT_AUTH_RETRY_DELAYS_MS = [1_000, 2_000] as const;
 const DEFAULT_TRANSCRIPT_SILENCE_MS = 30_000;
@@ -92,6 +93,7 @@ export function antigravityArgs(opts: RunOptions): string[] {
   if (opts.resumeSessionId) args.push("--conversation", opts.resumeSessionId);
   if (opts.model) args.push("--model", opts.model);
   if (opts.effort) args.push("--effort", opts.effort);
+  if (opts.disableSlashCommands) args.push("--disable-slash-commands");
   for (const dir of opts.addDirs ?? []) args.push("--add-dir", dir);
   if (opts.permissionMode === "bypassPermissions") args.push("--dangerously-skip-permissions");
   else args.push("--mode", opts.permissionMode === "ask" ? "plan" : "accept-edits");
@@ -222,7 +224,7 @@ export class AntigravityTurnDecoder {
       const success = result.status === "SUCCESS";
       this.assistantError = success ? undefined : String(result.error || result.status || "invalid result");
       if (success && typeof result.response === "string") {
-        yield { type: "answer_snapshot", text: result.response, raw };
+        yield { type: "answer_snapshot", text: sanitizeAntigravityControlMarkers(result.response), raw };
       }
       const usage = extractAntigravityUsage(result);
       yield { type: "result", stopReason: String(result.status), ...(usage ? { usage } : {}), raw };

@@ -519,6 +519,19 @@ export const BotConfigSchema = z.object({
     .optional(),
 
   /**
+   * Optional gate for Antigravity native `/swarm` and `/goal` commands.
+   * Omitted = open by default (unadvertised advanced commands).
+   */
+  agy_commands: z
+    .object({
+      enabled: z.boolean().optional(),
+      swarm_owner_only: z.boolean().optional(),
+      goal_owner_only: z.boolean().optional(),
+    })
+    .strict()
+    .optional(),
+
+  /**
    * 批E (E1) — continuation-prompt mode. "delta" renders continuation turns
    * as dynamic facts + a 3-line contract anchor instead of re-sending every
    * static block (state contract, L2 memory, workspace block, peers) that is

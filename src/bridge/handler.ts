@@ -68,15 +68,23 @@ import {
   type MemoryMtimeSnapshot,
 } from "./memoryVisibility.js";
 import {
+  buildTurnStatusSuffix,
+  formatAgyModeFinalTailLine,
+  hasLeadingBridgeCommand,
+  hasLeadingCommandPayload,
+  hoistAgyModePrompt,
+  parseLeadingCommands,
+  resolveAgyModeCommand,
+  sanitizeAntigravityControlMarkers,
+  type AgyCommandsPolicy,
+  type AgyMode,
+} from "./agyModeCommand.js";
+import {
   formatEffortFinalTailLine,
-  formatEffortProgressSuffix,
   formatEffortResetReply,
   formatEffortSetReply,
   formatEffortStatusReply,
-  hasEffortInlinePayload,
-  isEffortCommand,
   normalizeEffortForBackend,
-  parseEffortCommand,
   resolveEffortCommand,
   type EffortOverridePolicy,
   type ResolveEffortResult,
@@ -375,6 +383,8 @@ export interface BridgeHandlerDeps {
     effort?: string;
     /** Optional per-bot gate for thread-level `/effort` switching. */
     effort_override?: EffortOverridePolicy;
+    /** Optional per-bot gate for Antigravity native `/swarm` and `/goal` commands. */
+    agy_commands?: AgyCommandsPolicy;
     /** Explicit opt-in to the host's shared organization knowledge. */
     sharedKnowledge?: boolean;
     /** 批E (E1) continuation-prompt mode — see BotConfig.promptMode. */
@@ -715,9 +725,9 @@ export class BridgeHandler {
   /** Runs outside the work semaphore; only an exact canonical session can receive input. */
   private async deliverToActiveTurn(event: import("../lark/transport.js").LarkMessageEvent, sessionKey: string): Promise<boolean> {
     if ((event.larkway_trigger_type != null && event.larkway_trigger_type !== "card_action") || event.reply_anchor_message_id != null) return false;
-    // Never steer an explicit `/effort ...` command into an already-running turn
-    // (which runs at the previous effort); let it queue cleanly as the next turn.
-    if (isEffortCommand(event)) return false;
+    // Never steer an explicit leading `/effort`, `/swarm`, or `/goal` command into
+    // an already-running turn; let it queue cleanly as the next turn.
+    if (hasLeadingBridgeCommand(event)) return false;
     const previous = await this.inputDeliveries.get(event.message_id);
     if (previous && previous.status !== "rejected") {
       this.deps.client.markHandled?.(event.message_id);
@@ -1015,42 +1025,68 @@ export class BridgeHandler {
         this.handleStopCommand(key, event, pendingByKey);
         continue;
       }
-      // Thread-level `/effort` command:
-      //   - Bare `/effort`, `/effort <level>`, `/effort default|reset`, and any
-      //     invalid/disallowed `/effort ...` are handled out-of-band (0 token,
-      //     instant reply, never interrupts an in-flight turn or steers into it).
-      //   - Valid inline `/effort <level> <prompt>` (or with attachments) flows
-      //     into normal turn dispatch, where handleOne locks the thread, strips
-      //     the prefix, and executes immediately at the requested effort.
-      const effortCmd = event.larkway_trigger_type == null ? parseEffortCommand(event) : null;
-      if (effortCmd !== null) {
-        const effortResolution = resolveEffortCommand(effortCmd, {
+      // Leading bridge slash commands (`/effort`, and Antigravity `/swarm` & `/goal`):
+      //   - Bare `/effort`, bare `/swarm`/`/goal`, invalid levels, conflicts,
+      //     or unsupported backends are answered out-of-band (0 token, instant
+      //     reply, never interrupts an in-flight turn or steers into it).
+      //   - Valid work turns (inline `/effort <level> <prompt>`, `/swarm <task>`,
+      //     `/goal <task>`, or combos in either order) flow into normal dispatch.
+      const leading = event.larkway_trigger_type == null ? parseLeadingCommands(event) : null;
+      if (leading && (leading.effortCmd !== null || leading.agyMode !== null)) {
+        const senderId = parseMessage(event).senderOpenId;
+        const hasPayload = hasLeadingCommandPayload(leading, event);
+        const agyModeRes = resolveAgyModeCommand(leading, {
           backend: this.deps.botConfig?.backend,
-          model: this.deps.botConfig?.model,
-          policy: this.deps.botConfig?.effort_override,
-          senderOpenId: parseMessage(event).senderOpenId,
+          policy: this.deps.botConfig?.agy_commands,
+          senderOpenId: senderId,
           ownerOpenId: this.deps.botConfig?.owner_open_id,
+          hasPayload,
         });
-        const inlinePayload = hasEffortInlinePayload(effortCmd, event);
-        if (!effortResolution.ok || !inlinePayload) {
-          const inFlight =
-            this.activeTurnStops.has(key) ||
-            this.activeTurnStops.has(sessionKey) ||
-            threadQueues.has(key);
-          const task = this.handleEffortOutOfBand({
+        if (agyModeRes && !agyModeRes.ok) {
+          const task = this.handleAgyModeOutOfBand({
             event,
             sessionKey,
-            effortResolution,
-            inFlight,
+            message: agyModeRes.message,
+            ok: agyModeRes.code === "empty_task",
+            code: agyModeRes.code,
           })
             .catch((err: unknown) => {
-              console.error("[bridge.handler] /effort handling failed:", err);
+              console.error("[bridge.handler] /swarm|/goal handling failed:", err);
             })
             .finally(() => {
               this.inFlightTurns.delete(task);
             });
           this.inFlightTurns.add(task);
           continue;
+        }
+        if (leading.effortCmd !== null) {
+          const effortResolution = resolveEffortCommand(leading.effortCmd, {
+            backend: this.deps.botConfig?.backend,
+            model: this.deps.botConfig?.model,
+            policy: this.deps.botConfig?.effort_override,
+            senderOpenId: senderId,
+            ownerOpenId: this.deps.botConfig?.owner_open_id,
+          });
+          if (!effortResolution.ok || (leading.agyMode === null && !hasPayload)) {
+            const inFlight =
+              this.activeTurnStops.has(key) ||
+              this.activeTurnStops.has(sessionKey) ||
+              threadQueues.has(key);
+            const task = this.handleEffortOutOfBand({
+              event,
+              sessionKey,
+              effortResolution,
+              inFlight,
+            })
+              .catch((err: unknown) => {
+                console.error("[bridge.handler] /effort handling failed:", err);
+              })
+              .finally(() => {
+                this.inFlightTurns.delete(task);
+              });
+            this.inFlightTurns.add(task);
+            continue;
+          }
         }
       }
       // Stamp "received" here — synchronously, before acquire()/handleOne()
@@ -1241,6 +1277,40 @@ export class BridgeHandler {
     } catch (err) {
       console.warn("[bridge.handler] /effort reply failed:", err);
     }
+  }
+
+  private async handleAgyModeOutOfBand(opts: {
+    event: import("../lark/transport.js").LarkMessageEvent;
+    sessionKey: string;
+    message: string;
+    ok: boolean;
+    code: string;
+  }): Promise<void> {
+    const { event, sessionKey, message, ok, code } = opts;
+    this.deps.client.acknowledgeMessage(event.message_id);
+    const botId = this.deps.botConfig?.id;
+    const receivedAt = new Date().toISOString();
+    const triggerType =
+      typeof event.root_id === "string" && event.root_id && !isMainChatQuoteReply(event)
+        ? "thread_reply"
+        : "mention";
+    await this.sendEffortReply(event, sessionKey, message, { replyInThread: false, ok });
+    await this.deps.recordRuntimeEvent?.({
+      id: event.message_id,
+      botId,
+      botName: this.deps.botConfig?.name,
+      messageId: event.message_id,
+      threadId: sessionKey,
+      chatId: event.chat_id,
+      senderId: parseMessage(event).senderOpenId,
+      triggerType,
+      textPreview: parseMessage(event).text.slice(0, 120),
+      status: "completed",
+      receivedAt,
+      finishedAt: new Date().toISOString(),
+      statusPath: ["已收到", `/swarm|/goal (${code})`],
+      reason: message,
+    }).catch(() => {});
   }
 
   private async handleEffortOutOfBand(opts: {
@@ -1600,27 +1670,43 @@ export class BridgeHandler {
     // (`threadId = messageId`), so an in-topic `/stop` arrives with
     // `root_id = messageId` (run()'s key = messageId, not the quoted root).
     stopKey = queueKey ? (mainChatQuote && !taskCardAnchorId ? threadId : queueKey) : undefined;
-    // Inline `/effort <level> <prompt>` (or `/effort default <prompt>`): runs
-    // AFTER task-card rekeying so the lock binds to the final canonical
-    // `threadId`. Strips the command prefix from `parsed.text` before any
-    // prompt rendering, transcript write, or rootText capture.
-    const inlineEffortCmd = event.larkway_trigger_type == null ? parseEffortCommand(event) : null;
-    if (inlineEffortCmd && inlineEffortCmd.kind !== "query") {
-      const inlineEffortRes = resolveEffortCommand(inlineEffortCmd, {
-        backend: this.deps.botConfig?.backend,
-        model: this.deps.botConfig?.model,
-        policy: this.deps.botConfig?.effort_override,
-        senderOpenId,
-        ownerOpenId: this.deps.botConfig?.owner_open_id,
-      });
-      if (inlineEffortRes.ok) {
-        if (inlineEffortRes.kind === "set") {
-          await this.setThreadEffortOverride(threadId, botId, inlineEffortRes.level);
-          parsed.text = inlineEffortRes.prompt;
-        } else if (inlineEffortRes.kind === "reset") {
-          await this.setThreadEffortOverride(threadId, botId, undefined);
-          parsed.text = inlineEffortRes.prompt;
+    // Inline leading commands (`/effort <level>`, `/swarm`, `/goal`, or combos
+    // in either order): runs AFTER task-card rekeying so thread locks bind to
+    // the final canonical `threadId`. Strips command prefixes from `parsed.text`
+    // before prompt rendering, transcript write, or rootText capture.
+    const leadingCommands = event.larkway_trigger_type == null ? parseLeadingCommands(event) : null;
+    let agyMode: AgyMode | null = null;
+    if (leadingCommands) {
+      if (leadingCommands.effortCmd && leadingCommands.effortCmd.kind !== "query") {
+        const inlineEffortRes = resolveEffortCommand(leadingCommands.effortCmd, {
+          backend: this.deps.botConfig?.backend,
+          model: this.deps.botConfig?.model,
+          policy: this.deps.botConfig?.effort_override,
+          senderOpenId,
+          ownerOpenId: this.deps.botConfig?.owner_open_id,
+        });
+        if (inlineEffortRes.ok) {
+          if (inlineEffortRes.kind === "set") {
+            await this.setThreadEffortOverride(threadId, botId, inlineEffortRes.level);
+          } else if (inlineEffortRes.kind === "reset") {
+            await this.setThreadEffortOverride(threadId, botId, undefined);
+          }
         }
+      }
+      if (leadingCommands.agyMode) {
+        const modeRes = resolveAgyModeCommand(leadingCommands, {
+          backend: this.deps.botConfig?.backend,
+          policy: this.deps.botConfig?.agy_commands,
+          senderOpenId,
+          ownerOpenId: this.deps.botConfig?.owner_open_id,
+          hasPayload: hasLeadingCommandPayload(leadingCommands, event),
+        });
+        if (modeRes?.ok) {
+          agyMode = modeRes.mode;
+        }
+      }
+      if (leadingCommands.effortCmd || agyMode) {
+        parsed.text = leadingCommands.prompt;
       }
     }
     const threadEffortOverride = this.getThreadEffortOverride(threadId, botId);
@@ -1640,12 +1726,14 @@ export class BridgeHandler {
     const isNonDefaultEffort =
       Boolean(threadEffortOverride) &&
       normalizedEffectiveEffort !== normalizedDefaultEffort;
-    const effortStatusSuffix = isNonDefaultEffort
-      ? formatEffortProgressSuffix(threadEffortOverride!)
-      : "";
+    const effortStatusSuffix = buildTurnStatusSuffix({
+      nonDefaultEffort: isNonDefaultEffort ? threadEffortOverride : undefined,
+      agyMode,
+    });
     const effortTailLine = isNonDefaultEffort
       ? formatEffortFinalTailLine(threadEffortOverride!, normalizedDefaultEffort)
       : undefined;
+    const agyModeTailLine = agyMode ? formatAgyModeFinalTailLine(agyMode) : undefined;
     // v3.3 adversarial review round 2 (docs/task-handle.md §13.4): capture
     // THIS turn's own receipt timestamp NOW, at turn start — not by re-
     // reading `this.threadReceivedAt` later at writeback/finalize time. A
@@ -1797,6 +1885,7 @@ export class BridgeHandler {
       receivedAt: new Date(this.perfEnqueueAt.get(event) ?? eventStartedAt).toISOString(),
       effectiveEffort: normalizedEffectiveEffort,
       effortSource,
+      ...(agyMode ? { agyMode } : {}),
       statusPath: ["已收到"],
       reason: "已进入 bridge，准备创建处理卡片。",
     });
@@ -3071,7 +3160,7 @@ export class BridgeHandler {
           taskHandleCandidatesChanged;
 
         const promptRenderStartedAt = Date.now();
-        const prompt = await renderPrompt({
+        const renderedPrompt = await renderPrompt({
           parsed,
           // 批F (F2): a reseed turn renders the FULL new-thread prompt — the
           // fresh backend session has no history, so contract/memory/workspace
@@ -3165,6 +3254,13 @@ export class BridgeHandler {
             : undefined,
           mtimeFacts,
         });
+        // Antigravity `/swarm` and `/goal` hoisting: `agy` requires `/swarm` at
+        // byte 0 to expand `native_swarm`; hoisting keeps all Larkway blocks
+        // underneath and injects the Feishu headless contract.
+        const prompt =
+          agyMode && backend === "antigravity"
+            ? hoistAgyModePrompt(agyMode, parsed.text, renderedPrompt)
+            : renderedPrompt;
         turnPerf.addMs("promptRenderMs", Date.now() - promptRenderStartedAt);
 
         // Step 4c: spawn local agent backend.
@@ -3257,6 +3353,10 @@ export class BridgeHandler {
           model: this.deps.botConfig?.model,
           effort: effectiveEffort,
           ...(threadEffortOverride ? { effortOverride: true } : {}),
+          // For Antigravity turns without an explicit leading `/swarm` or `/goal`,
+          // pass `--disable-slash-commands` so mid-sentence mentions of `/goal`
+          // never accidentally activate the goal stop hook (skills remain discoverable).
+          ...(backend === "antigravity" && agyMode === null ? { disableSlashCommands: true } : {}),
           onPerfMarker: (marker, atMs) => {
             if (!(marker in perfMarkers)) perfMarkers[marker] = atMs;
           },
@@ -3822,6 +3922,7 @@ export class BridgeHandler {
             promptMode: currentIsNewThread || forceFreshSession || promptMode === "full" ? "full" : "delta",
             ...(normalizedEffectiveEffort ? { effectiveEffort: normalizedEffectiveEffort } : {}),
             ...(threadEffortOverride ? { effortSource } : {}),
+            ...(agyMode ? { agyMode } : {}),
             exitCode: result.exitCode,
             toolUseCount: toolUseTotalCount,
             // Spawn → done: not the lane wait or the cleanup above.
@@ -4558,6 +4659,8 @@ export class BridgeHandler {
                 : (success && (backend === "pi" || backend === "antigravity") ? trustedAnswerText.trim() : "") ||
                   (reportedState?.last_message ??
                     (fallbackAnswer ? fallbackAnswer : taskCardProgress?.hasProgress ? taskCardProgress.latestText : noOutputFallback));
+          const sanitizedCardBody =
+            backend === "antigravity" ? sanitizeAntigravityControlMarkers(cardBody) : cardBody;
 
           // 批F (F2): persist this turn's user-facing answer into the session
           // transcript concurrently with card delivery (joined before handleOne
@@ -4568,7 +4671,7 @@ export class BridgeHandler {
             isAgentWorkspace && !stoppedByUser
               ? appendTranscriptAnswer(
                   worktreePath,
-                  cardBody,
+                  sanitizedCardBody,
                   success ? "completed" : "failed",
                 ).catch((err) =>
                   console.warn(
@@ -4629,13 +4732,16 @@ export class BridgeHandler {
               `ℹ️ 已自动清理阻塞退出的挂起后台进程（${[...reapedStallLabels].join("、")}），本次答复完整无损。`,
             );
           }
+          if (agyModeTailLine && success && !stoppedByUser) {
+            mechanicalTailLines.push(agyModeTailLine);
+          }
           if (effortTailLine) {
             mechanicalTailLines.push(effortTailLine);
           }
           const cardBodyWithTail =
             mechanicalTailLines.length > 0
-              ? `${cardBody}\n\n${mechanicalTailLines.join("\n")}`
-              : cardBody;
+              ? `${sanitizedCardBody}\n\n${mechanicalTailLines.join("\n")}`
+              : sanitizedCardBody;
           // Adversarial-review fix (major): when the agent declares
           // content_blocks, BOTH final renderers ignore finalText for the
           // body — the visibility tail would silently vanish on exactly the

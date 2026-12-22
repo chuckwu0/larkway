@@ -1,10 +1,11 @@
-import { appendFile, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgentStreamEvent } from "../agent/runner.js";
 import {
   AntigravityTranscriptTailer,
+  extractChildConversationIds,
   extractCreatedSubagentId,
   resolveAntigravityTranscriptPath,
 } from "./transcriptTail.js";
@@ -187,6 +188,58 @@ describe("AntigravityTranscriptTailer", () => {
     expect(await tailer.pollOnce()).toBe(1);
     expect(events).toHaveLength(2);
     expect(tailer.getExitStallSnapshot().lastActivityAtMs).toBe(30_000);
+    tailer.stop();
+  });
+
+  it("tracks swarm child conversation IDs and .system_generated/swarm/ mutations as live heartbeats", async () => {
+    expect(
+      extractChildConversationIds(
+        '{"members":[{"name":"parser","conversationId":"worker-conv-1"},{"name":"verifier","conversation_id":"worker-conv-2"}]}',
+      ),
+    ).toEqual(["worker-conv-1", "worker-conv-2"]);
+
+    const rootDir = await mkdtemp(join(tmpdir(), "larkway-agy-swarm-tail-"));
+    tempDirs.push(rootDir);
+    const logsDir = join(rootDir, ".system_generated", "logs");
+    const swarmDir = join(rootDir, ".system_generated", "swarm");
+    await mkdir(logsDir, { recursive: true });
+    await mkdir(swarmDir, { recursive: true });
+    const parentFile = join(logsDir, "transcript.jsonl");
+    await writeFile(
+      parentFile,
+      JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", content: "waiting" }) + "\n",
+      "utf8",
+    );
+    await writeFile(join(swarmDir, "plan.json"), JSON.stringify({ goal: { title: "v1" } }), "utf8");
+
+    let clock = 50_000;
+    const events: AgentStreamEvent[] = [];
+    const tailer = new AntigravityTranscriptTailer({
+      conversationId: "swarm-coord-1",
+      skipSeed: true,
+      getStdoutWatermark: () => 5,
+      resolvePath: () => parentFile,
+      isStdoutSilent: () => true,
+      onEvent: (ev) => events.push(ev),
+      now: () => clock,
+    });
+
+    // First poll baselines the swarm dir fingerprint (0 emitted).
+    expect(await tailer.pollOnce()).toBe(0);
+
+    // Swarm plan.json changes → heartbeat fires and advances lastActivityAtMs.
+    clock = 60_000;
+    await writeFile(
+      join(swarmDir, "plan.json"),
+      JSON.stringify({ goal: { title: "v2", line: "worker updated" } }),
+      "utf8",
+    );
+    expect(await tailer.pollOnce()).toBe(1);
+    expect(events[0]).toMatchObject({
+      type: "raw",
+      raw: { source: "transcript_tail_swarm" },
+    });
+    expect(tailer.getExitStallSnapshot().lastActivityAtMs).toBe(60_000);
     tailer.stop();
   });
 });

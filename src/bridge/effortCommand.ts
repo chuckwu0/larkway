@@ -471,7 +471,7 @@ export function formatEffortResetReply(opts: {
  * a non-default effort (returns `""` at default so default turns stay zero-noise).
  */
 export function formatEffortProgressSuffix(effectiveEffort: string): string {
-  return ` · ⚡ 思考深度: ${effectiveEffort}（话题锁定）`;
+  return ` · 🧠 思考深度: ${effectiveEffort}（话题锁定）`;
 }
 
 /**
@@ -483,5 +483,5 @@ export function formatEffortFinalTailLine(
   defaultEffort?: string,
 ): string {
   const defaultSuffix = defaultEffort ? ` ${defaultEffort}` : "";
-  return `⚡ 当前话题已锁定 ${effectiveEffort} · 发 /effort default 恢复默认${defaultSuffix}`;
+  return `🧠 当前话题已锁定 ${effectiveEffort} · 发 /effort default 恢复默认${defaultSuffix}`;
 }

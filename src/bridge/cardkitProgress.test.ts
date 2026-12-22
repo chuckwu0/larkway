@@ -1148,12 +1148,12 @@ describe("CardKit finalize failure: the card left behind", () => {
       replyToMessageId: "trigger_message",
       replyInThread: true,
       facts,
-      statusSuffix: " · ⚡ 思考深度: xhigh（话题锁定）",
+      statusSuffix: " · 🧠 思考深度: xhigh（话题锁定）",
       patchIntervalMs: 0,
     });
 
     const createCall = calls.find((c) => c.name === "createCardEntity");
-    expect(JSON.stringify(createCall?.args[0])).toContain("努力回答中... · ⚡ 思考深度: xhigh（话题锁定）");
+    expect(JSON.stringify(createCall?.args[0])).toContain("努力回答中... · 🧠 思考深度: xhigh（话题锁定）");
 
     handle.handle({ type: "tool_use", toolName: "shell", toolInput: {}, raw: {} });
     await handle.drain();
@@ -1166,7 +1166,7 @@ describe("CardKit finalize failure: the card left behind", () => {
     const footerUpdates = calls
       .filter((c) => c.name === "updateElement" && c.args[1] === "footer_md")
       .map((c) => (c.args[2] as { content: string }).content);
-    expect(footerUpdates[0]).toBe("努力回答中... · 已用 1 个工具 · ⚡ 思考深度: xhigh（话题锁定）");
-    expect(footerUpdates.at(-1)).toBe("努力回答中... · 已用 1 个工具 · ⚡ 思考深度: xhigh（话题锁定）");
+    expect(footerUpdates[0]).toBe("努力回答中... · 已用 1 个工具 · 🧠 思考深度: xhigh（话题锁定）");
+    expect(footerUpdates.at(-1)).toBe("努力回答中... · 已用 1 个工具 · 🧠 思考深度: xhigh（话题锁定）");
   });
 });
