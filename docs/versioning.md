@@ -107,7 +107,8 @@
 | v0.3.100 | v0.3.100 | patch / 已发布 | main-chat quote-replies open a Feishu topic thread on the user's message with aligned session key, quoted_message pointer, and in-topic serialization |
 | v0.3.101 | v0.3.101 | patch / 已发布 | sample instantaneous Linux /proc CPU% for background process inspection and recognize _mocha |
 | v0.3.102 | v0.3.102 | patch / 已发布 | feat(bridge): thread-level /effort switching across backends, persistent thread overrides, and non-default CardKit hints |
-| v0.3.103 | v0.3.103 | 当前 patch / 已发布 | Add Antigravity native /swarm & /goal slash commands (composable in any order with /effort), pass --disable-slash-commands on ordinary turns to prevent mid-sentence /goal false triggers, sanitize internal GOAL_COMPLETE markers, add Swarm child/board transcript tailing, and update effort CardKit icon to 🧠. |
+| v0.3.103 | v0.3.103 | patch / 已发布 | Add Antigravity native /swarm & /goal slash commands (composable in any order with /effort), pass --disable-slash-commands on ordinary turns to prevent mid-sentence /goal false triggers, sanitize internal GOAL_COMPLETE markers, add Swarm child/board transcript tailing, and update effort CardKit icon to 🧠. |
+| v0.3.104 | v0.3.104 | 当前 patch / 已发布 | Stream zero-token Antigravity Swarm live board & worker progress into in-flight Feishu CardKit cards (combining with coordinator card_progress, throttling step-only ticks, refreshing immediately on worker [done]/status transitions, and suppressing stale panels on resumed non-Swarm turns). |
 
 ## 使用原则
 
@@ -222,4 +223,5 @@ v0.3.100      = main-chat quote-replies open a Feishu topic thread on the user's
 v0.3.101      = sample instantaneous Linux /proc CPU% for background process inspection and recognize _mocha
 v0.3.102      = feat(bridge): thread-level /effort switching across backends, persistent thread overrides, and non-default CardKit hints
 v0.3.103      = Add Antigravity native /swarm & /goal slash commands (composable in any order with /effort), pass --disable-slash-commands on ordinary turns to prevent mid-sentence /goal false triggers, sanitize internal GOAL_COMPLETE markers, add Swarm child/board transcript tailing, and update effort CardKit icon to 🧠.
+v0.3.104      = Stream zero-token Antigravity Swarm live board & worker progress into in-flight Feishu CardKit cards (combining with coordinator card_progress, throttling step-only ticks, refreshing immediately on worker [done]/status transitions, and suppressing stale panels on resumed non-Swarm turns).
 ```
