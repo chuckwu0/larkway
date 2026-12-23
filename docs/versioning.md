@@ -108,7 +108,8 @@
 | v0.3.101 | v0.3.101 | patch / 已发布 | sample instantaneous Linux /proc CPU% for background process inspection and recognize _mocha |
 | v0.3.102 | v0.3.102 | patch / 已发布 | feat(bridge): thread-level /effort switching across backends, persistent thread overrides, and non-default CardKit hints |
 | v0.3.103 | v0.3.103 | patch / 已发布 | Add Antigravity native /swarm & /goal slash commands (composable in any order with /effort), pass --disable-slash-commands on ordinary turns to prevent mid-sentence /goal false triggers, sanitize internal GOAL_COMPLETE markers, add Swarm child/board transcript tailing, and update effort CardKit icon to 🧠. |
-| v0.3.104 | v0.3.104 | 当前 patch / 已发布 | Stream zero-token Antigravity Swarm live board & worker progress into in-flight Feishu CardKit cards (combining with coordinator card_progress, throttling step-only ticks, refreshing immediately on worker [done]/status transitions, and suppressing stale panels on resumed non-Swarm turns). |
+| v0.3.104 | v0.3.104 | patch / 已发布 | Stream zero-token Antigravity Swarm live board & worker progress into in-flight Feishu CardKit cards (combining with coordinator card_progress, throttling step-only ticks, refreshing immediately on worker [done]/status transitions, and suppressing stale panels on resumed non-Swarm turns). |
+| v0.3.105 | v0.3.105 | 当前 patch / 已发布 | Per-group Personal Agent lobby mode (sticky lobby-<chat_id> sessions, ambient prefilter hook, early single-card placeholder, topic_dispatches) and default COT bubble off |
 
 ## 使用原则
 
@@ -224,4 +225,5 @@ v0.3.101      = sample instantaneous Linux /proc CPU% for background process ins
 v0.3.102      = feat(bridge): thread-level /effort switching across backends, persistent thread overrides, and non-default CardKit hints
 v0.3.103      = Add Antigravity native /swarm & /goal slash commands (composable in any order with /effort), pass --disable-slash-commands on ordinary turns to prevent mid-sentence /goal false triggers, sanitize internal GOAL_COMPLETE markers, add Swarm child/board transcript tailing, and update effort CardKit icon to 🧠.
 v0.3.104      = Stream zero-token Antigravity Swarm live board & worker progress into in-flight Feishu CardKit cards (combining with coordinator card_progress, throttling step-only ticks, refreshing immediately on worker [done]/status transitions, and suppressing stale panels on resumed non-Swarm turns).
+v0.3.105      = Per-group Personal Agent lobby mode (sticky lobby-<chat_id> sessions, ambient prefilter hook, early single-card placeholder, topic_dispatches) and default COT bubble off
 ```
