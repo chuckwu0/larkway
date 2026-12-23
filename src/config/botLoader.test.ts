@@ -854,7 +854,7 @@ idle_kill_seconds: 5
   });
 
 
-  it("cot defaults to brief and cotSurface defaults to bubble (real-machine reversal 2026-07-05)", async () => {
+  it("cot defaults to off (single-card surface without extra COT bubble) and cotSurface defaults to bubble", async () => {
     await createBotsDir();
     await writeYaml(
       "cot-defaults.yaml",
@@ -870,8 +870,7 @@ bot_open_id: ou_cot_defaults
 
     const bots = await loadBots(botsDir());
     expect(bots).toHaveLength(1);
-    expect(bots[0]?.cot).toBe("brief");
-    // 方案 B 卡片形态真机体验差(collapsible_panel 客户端不渲染折叠) → 默认回退气泡。
+    expect(bots[0]?.cot).toBe("off");
     expect(bots[0]?.cotSurface).toBe("bubble");
   });
 

@@ -854,6 +854,119 @@ describe("ChannelClient — open chat policy", () => {
     vi.doUnmock("@larksuiteoapi/node-sdk");
     vi.resetModules();
   });
+
+  it("enforces per-chat ambient allowlist, drops bot/non-allowlisted unmentioned messages, and fail-closes prefilter", async () => {
+    const listeners = new Map<string, Array<(payload: unknown) => void>>();
+    const fake = {
+      ...makeFakeChannel(),
+      on(evt: string, fn: (payload: unknown) => void) {
+        const list = listeners.get(evt) ?? [];
+        list.push(fn);
+        listeners.set(evt, list);
+      },
+      emit(evt: string, payload: unknown) {
+        for (const fn of listeners.get(evt) ?? []) fn(payload);
+      },
+    };
+    vi.resetModules();
+    vi.doMock("@larksuiteoapi/node-sdk", () => ({
+      DefaultCache,
+      createLarkChannel: () => fake,
+    }));
+    const { ChannelClient } = await import("./channelClient.js");
+    const prefilterCalls: string[] = [];
+    const client = new ChannelClient({
+      allowedChatIds: new Set(),
+      ambientChatIds: new Set(["oc_ambient"]),
+      ambientPrefilter: async (ev) => {
+        prefilterCalls.push(ev.message_id);
+        if (ev.message_id === "om_noise") return { action: "drop" };
+        if (ev.message_id === "om_err") throw new Error("timeout");
+        return { action: "deliver", mergedText: "merged burst: unusual archive download spike" };
+      },
+      botOpenId: "ou_bot",
+      appId: "cli_x",
+      appSecret: "secret",
+      connectGraceMs: 0,
+      channelStaleMs: 0,
+      openChatDiscoveryMs: 0,
+    });
+
+    const received: Array<{ id: string; content: string }> = [];
+    const pump = (async () => {
+      for await (const ev of client.events()) {
+        received.push({ id: ev.message_id, content: ev.content });
+      }
+    })();
+    await client.connect();
+
+    // 1) Unmentioned message in non-ambient group -> dropped before prefilter
+    fake.emit("message", {
+      messageId: "om_other_grp",
+      chatId: "oc_normal",
+      chatType: "group",
+      senderId: "ou_human",
+      mentionedBot: false,
+      content: "hello",
+    });
+    // 2) Bot/app message in ambient group -> dropped (anti-self-excitation)
+    fake.emit("message", {
+      messageId: "om_bot_self",
+      chatId: "oc_ambient",
+      chatType: "group",
+      senderId: "ou_other_bot",
+      senderType: "app",
+      mentionedBot: false,
+      content: "bot status",
+    });
+    // 3) Prefilter drop + prefilter error (fail-closed)
+    fake.emit("message", {
+      messageId: "om_noise",
+      chatId: "oc_ambient",
+      chatType: "group",
+      senderId: "ou_human",
+      mentionedBot: false,
+      content: "哈哈",
+    });
+    fake.emit("message", {
+      messageId: "om_err",
+      chatId: "oc_ambient",
+      chatType: "group",
+      senderId: "ou_human",
+      mentionedBot: false,
+      content: "test error",
+    });
+    // 4) Prefilter deliver with mergedText
+    fake.emit("message", {
+      messageId: "om_signal",
+      chatId: "oc_ambient",
+      chatType: "group",
+      senderId: "ou_human",
+      mentionedBot: false,
+      content: "unusual archive download spike",
+    });
+    // 5) Explicit @bot in non-ambient group -> bypasses prefilter and delivers
+    fake.emit("message", {
+      messageId: "om_at_normal",
+      chatId: "oc_normal",
+      chatType: "group",
+      senderId: "ou_human",
+      mentionedBot: true,
+      content: "please check",
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+    await client.close();
+    await pump;
+
+    expect(prefilterCalls).toEqual(["om_noise", "om_err", "om_signal"]);
+    expect(received.map((r) => r.id).sort()).toEqual(["om_at_normal", "om_signal"]);
+    const signalItem = received.find((r) => r.id === "om_signal");
+    expect(JSON.parse(signalItem!.content).text).toBe("merged burst: unusual archive download spike");
+
+    vi.doUnmock("@larksuiteoapi/node-sdk");
+    vi.resetModules();
+  });
 });
 
 describe("ChannelClient — processing reaction ack", () => {

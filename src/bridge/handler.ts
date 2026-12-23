@@ -26,6 +26,7 @@ import type { CardRenderer } from "../lark/card.js";
 import type { SessionStore } from "../claude/sessionStore.js";
 import {
   deriveSessionKey,
+  isGroupLobbySessionKey,
   isMainChatQuoteReply,
   isStopCommand,
   isSyntheticSessionKey,
@@ -391,6 +392,8 @@ export interface BridgeHandlerDeps {
     promptMode?: "full" | "delta";
     /** 批F (F1) p2p sticky sessions — see BotConfig.p2pStickySession. */
     p2pStickySession?: boolean;
+    /** Per-group main-chat lobby session + layered model/ambient intake config. */
+    group_lobby?: BotConfig["group_lobby"];
     /** 批F (F2) reseed after N turns (0 disables) — see BotConfig.sessionReseedTurns. */
     sessionReseedTurns?: number;
     /** 批H (H2) reseed past N approx chars (0 disables) — see BotConfig.sessionReseedChars. */
@@ -668,6 +671,8 @@ export class BridgeHandler {
    * triggers automatic scaffold repair.
    */
   private readonly ensuredWorkspaces = new Map<string, { dirIno: number | bigint; agentsMdIno: number | bigint }>();
+  /** Single-flight lock for concurrent cold-boot `ensureAgentWorkspace` calls on the same `wsPath`. */
+  private readonly ensuringWorkspaces = new Map<string, Promise<void>>();
 
   private async isManagedWorkspaceStillValid(wsPath: string): Promise<boolean> {
     const cached = this.ensuredWorkspaces.get(wsPath);
@@ -997,9 +1002,7 @@ export class BridgeHandler {
       // applies when BOTH root_id and parent_id are absent (deriveSessionKey
       // excludes parent_id-bearing events), so queue key ⊇ session key holds:
       // every event of one sticky session shares the `p2p-<chat>` queue key.
-      const keyOpts: SessionKeyOptions = {
-        p2pStickySession: this.deps.botConfig?.p2pStickySession === true,
-      };
+      const keyOpts: SessionKeyOptions = this.sessionKeyOptions();
       const sessionKey = deriveSessionKey(event, keyOpts);
       const mainChatQuote = isMainChatQuoteReply(event);
       const key =
@@ -1193,6 +1196,15 @@ export class BridgeHandler {
       const stickyKey = `p2p-${event.chat_id}`;
       if (stickyKey !== key) candidates.push(stickyKey);
     }
+    if (
+      event.chat_type !== "p2p" &&
+      typeof event.chat_id === "string" &&
+      event.chat_id.length > 0 &&
+      this.deps.botConfig?.group_lobby?.chats?.includes(event.chat_id)
+    ) {
+      const lobbyKey = `lobby-${event.chat_id}`;
+      if (lobbyKey !== key) candidates.push(lobbyKey);
+    }
     let droppedCount = 0;
     for (const candidate of candidates) {
       const pending = pendingByKey.get(candidate);
@@ -1219,6 +1231,13 @@ export class BridgeHandler {
           (droppedCount > 0 ? `; dropped ${droppedCount} queued message(s)` : " (nothing to do)"),
       );
     }
+  }
+
+  private sessionKeyOptions(): SessionKeyOptions {
+    return {
+      p2pStickySession: this.deps.botConfig?.p2pStickySession === true,
+      groupLobbyChats: this.deps.botConfig?.group_lobby?.chats,
+    };
   }
 
   private getThreadEffortOverride(threadId: string, botId: string | undefined): string | undefined {
@@ -1586,9 +1605,7 @@ export class BridgeHandler {
     // SAME derivation as run()'s queue key / canCoalesceFollowup, or two
     // messages of one session could run concurrently. parsed.threadId keeps
     // the raw Feishu semantics for anything that needs a real message id.
-    let threadId = deriveSessionKey(event, {
-      p2pStickySession: this.deps.botConfig?.p2pStickySession === true,
-    });
+    let threadId = deriveSessionKey(event, this.sessionKeyOptions());
     const stickySession = isSyntheticSessionKey(threadId);
     const botId = this.deps.botConfig?.id;
     // V1 (no bot yaml) has no id — metrics/harvest paths use the same
@@ -1709,19 +1726,25 @@ export class BridgeHandler {
         parsed.text = leadingCommands.prompt;
       }
     }
+    const isLobbySession = isGroupLobbySessionKey(threadId);
+    const effectiveModel = isLobbySession
+      ? (this.deps.botConfig?.group_lobby?.model ?? this.deps.botConfig?.model)
+      : this.deps.botConfig?.model;
     const threadEffortOverride = this.getThreadEffortOverride(threadId, botId);
-    const configuredDefaultEffort = this.deps.botConfig?.effort;
+    const configuredDefaultEffort = isLobbySession
+      ? (this.deps.botConfig?.group_lobby?.effort ?? this.deps.botConfig?.effort)
+      : this.deps.botConfig?.effort;
     const normalizedDefaultEffort = normalizeEffortForBackend(
       configuredDefaultEffort,
       this.deps.botConfig?.backend,
-      this.deps.botConfig?.model,
+      effectiveModel,
     );
     const effectiveEffort = threadEffortOverride ?? configuredDefaultEffort;
     const effortSource: "thread" | "default" = threadEffortOverride ? "thread" : "default";
     const normalizedEffectiveEffort = normalizeEffortForBackend(
       effectiveEffort,
       this.deps.botConfig?.backend,
-      this.deps.botConfig?.model,
+      effectiveModel,
     );
     const isNonDefaultEffort =
       Boolean(threadEffortOverride) &&
@@ -2046,7 +2069,20 @@ export class BridgeHandler {
     if (taskCardAnchorId) {
       replyInThread = true; // open/join the work topic ON the task card
       replyAnchorId = taskCardAnchorId;
+    } else if (parsed.raw.larkway_trigger_type === "topic_dispatch") {
+      replyInThread = true; // open/join the special-topic session on anchor_message_id
+    } else if (isLobbySession) {
+      replyInThread = false; // group lobby replies stay directly in the main group stream
     }
+    const explicitlyMentionedBot =
+      Array.isArray(parsed.raw.mentions) &&
+      (this.deps.botConfig?.bot_open_id
+        ? parsed.raw.mentions.some((m) => m?.id?.open_id === this.deps.botConfig?.bot_open_id)
+        : parsed.raw.mentions.length > 0);
+    // Explicit @bot in a group lobby pops the 1-floor streaming placeholder
+    // card immediately at t=0; unmentioned ambient messages defer only until
+    // the agent starts running an inspection tool, emits progress, or speaks.
+    const deferLobbySurface = isLobbySession && !explicitlyMentionedBot;
     const prototypeConfig = this.deps.botConfig?.response_surface_prototype;
     const cardKitAvailable = isResponseSurfaceCardKitAvailable(
       prototypeConfig,
@@ -2102,8 +2138,13 @@ export class BridgeHandler {
     };
     // WP-10: next in the model-first lane, still ahead of the setup below; a
     // failure there then finds this card to finalize, as it would inline.
-    if (modelFirst) chainSurface(startCardOrDefer);
-    else await startCardOrDefer();
+    // On group lobby turns, defer card creation until the agent commits to
+    // speaking (or finalize without `suppress_reply: true`), preventing empty
+    // or withdrawn placeholder cards on silent/reaction-only turns.
+    if (!deferLobbySurface) {
+      if (modelFirst) chainSurface(startCardOrDefer);
+      else await startCardOrDefer();
+    }
 
     try {
       // Step 4a: build conventions (per-thread worktreePath)
@@ -2231,7 +2272,12 @@ export class BridgeHandler {
       // and the bubble (further down). "bubble" (default) uses the message_cot
       // side channel; "card" (experimental) folds reasoning into the answer
       // card's collapsible panel.
-      const cotDetail = this.deps.botConfig?.cot ?? "brief";
+      // COT (方案 B) surface resolution: default is "off" (single clean result
+      // card in both topics and main chat). Group lobby turns also always stay
+      // single-card ("一楼搞定") with zero COT bubble in the main stream.
+      const cotDetail = isLobbySession
+        ? "off"
+        : (this.deps.botConfig?.cot ?? (this.deps.cotClient ? "brief" : "off"));
       const cotSurface = this.deps.botConfig?.cotSurface ?? "bubble";
       const cotCardOption =
         cotDetail !== "off" && cotSurface === "card"
@@ -2379,7 +2425,10 @@ export class BridgeHandler {
       const triggerIsRealMessage =
         typeof parsed.raw.message_id === "string" && parsed.raw.message_id.startsWith("om_");
       const preCardBubble =
-        !isNewThread && triggerIsRealMessage && (triggerInTopic || (!taskCardAnchorId && !mainChatQuote));
+        !deferLobbySurface &&
+        !isNewThread &&
+        triggerIsRealMessage &&
+        (triggerInTopic || (!taskCardAnchorId && !mainChatQuote));
       // WP-10: a model-first turn makes it in its surface lane, right before
       // the card (chainCardStep below). Its runner may emit before either
       // bubble exists, so the sink that holds those events is made now, ahead
@@ -2543,7 +2592,7 @@ export class BridgeHandler {
           await createCardKitPlaceholder();
         });
 
-      if (isAgentWorkspace) {
+      if (isAgentWorkspace && !deferLobbySurface) {
         // A1 early path: safe (see rationale above) — no bridge-managed
         // worktree to race against.
         if (modelFirst) chainCardStep();
@@ -2575,36 +2624,48 @@ export class BridgeHandler {
         if (managedWorkspaceValid) {
           await fs.mkdir(worktreePath, { recursive: true });
         } else {
-          await ensureAgentWorkspace({
-            agentId: botId ?? "v1-default",
-            workspacePath: wsPath,
-            reposPath: conventions.workspaceReposPath!,
-            sessionPath: worktreePath,
-            bot: {
-              name: this.deps.botConfig?.name ?? "Larkway Agent",
-              description: this.deps.botConfig?.description ?? "Local agent served through Larkway.",
-              gitlab_token_env: this.deps.botConfig?.git_token_env ?? this.deps.botConfig?.gitlab_token_env,
-            },
-            agentMemory,
-            repos: [
-              ...(conventions.defaultProjectSlug
-                ? [
-                    {
-                      slug: conventions.defaultProjectSlug,
-                      branch: conventions.defaultBranch,
-                      url: conventions.primaryRepoUrl,
-                      suggestedPath: conventions.repoCachePath ?? conventions.workspaceReposPath!,
-                    },
-                  ]
-                : []),
-              ...extraRepos.map((repo) => ({
-                slug: repo.slug,
-                url: repo.url,
-                suggestedPath: repo.cachePath,
-              })),
-            ],
-          });
-          await this.recordEnsuredWorkspace(wsPath);
+          let inflight = this.ensuringWorkspaces.get(wsPath);
+          if (!inflight) {
+            inflight = (async () => {
+              await ensureAgentWorkspace({
+                agentId: botId ?? "v1-default",
+                workspacePath: wsPath,
+                reposPath: conventions.workspaceReposPath!,
+                sessionPath: worktreePath,
+                bot: {
+                  name: this.deps.botConfig?.name ?? "Larkway Agent",
+                  description: this.deps.botConfig?.description ?? "Local agent served through Larkway.",
+                  gitlab_token_env: this.deps.botConfig?.git_token_env ?? this.deps.botConfig?.gitlab_token_env,
+                },
+                agentMemory,
+                repos: [
+                  ...(conventions.defaultProjectSlug
+                    ? [
+                        {
+                          slug: conventions.defaultProjectSlug,
+                          branch: conventions.defaultBranch,
+                          url: conventions.primaryRepoUrl,
+                          suggestedPath: conventions.repoCachePath ?? conventions.workspaceReposPath!,
+                        },
+                      ]
+                    : []),
+                  ...extraRepos.map((repo) => ({
+                    slug: repo.slug,
+                    url: repo.url,
+                    suggestedPath: repo.cachePath,
+                  })),
+                ],
+              });
+              await this.recordEnsuredWorkspace(wsPath);
+            })().finally(() => {
+              if (this.ensuringWorkspaces.get(wsPath) === inflight) {
+                this.ensuringWorkspaces.delete(wsPath);
+              }
+            });
+            this.ensuringWorkspaces.set(wsPath, inflight);
+          }
+          await inflight;
+          await fs.mkdir(worktreePath, { recursive: true });
         }
       }
 
@@ -2966,26 +3027,41 @@ export class BridgeHandler {
         markIdleWaiting: (silentMs, idleOpts) => cardKitProgress?.markIdleWaiting(silentMs, idleOpts),
         clearIdleWaiting: () => cardKitProgress?.clearIdleWaiting(),
       });
+      let lobbySurfaceCommitPromise: Promise<void> | undefined;
+      const commitLobbySurface = (): Promise<void> => {
+        if (!deferLobbySurface) return Promise.resolve();
+        lobbySurfaceCommitPromise ??= (async () => {
+          await startCardOrDefer();
+          await createCardKitPlaceholder();
+          surface.attach();
+        })().catch((err: unknown) => {
+          console.warn("[bridge.handler] deferred lobby surface start failed:", err);
+        });
+        return lobbySurfaceCommitPromise;
+      };
       let latestTaskCardProgress = "";
       let latestSwarmProgress = "";
       const emitCombinedProgress = (): void => {
         const parts = [latestTaskCardProgress, latestSwarmProgress].filter((p) => p.length > 0);
         if (parts.length === 0) return;
+        if (deferLobbySurface) void commitLobbySurface();
         surface.handle({ type: "progress_snapshot", text: parts.join("\n\n"), raw: null });
       };
       taskCardProgress?.start((text) => {
         latestTaskCardProgress = text.trim();
         emitCombinedProgress();
       });
-      if (!modelFirst) {
-        surface.attach();
-        createDeferredBubble();
-      } else {
-        // The lane's last steps, behind the card and its ledger (chained at
-        // their inline sites above): the post-card bubble, then the card
-        // takes over from the buffer.
-        chainSurface(async () => createDeferredBubble());
-        chainSurface(async () => surface.attach());
+      if (!deferLobbySurface) {
+        if (!modelFirst) {
+          surface.attach();
+          createDeferredBubble();
+        } else {
+          // The lane's last steps, behind the card and its ledger (chained at
+          // their inline sites above): the post-card bubble, then the card
+          // takes over from the buffer.
+          chainSurface(async () => createDeferredBubble());
+          chainSurface(async () => surface.attach());
+        }
       }
 
       // Step 4b–4f: spawn + stream + finalize, with one stale-session retry.
@@ -3360,7 +3436,7 @@ export class BridgeHandler {
           ...(this.deps.botConfig?.id && this.deps.botConfig.lark_cli_isolated !== false
             ? { larkCliConfigDir: resolveBotLarkCliDir(this.deps.botConfig.id) }
             : {}),
-          model: this.deps.botConfig?.model,
+          model: effectiveModel,
           effort: effectiveEffort,
           ...(threadEffortOverride ? { effortOverride: true } : {}),
           // For Antigravity turns without an explicit leading `/swarm` or `/goal`,
@@ -3819,6 +3895,22 @@ export class BridgeHandler {
               toolsInFlight += 1;
               toolUseTotalCount += 1;
               lastToolName = ev.toolName;
+              if (deferLobbySurface) {
+                // If the agent is calling any work/research tool (anything other
+                // than reading/writing `.larkway/state.json`), it is actively
+                // investigating to answer -> pop the 1-floor streaming placeholder
+                // card immediately instead of waiting for the final answer!
+                let touchesStateFileOnly = false;
+                try {
+                  const serializedInput = JSON.stringify(ev.toolInput ?? ev.raw ?? "");
+                  touchesStateFileOnly = serializedInput.includes("state.json");
+                } catch {
+                  touchesStateFileOnly = false;
+                }
+                if (!touchesStateFileOnly) {
+                  void commitLobbySurface();
+                }
+              }
             } else if (ev.type === "tool_result") {
               toolsInFlight = Math.max(0, toolsInFlight - 1);
               if (toolsInFlight === 0) lastToolName = undefined;
@@ -3862,6 +3954,9 @@ export class BridgeHandler {
             if (ev.type === "result") resultEvent = ev;
             if ((ev.type === "answer_delta" || ev.type === "answer_snapshot") && ev.text.trim()) {
               firstAnswerAt ??= Date.now();
+              if (deferLobbySurface) {
+                void commitLobbySurface();
+              }
             }
             if (ev.type === "answer_delta") {
               trustedAnswerText += ev.text;
@@ -3894,6 +3989,7 @@ export class BridgeHandler {
           // model-first turn waits for its lane (the card, and the early events
           // replayed into it) here, a /stop'd one included.
           if (surfaceReady) await turnPerf.timed("surfaceWaitMs", surfaceReady);
+          if (lobbySurfaceCommitPromise) await lobbySurfaceCommitPromise;
 
           // COT bubble teardown is deferred to just after `success` is known
           // (search cotTurnOutcome below). It used to run here and had to guess
@@ -4486,7 +4582,7 @@ export class BridgeHandler {
               turnCount: 1,
               // 批H (H2): volume accounting starts with this turn's own contribution.
               approxChars: turnToolResultChars + trustedAnswerText.length,
-              ...(isTopLevel
+              ...(isTopLevel || parsed.raw.larkway_trigger_type === "topic_dispatch"
                 ? {
                     rootText: parsed.text.slice(0, 200),
                     chatId: parsed.chatId,
@@ -4823,6 +4919,30 @@ export class BridgeHandler {
           // WP-8: the final card no longer waits for the task-signal chain
           // started above; both run concurrently and are joined below.
           const finalizeCard = async (): Promise<void> => {
+            if (reportedState?.react_emoji) {
+              await this.deps.client.addMessageReaction?.(messageId, reportedState.react_emoji);
+            }
+            if (
+              deferLobbySurface &&
+              success &&
+              reportedState?.suppress_reply === true &&
+              !cardKitProgress &&
+              !card
+            ) {
+              await removeProcessingReactionPreRunner();
+              await recordEvent({
+                status: "running",
+                appendPath: reportedState.react_emoji ? "表情轻反馈" : "静默旁听",
+                reason: reportedState.react_emoji
+                  ? `群主区仅添加表情 ${reportedState.react_emoji}，不发回复卡片。`
+                  : "群主区判定无需插话，静默完成本轮。",
+              });
+              turnPerf.markFinalizeEnd(undefined);
+              return;
+            }
+            if (deferLobbySurface && !cardKitProgress && !card) {
+              await commitLobbySurface();
+            }
             if (cardKitProgress) {
               const declaredMentions = reportedState?.response_surface?.post?.mentions ?? [];
               const responseSurfacePostDeclared = reportedState?.response_surface?.post !== undefined;
@@ -5128,6 +5248,29 @@ export class BridgeHandler {
           // transcript append never reject and settle before handleOne returns.
           const [cardDelivery] = await Promise.allSettled([cardDelivered, handoffsSettled, taskSignalsSettled, transcriptSaved]);
           if (cardDelivery.status === "rejected") throw cardDelivery.reason;
+
+          const declaredTopicDispatches = reportedState?.topic_dispatches;
+          if (success && declaredTopicDispatches && declaredTopicDispatches.length > 0 && this.deps.client.enqueueSyntheticEvent) {
+            for (const [idx, dispatch] of declaredTopicDispatches.entries()) {
+              this.deps.client.enqueueSyntheticEvent({
+                message_id: `synthetic-topic-dispatch-${messageId}-${idx}-${Date.now()}`,
+                reply_anchor_message_id: dispatch.anchor_message_id,
+                chat_id: parsed.chatId,
+                chat_type: "group",
+                thread_id: dispatch.anchor_message_id,
+                root_id: dispatch.anchor_message_id,
+                larkway_trigger_type: "topic_dispatch",
+                sender_id: senderOpenId,
+                content: JSON.stringify({ text: dispatch.prompt }),
+                create_time: String(Date.now()),
+              });
+              await recordEvent({
+                status: "running",
+                appendPath: "专项话题派发",
+                reason: `已派发专项话题 anchor=${dispatch.anchor_message_id}`,
+              });
+            }
+          }
 
           // BL-49 "任务卡黑洞" diagnostic. The v5 main path has no equivalent of
           // the 辅路径's candidate black-hole alert (§14.1): if the agent simply

@@ -655,7 +655,7 @@ async function runCreateBot(
     response_surface_prototype: DEFAULT_RESPONSE_SURFACE_PROTOTYPE,
     runtime: "agent_workspace",
     backend: basics.backend,
-    cot: "brief",
+    cot: "off",
     cotSurface: "bubble",
     memory_file: memoryFile,
     ...(basics.gitlabTokenEnv ? { gitlab_token_env: basics.gitlabTokenEnv } : {}),

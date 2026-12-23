@@ -193,6 +193,9 @@ function renderStateContract(input: RenderPromptInput, full: boolean): string[] 
     ...(input.taskHandleTasklistGuid || input.taskHandleClaimed || input.taskRoot?.claimed ? [
       "兼容任务投影: task_handle:{create?:{summary,due?},guid?,note?,due?,due_reason?,blocked?,done?};仅显式使用既有任务投影时声明。done 表示交付,非本轮结束。",
     ] : []),
+    ...(input.stickySessionKey?.startsWith("lobby-") ? [
+      "群主区控制: suppress_reply:true(静默不发卡), react_emoji:\"OK\"(给触发消息点表情), topic_dispatches:[{anchor_message_id:\"om_...\",prompt}](在指定消息开启或续接独立话题会话)。",
+    ] : []),
     "bridge 管理卡片更新,不要自行 PATCH/PUT。业务链接直接放正文;无需固定格式、任务卡或文档导出。",
   ]);
 }
@@ -347,8 +350,9 @@ function renderMentioned(person: { name?: string; openId?: string }): string {
   return person.name ?? person.openId ?? "";
 }
 
-function sceneFacts(parsed: ParsedMessage, isNewThread: boolean): string {
+function sceneFacts(parsed: ParsedMessage, isNewThread: boolean, stickySessionKey?: string): string {
   if (parsed.raw.chat_type === "p2p") return "p2p_direct_message";
+  if (stickySessionKey?.startsWith("lobby-")) return "group_main_chat_lobby";
   return (!parsed.raw.root_id || isMainChatQuoteReply(parsed.raw)) && isNewThread
     ? "group_message_opens_topic"
     : "topic_continuation";
@@ -383,7 +387,7 @@ export async function renderPrompt(input: RenderPromptInput): Promise<string> {
     `is_new_thread:    ${input.isNewThread}`,
     `trigger_type:     ${trigger.triggerType}`,
     `mention_type:     ${trigger.mentionType}`,
-    `scene_type:       ${sceneFacts(parsed, input.isNewThread)}`,
+    `scene_type:       ${sceneFacts(parsed, input.isNewThread, input.stickySessionKey)}`,
     `chat_type:        ${trigger.chatType}`,
     `feishu_thread_id: ${trigger.feishuThreadId ?? "none"}`,
     `feishu_root_id:   ${trigger.feishuRootId ?? "none"}`,

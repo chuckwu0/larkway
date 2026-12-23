@@ -452,14 +452,14 @@ export const BotConfigSchema = z.object({
    * COT (思维链) 气泡:把 agent 的 thinking 思考过程 + 工具调用摘要实时推到飞书
    * 原生的可折叠思维链气泡(与最终答案卡片互不干扰,最终答案永远只走卡片)。
    *
-   * - "off":完全不调用 message_cot API(零网络、零副作用)。
-   * - "brief"(默认):思考过程 + 工具名摘要。
+   * - "off"(默认):完全不调用 message_cot API(零网络、零副作用,话题与群主区均保持单卡片一楼搞定)。
+   * - "brief":思考过程 + 工具名摘要。
    * - "detailed":额外推工具入参(TOOL_CALL_ARGS)与截断后的工具结果。
    *
    * message_cot 是无公开文档的 API —— 任何一步失败都会在本次会话内自动降级、
    * 只记 warn,绝不影响卡片和最终答案(见 src/bridge/cotProgress.ts)。
    */
-  cot: z.enum(["off", "brief", "detailed"]).default("brief"),
+  cot: z.enum(["off", "brief", "detailed"]).default("off"),
 
   /**
    * COT 展示形态。`cot` 管密度(off/brief/detailed),这个管落点:
@@ -527,6 +527,32 @@ export const BotConfigSchema = z.object({
       enabled: z.boolean().optional(),
       swarm_owner_only: z.boolean().optional(),
       goal_owner_only: z.boolean().optional(),
+    })
+    .strict()
+    .optional(),
+
+  /**
+   * Per-group main-chat lobby session + optional ambient (no-@) intake gate.
+   *
+   * When configured for specific `chats` (`oc_...`):
+   *   - Pure top-level messages in those groups key to `lobby-<chat_id>` and
+   *     reply directly in the group main stream (`replyInThread = false`) using
+   *     `group_lobby.model` / `group_lobby.effort` (defaulting to `bot.model` /
+   *     `bot.effort`), while in-topic turns (`om_*` / `omt_*` and
+   *     `topic_dispatches`) continue running per-topic sessions on `bot.model`.
+   *   - When `ambient: true`, unmentioned human messages in `group_lobby.chats`
+   *     are accepted (all other chats still strictly require `@`).
+   *   - When `prefilter_url` is set, unmentioned ambient messages first pass
+   *     through that local HTTP gate and fail-closed (`drop`) on timeout/error.
+   */
+  group_lobby: z
+    .object({
+      chats: z.array(z.string().min(1)).default([]),
+      model: z.string().trim().min(1).optional(),
+      effort: z.string().trim().min(1).optional(),
+      ambient: z.boolean().default(false),
+      prefilter_url: z.string().url().optional(),
+      prefilter_timeout_ms: z.number().int().min(50).max(20_000).optional(),
     })
     .strict()
     .optional(),

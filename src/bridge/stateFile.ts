@@ -251,6 +251,27 @@ export const StateFileSchema = z.object({
     .optional()
     .catch(undefined),
   /**
+   * Group lobby two-stage presence controls (soft-failed optional primitives):
+   *   - `suppress_reply: true` — finish silently without posting any reply card
+   *     (used when an ambient group message needs silent listening or reaction-only).
+   *   - `react_emoji` — add a Feishu reaction emoji_type (e.g. "OK", "DONE") to
+   *     the triggering message.
+   *   - `topic_dispatches` — open or resume heavy-duty topic sessions anchored
+   *     on specific real Feishu message IDs (`om_...`).
+   */
+  suppress_reply: z.boolean().optional().catch(undefined),
+  react_emoji: z.string().trim().min(1).max(64).optional().catch(undefined),
+  topic_dispatches: z
+    .array(
+      z.object({
+        anchor_message_id: z.string().trim().regex(/^om_[A-Za-z0-9_-]+$/),
+        prompt: z.string().trim().min(1).max(20_000),
+      }),
+    )
+    .max(3)
+    .optional()
+    .catch(undefined),
+  /**
    * 话题 ↔ 飞书任务句柄认领声明(docs/task-handle.md §5.1/§5.2)。agent 在 turn
    * 内检索到候选任务、消解歧义后,把 guid 写进这里;bridge finalize 时读取并
    * 持久化进 TaskHandleStore(thread → task_guid)。**只有 guid 这一个字段**是

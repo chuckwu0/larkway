@@ -194,6 +194,10 @@ export function fakeInboundClient(event: LarkMessageEvent, timeline: LatencyTime
       reactionAdds.delete(id);
       void add.then(() => timeline.net("reaction.delete", netMs, () => undefined, { detached: true }));
     },
+    addMessageReaction: async (_id: string, emoji: string) => {
+      await timeline.net(`reaction.durable(${emoji})`, netMs, () => undefined);
+    },
+    enqueueSyntheticEvent: (_ev: LarkMessageEvent) => {},
     acknowledgeMessage: () => {},
     markHandled: () => resolveSettled("handled"),
     markUnhandled: () => resolveSettled("unhandled"),

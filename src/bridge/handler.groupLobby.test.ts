@@ -1,0 +1,556 @@
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { registerRunner, type AgentStreamEvent, type RunOptions } from "../agent/runner.js";
+import { SessionStore } from "../claude/sessionStore.js";
+import type { CardHandle, CardRenderer } from "../lark/card.js";
+import type { InboundClient, LarkMessageEvent } from "../lark/transport.js";
+import { AsyncQueue } from "../lark/transport.js";
+import { BridgeHandler } from "./handler.js";
+
+describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topic dispatch)", () => {
+  let rootDir: string;
+
+  beforeEach(async () => {
+    rootDir = await mkdtemp(join(tmpdir(), "larkway-group-lobby-"));
+  });
+
+  afterEach(async () => {
+    await rm(rootDir, { recursive: true, force: true });
+  });
+
+  function makeQueueClient(initial: LarkMessageEvent[]) {
+    const q = new AsyncQueue<LarkMessageEvent>();
+    for (const ev of initial) q.push(ev);
+    const durableReactions: Array<{ messageId: string; emoji: string }> = [];
+    const processingRemoved: string[] = [];
+    const client: InboundClient = {
+      async *events() {
+        while (true) {
+          const next = await q.next();
+          if (next.done) return;
+          yield next.value;
+        }
+      },
+      addProcessingReaction: async () => {},
+      removeProcessingReaction: async (id) => {
+        processingRemoved.push(id);
+      },
+      addMessageReaction: async (messageId, emoji) => {
+        durableReactions.push({ messageId, emoji });
+      },
+      enqueueSyntheticEvent: (ev) => {
+        q.push(ev);
+      },
+      acknowledgeMessage: () => {},
+      markHandled: () => {},
+      markUnhandled: () => {},
+      close: async () => {
+        q.close();
+      },
+    };
+    return { client, queue: q, durableReactions, processingRemoved };
+  }
+
+  function makeTrackingCards() {
+    const starts: Array<{ anchorId: string; replyInThread: boolean; threadId?: string }> = [];
+    const finalized: Array<{ anchorId: string; finalText: string }> = [];
+    const cardRenderer = {
+      start: async (anchorId: string, opts?: { replyInThread?: boolean; threadId?: string }): Promise<CardHandle> => {
+        starts.push({ anchorId, replyInThread: opts?.replyInThread ?? true, threadId: opts?.threadId });
+        return {
+          messageId: `om_card_${starts.length}`,
+          handle: () => {},
+          finalize: async (p) => {
+            finalized.push({ anchorId, finalText: p.finalText ?? "" });
+          },
+        };
+      },
+      handleFor: (messageId: string): CardHandle => ({
+        messageId,
+        handle: () => {},
+        finalize: async () => {},
+      }),
+    } as unknown as CardRenderer;
+    return { cardRenderer, starts, finalized };
+  }
+
+  it("suppresses card creation completely on silent or reaction-only lobby turns", async () => {
+    const runnerKey = `test-lobby-silent-${Date.now()}`;
+    const workspacePath = join(rootDir, "ws");
+    const sessionsDir = join(workspacePath, "sessions");
+    const reposDir = join(workspacePath, "repos");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+
+    registerRunner(runnerKey, () => ({
+      run(opts: RunOptions) {
+        const events = (async function* (): AsyncGenerator<AgentStreamEvent> {
+          yield { type: "system_init", sessionId: "sess_lobby_1", raw: {} };
+          const stateDir = join(sessionsDir, "lobby-oc_tl", ".larkway");
+          await mkdir(stateDir, { recursive: true });
+          await writeFile(
+            join(stateDir, "state.json"),
+            JSON.stringify({
+              status: "ready",
+              suppress_reply: true,
+              react_emoji: "OK",
+              updated_at: new Date().toISOString(),
+            }),
+            "utf8",
+          );
+          yield { type: "result", stopReason: "SUCCESS", raw: { optsModel: opts.model } };
+        })();
+        return {
+          events,
+          done: Promise.resolve({ exitCode: 0, interrupted: false, sessionId: "sess_lobby_1" }),
+          kill: () => {},
+        };
+      },
+    }));
+
+    const ev: LarkMessageEvent = {
+      message_id: "om_human_fix",
+      chat_id: "oc_tl",
+      chat_type: "group",
+      sender_id: "ou_user1",
+      content: JSON.stringify({ text: "deployed the hotfix and disabled the legacy route" }),
+      create_time: String(Date.now()),
+    };
+    const { client, queue, durableReactions, processingRemoved } = makeQueueClient([ev]);
+    const { cardRenderer, starts } = makeTrackingCards();
+    const store = await SessionStore.load(join(rootDir, "sessions.json"));
+
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      sessionStore: store,
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: join(rootDir, "wt"),
+        agentWorkspacePath: workspacePath,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3100,
+        readOnly: false,
+      },
+      botConfig: {
+        id: "team-agent",
+        name: "TeamAgent",
+        backend: "antigravity",
+        runnerKey,
+        runtime: "agent_workspace",
+        model: "gemini-4-neon",
+        effort: "high",
+        group_lobby: {
+          chats: ["oc_tl"],
+          model: "gemini-helium-high",
+          effort: "high",
+          ambient: true,
+        },
+      },
+    });
+
+    setTimeout(() => queue.close(), 80);
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+
+    // Zero cards created or withdrawn in main chat!
+    expect(starts).toHaveLength(0);
+    expect(durableReactions).toEqual([{ messageId: "om_human_fix", emoji: "OK" }]);
+    expect(processingRemoved).toContain("om_human_fix");
+  });
+
+  it("runs main-chat turns on group_lobby.model (replyInThread=false) and dispatches heavy topics onto bot.model (replyInThread=true)", async () => {
+    const runnerKey = `test-lobby-dispatch-${Date.now()}`;
+    const workspacePath = join(rootDir, "ws2");
+    const sessionsDir = join(workspacePath, "sessions");
+    const reposDir = join(workspacePath, "repos");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+
+    const seenRuns: Array<{ threadId?: string; model?: string; prompt: string }> = [];
+    let queueToClose: AsyncQueue<LarkMessageEvent> | undefined;
+
+    registerRunner(runnerKey, () => ({
+      run(opts: RunOptions) {
+        seenRuns.push({ threadId: opts.threadId, model: opts.model, prompt: opts.prompt });
+        const isLobby = opts.threadId === "lobby-oc_tl";
+        const sid = isLobby ? "sess_lobby" : "sess_topic_heavy";
+        const events = (async function* (): AsyncGenerator<AgentStreamEvent> {
+          yield { type: "system_init", sessionId: sid, raw: {} };
+          if (isLobby) {
+            const stateDir = join(sessionsDir, "lobby-oc_tl", ".larkway");
+            await mkdir(stateDir, { recursive: true });
+            await writeFile(
+              join(stateDir, "state.json"),
+              JSON.stringify({
+                status: "ready",
+                topic_dispatches: [
+                  {
+                    anchor_message_id: "om_req_heavy",
+                    prompt: "Special topic objective: break down search endpoint latency and target P90 < 1s",
+                  },
+                ],
+                updated_at: new Date().toISOString(),
+              }),
+              "utf8",
+            );
+            yield {
+              type: "answer_snapshot",
+              text: "Got it, opening a dedicated topic under this message to break down latency and prepare the fix.",
+              raw: {},
+            };
+          } else {
+            yield {
+              type: "answer_snapshot",
+              text: "Latency breakdown complete: storage 480ms + ranking 390ms; parallelization branch ready.",
+              raw: {},
+            };
+            setTimeout(() => queueToClose?.close(), 20);
+          }
+          yield { type: "result", stopReason: "SUCCESS", raw: {} };
+        })();
+        return {
+          events,
+          done: Promise.resolve({ exitCode: 0, interrupted: false, sessionId: sid }),
+          kill: () => {},
+        };
+      },
+    }));
+
+    const ev: LarkMessageEvent = {
+      message_id: "om_req_heavy",
+      chat_id: "oc_tl",
+      chat_type: "group",
+      sender_id: "ou_user2",
+      content: JSON.stringify({ text: "Yes, target P90 under 1s and inspect where to optimize" }),
+      create_time: String(Date.now()),
+    };
+    const { client, queue } = makeQueueClient([ev]);
+    queueToClose = queue;
+    const { cardRenderer, starts, finalized } = makeTrackingCards();
+    const store = await SessionStore.load(join(rootDir, "sessions2.json"));
+
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      sessionStore: store,
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: join(rootDir, "wt2"),
+        agentWorkspacePath: workspacePath,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3100,
+        readOnly: false,
+      },
+      botConfig: {
+        id: "team-agent",
+        name: "TeamAgent",
+        backend: "antigravity",
+        runnerKey,
+        runtime: "agent_workspace",
+        model: "gemini-4-neon",
+        effort: "high",
+        group_lobby: {
+          chats: ["oc_tl"],
+          model: "gemini-helium-high",
+          effort: "high",
+          ambient: true,
+        },
+      },
+    });
+
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+
+    expect(seenRuns).toHaveLength(2);
+    // Run 1: Main-chat Personal Agent turn -> fast Helium model, replyInThread=false
+    expect(seenRuns[0]?.threadId).toBe("lobby-oc_tl");
+    expect(seenRuns[0]?.model).toBe("gemini-helium-high");
+    expect(starts[0]).toEqual({
+      anchorId: "om_req_heavy",
+      replyInThread: false,
+      threadId: "lobby-oc_tl",
+    });
+
+    // Run 2: Dispatched heavy-duty Special Topic turn -> deep Neon model, replyInThread=true
+    expect(seenRuns[1]?.threadId).toBe("om_req_heavy");
+    expect(seenRuns[1]?.model).toBe("gemini-4-neon");
+    expect(starts[1]).toEqual({
+      anchorId: "om_req_heavy",
+      replyInThread: true,
+      threadId: "om_req_heavy",
+    });
+    expect(store.get("om_req_heavy", "team-agent")?.chatId).toBe("oc_tl");
+    expect(store.get("om_req_heavy", "team-agent")?.rootText).toContain("Special topic objective");
+    expect(finalized).toHaveLength(2);
+  });
+
+  it("supports dual-mode coexistence on one bot: Mode 1 legacy groups open per-@ topics while Mode 2 upgraded groups run Personal Agent lobby (with zero pre-card bubble on silent turn 2+)", async () => {
+    const runnerKey = `test-dual-mode-${Date.now()}`;
+    const workspacePath = join(rootDir, "ws3");
+    const sessionsDir = join(workspacePath, "sessions");
+    const reposDir = join(workspacePath, "repos");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+
+    const seenRuns: Array<{ threadId?: string; model?: string }> = [];
+    let upgradedTurnCount = 0;
+    let queueRef: AsyncQueue<LarkMessageEvent> | undefined;
+
+    const upgradedTurn2Silent: LarkMessageEvent = {
+      message_id: "om_up_2_chatter",
+      chat_id: "oc_upgraded",
+      chat_type: "group",
+      sender_id: "ou_u3",
+      content: JSON.stringify({ text: "Grabbing coffee first" }),
+      create_time: String(Date.now() + 20),
+    };
+
+    registerRunner(runnerKey, () => ({
+      run(opts: RunOptions) {
+        seenRuns.push({ threadId: opts.threadId, model: opts.model });
+        const isUpgradedLobby = opts.threadId === "lobby-oc_upgraded";
+        const events = (async function* (): AsyncGenerator<AgentStreamEvent> {
+          yield { type: "system_init", sessionId: isUpgradedLobby ? "sess_lobby_up" : "sess_legacy_topic", raw: {} };
+          if (isUpgradedLobby) {
+            upgradedTurnCount += 1;
+            const stateDir = join(sessionsDir, "lobby-oc_upgraded", ".larkway");
+            await mkdir(stateDir, { recursive: true });
+            if (upgradedTurnCount === 1) {
+              await writeFile(
+                join(stateDir, "state.json"),
+                JSON.stringify({ status: "ready", updated_at: new Date().toISOString() }),
+                "utf8",
+              );
+              yield { type: "answer_snapshot", text: "Which search entry point are you seeing slowdowns on?", raw: {} };
+              setTimeout(() => queueRef?.push(upgradedTurn2Silent), 15);
+            } else {
+              // Turn 2 (!isNewThread) decides to stay silent -> MUST create zero card and zero COT bubble!
+              await writeFile(
+                join(stateDir, "state.json"),
+                JSON.stringify({
+                  status: "ready",
+                  suppress_reply: true,
+                  updated_at: new Date().toISOString(),
+                }),
+                "utf8",
+              );
+              setTimeout(() => queueRef?.close(), 15);
+            }
+          } else {
+            yield { type: "answer_snapshot", text: "Legacy group topic reply on heavy model.", raw: {} };
+          }
+          yield { type: "result", stopReason: "SUCCESS", raw: {} };
+        })();
+        return {
+          events,
+          done: Promise.resolve({
+            exitCode: 0,
+            interrupted: false,
+            sessionId: isUpgradedLobby ? "sess_lobby_up" : "sess_legacy_topic",
+          }),
+          kill: () => {},
+        };
+      },
+    }));
+
+    const legacyMsg: LarkMessageEvent = {
+      message_id: "om_legacy_at",
+      chat_id: "oc_legacy_keep",
+      chat_type: "group",
+      sender_id: "ou_u1",
+      content: JSON.stringify({ text: "Check build status" }),
+      create_time: String(Date.now()),
+    };
+    const upgradedTurn1: LarkMessageEvent = {
+      message_id: "om_up_1",
+      chat_id: "oc_upgraded",
+      chat_type: "group",
+      sender_id: "ou_u2",
+      content: JSON.stringify({ text: "Search feels a bit slow today" }),
+      create_time: String(Date.now() + 10),
+    };
+
+    const { client, queue } = makeQueueClient([legacyMsg, upgradedTurn1]);
+    queueRef = queue;
+    const { cardRenderer, starts } = makeTrackingCards();
+    const cotBubblesCreated: string[] = [];
+    const store = await SessionStore.load(join(rootDir, "sessions3.json"));
+
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      cotClient: {
+        create: async (target) => {
+          cotBubblesCreated.push(target.originMessageId ?? target.threadId ?? target.chatId);
+          return { cotId: "cot_1", messageId: "om_cot_1" };
+        },
+        update: async () => {},
+        complete: async () => {},
+        resolveThreadId: async () => undefined,
+      },
+      sessionStore: store,
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: join(rootDir, "wt3"),
+        agentWorkspacePath: workspacePath,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3100,
+        readOnly: false,
+      },
+      botConfig: {
+        id: "team-agent",
+        name: "TeamAgent",
+        backend: "antigravity",
+        runnerKey,
+        runtime: "agent_workspace",
+        model: "gemini-4-neon",
+        effort: "high",
+        // Only oc_upgraded is upgraded to Personal Agent mode; oc_legacy_keep stays in Mode 1!
+        group_lobby: {
+          chats: ["oc_upgraded"],
+          model: "gemini-helium-high",
+          effort: "high",
+          ambient: true,
+        },
+      },
+    });
+
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+
+    // All 3 turns ran: 1 Mode 1 legacy topic + 2 Mode 2 upgraded lobby turns
+    expect(seenRuns).toHaveLength(3);
+    expect(seenRuns).toEqual(
+      expect.arrayContaining([
+        { threadId: "om_legacy_at", model: "gemini-4-neon" },
+        { threadId: "lobby-oc_upgraded", model: "gemini-helium-high" },
+      ]),
+    );
+    expect(seenRuns.filter((r) => r.threadId === "lobby-oc_upgraded")).toHaveLength(2);
+
+    // Only 2 cards started total: 1 Mode 1 topic card (replyInThread=true) + 1 Mode 2 Turn 1 main-chat card (replyInThread=false)
+    // Turn 2 (silent) created ZERO card AND ZERO COT bubble!
+    expect(starts).toHaveLength(2);
+    expect(starts).toEqual(
+      expect.arrayContaining([
+        {
+          anchorId: "om_legacy_at",
+          replyInThread: true,
+          threadId: "om_legacy_at",
+        },
+        {
+          anchorId: "om_up_1",
+          replyInThread: false,
+          threadId: "lobby-oc_upgraded",
+        },
+      ]),
+    );
+    expect(cotBubblesCreated).not.toContain("om_up_2_chatter");
+  });
+
+  it("pops the 1-floor placeholder card immediately when a lobby turn runs a research tool (before final answer), while keeping state.json-only silent turns at zero cards", async () => {
+    const runnerKey = `test-lobby-early-card-${Date.now()}`;
+    const workspacePath = join(rootDir, "ws4");
+    const sessionsDir = join(workspacePath, "sessions");
+    const reposDir = join(workspacePath, "repos");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+
+    let cardCountBeforeAnswer = -1;
+    const { cardRenderer, starts } = makeTrackingCards();
+
+    registerRunner(runnerKey, () => ({
+      run() {
+        const events = (async function* (): AsyncGenerator<AgentStreamEvent> {
+          yield { type: "system_init", sessionId: "sess_early_card", raw: {} };
+          // Agent starts running a research tool (not state.json) -> card MUST pop immediately!
+          yield {
+            type: "tool_use",
+            toolName: "run_command",
+            toolInput: { CommandLine: "lark-cli im +chat-messages-list" },
+            raw: {},
+          };
+          await new Promise((r) => setTimeout(r, 25));
+          cardCountBeforeAnswer = starts.length;
+          yield { type: "tool_result", raw: { ok: true } };
+          yield { type: "answer_snapshot", text: "Currently 1 active topic in the group.", raw: {} };
+          yield { type: "result", stopReason: "SUCCESS", raw: {} };
+        })();
+        return {
+          events,
+          done: Promise.resolve({ exitCode: 0, interrupted: false, sessionId: "sess_early_card" }),
+          kill: () => {},
+        };
+      },
+    }));
+
+    const ev: LarkMessageEvent = {
+      message_id: "om_research_q",
+      chat_id: "oc_tl",
+      chat_type: "group",
+      sender_id: "ou_user1",
+      content: JSON.stringify({ text: "How do you know which topics are running?" }),
+      create_time: String(Date.now()),
+    };
+    const { client, queue } = makeQueueClient([ev]);
+    const store = await SessionStore.load(join(rootDir, "sessions4.json"));
+
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      sessionStore: store,
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: join(rootDir, "wt4"),
+        agentWorkspacePath: workspacePath,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3100,
+        readOnly: false,
+      },
+      botConfig: {
+        id: "team-agent",
+        name: "TeamAgent",
+        backend: "antigravity",
+        runnerKey,
+        runtime: "agent_workspace",
+        model: "gemini-4-neon",
+        effort: "high",
+        group_lobby: {
+          chats: ["oc_tl"],
+          model: "gemini-helium",
+          effort: "xhigh",
+          ambient: true,
+        },
+      },
+    });
+
+    setTimeout(() => queue.close(), 120);
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+
+    // Card popped DURING tool execution, strictly before answer_snapshot!
+    expect(cardCountBeforeAnswer).toBe(1);
+    expect(starts).toEqual([
+      {
+        anchorId: "om_research_q",
+        replyInThread: false,
+        threadId: "lobby-oc_tl",
+      },
+    ]);
+  });
+});

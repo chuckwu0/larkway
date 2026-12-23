@@ -3152,7 +3152,7 @@ function buildAgentConfigHTML(bot, memContent, mode, prefill) {
   const chatCount = chatsVal.split("\n").map((s) => s.trim()).filter(Boolean).length;
   const maxConcVal = bot.max_concurrent_turns ?? "";
   const idleTimeoutVal = bot.idle_timeout_seconds ?? "";
-  const cotVal = bot.cot ?? "brief";
+  const cotVal = bot.cot ?? "off";
   const p2pSticky = bot.p2pStickySession === true;
   const sharedKnowledge = bot.sharedKnowledge === true;
   const advSummaryHTML =
@@ -3324,11 +3324,11 @@ function buildAgentConfigHTML(bot, memContent, mode, prefill) {
         `<summary>运行参数与会话策略 <span>高级 · 可选</span></summary>` +
         `<div class="ac-field">` +
         `<label class="ac-label" for="ac-cot">思维链展示（cot）</label>` +
-        `<p class="ac-hint">默认 brief（思考过程 + 工具名）；选 off 可关闭思考气泡以减少消息噪音。</p>` +
+        `<p class="ac-hint">默认 off（单张结果卡，不发思考气泡）；可选 brief / detailed 开启。</p>` +
         `<select id="ac-cot" name="cot" class="ac-input" style="width:200px">` +
-        `<option value="brief"${cotVal === "brief" ? " selected" : ""}>brief（默认）</option>` +
+        `<option value="off"${cotVal === "off" ? " selected" : ""}>off（默认，关闭思考气泡）</option>` +
+        `<option value="brief"${cotVal === "brief" ? " selected" : ""}>brief（思考过程 + 工具名）</option>` +
         `<option value="detailed"${cotVal === "detailed" ? " selected" : ""}>detailed（含工具参数与摘录）</option>` +
-        `<option value="off"${cotVal === "off" ? " selected" : ""}>off（关闭思考过程）</option>` +
         `</select>` +
         `</div>` +
         `<div class="ac-field">` +

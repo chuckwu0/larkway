@@ -964,3 +964,38 @@ describe("StateFileSchema — task_handle v5 declarative signals (BL-48)", () =>
     if (r.success) expect(r.data.task_handle?.guid).toBe("g-1");
   });
 });
+
+describe("StateFileSchema — group lobby two-stage presence & topic_dispatches", () => {
+  it("parses suppress_reply, react_emoji, and topic_dispatches", () => {
+    const r = StateFileSchema.safeParse({
+      status: "ready",
+      suppress_reply: true,
+      react_emoji: "OK",
+      topic_dispatches: [
+        { anchor_message_id: "om_abc123", prompt: "专项排查线上慢日志" },
+      ],
+    });
+    expect(r.success).toBe(true);
+    if (r.success) {
+      expect(r.data.suppress_reply).toBe(true);
+      expect(r.data.react_emoji).toBe("OK");
+      expect(r.data.topic_dispatches).toEqual([
+        { anchor_message_id: "om_abc123", prompt: "专项排查线上慢日志" },
+      ]);
+    }
+  });
+
+  it("soft-fails non-om anchor_message_id without rejecting status", () => {
+    const r = StateFileSchema.safeParse({
+      status: "ready",
+      last_message: "群主区正常答复",
+      topic_dispatches: [{ anchor_message_id: "lobby-oc_bad", prompt: "invalid" }],
+    });
+    expect(r.success).toBe(true);
+    if (r.success) {
+      expect(r.data.status).toBe("ready");
+      expect(r.data.last_message).toBe("群主区正常答复");
+      expect(r.data.topic_dispatches).toBeUndefined();
+    }
+  });
+});

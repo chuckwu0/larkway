@@ -482,9 +482,45 @@ async function runV2Mode({
 
     // Inbound transport — Channel SDK only. In-process WS (robust reconnect,
     // no 1006/3003 self-kill, no subscribe subprocess). Needs raw appId+appSecret.
-    const allowedChatIds = new Set(bot.chats);
+    const lobbyChatList = bot.group_lobby?.chats ?? [];
+    const allowedChatIds =
+      bot.chats.length > 0 ? new Set([...bot.chats, ...lobbyChatList]) : new Set<string>();
+    const ambientChatIds =
+      bot.group_lobby?.ambient === true && lobbyChatList.length > 0
+        ? new Set(lobbyChatList)
+        : undefined;
+    const prefilterUrl = bot.group_lobby?.prefilter_url;
+    const prefilterTimeoutMs = bot.group_lobby?.prefilter_timeout_ms ?? 12_000;
+    const ambientPrefilter =
+      ambientChatIds && prefilterUrl
+        ? async (ev: import("./lark/transport.js").LarkMessageEvent) => {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), prefilterTimeoutMs);
+            timer.unref?.();
+            try {
+              const res = await fetch(prefilterUrl, {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ botId: bot.id, chatId: ev.chat_id, event: ev }),
+                signal: ctrl.signal,
+              });
+              if (!res.ok) return { action: "drop" as const };
+              const data = (await res.json()) as { action?: unknown; mergedText?: unknown };
+              return {
+                action: data?.action === "deliver" ? ("deliver" as const) : ("drop" as const),
+                ...(typeof data?.mergedText === "string" ? { mergedText: data.mergedText } : {}),
+              };
+            } catch {
+              return { action: "drop" as const };
+            } finally {
+              clearTimeout(timer);
+            }
+          }
+        : undefined;
     const client = new ChannelClient({
       allowedChatIds,
+      ...(ambientChatIds ? { ambientChatIds } : {}),
+      ...(ambientPrefilter ? { ambientPrefilter } : {}),
       botOpenId: bot.bot_open_id,
       appId: bot.app_id,
       appSecret,
@@ -1046,6 +1082,7 @@ async function runV2Mode({
         sharedKnowledge: bot.sharedKnowledge,
         promptMode: bot.promptMode,
         p2pStickySession: bot.p2pStickySession,
+        group_lobby: bot.group_lobby,
         sessionReseedTurns: bot.sessionReseedTurns,
         sessionReseedChars: bot.sessionReseedChars,
         p2pStickyIdleMs: bot.p2pStickyIdleMs,

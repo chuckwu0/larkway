@@ -426,6 +426,13 @@ export interface SessionKeyOptions {
    * replies (parent_id) keep today's per-message/v4-task-rekey behavior.
    */
   p2pStickySession?: boolean;
+  /**
+   * Group lobby sticky sessions: for explicitly listed group `chat_id`s, pure
+   * top-level messages (no `root_id`, no `parent_id`) map to one group-level
+   * session key `lobby-<chat_id>` so main-chat discussion shares one continuous
+   * Personal Agent session while in-topic replies (`root_id`) stay isolated per topic.
+   */
+  groupLobbyChats?: ReadonlySet<string> | readonly string[];
 }
 
 /**
@@ -498,12 +505,33 @@ export function deriveSessionKey(
   ) {
     return `p2p-${event.chat_id}`;
   }
+  const lobbyChats = opts?.groupLobbyChats;
+  const inGroupLobby =
+    lobbyChats !== undefined &&
+    typeof event.chat_id === "string" &&
+    event.chat_id.length > 0 &&
+    (Array.isArray(lobbyChats)
+      ? lobbyChats.includes(event.chat_id)
+      : (lobbyChats as ReadonlySet<string>).has(event.chat_id));
+  if (
+    inGroupLobby &&
+    (parentId === undefined || isMainChatQuoteReply(event)) &&
+    event.chat_type !== "p2p" &&
+    event.larkway_trigger_type !== "topic_dispatch"
+  ) {
+    return `lobby-${event.chat_id}`;
+  }
   return event.message_id;
+}
+
+/** Whether a session key is a group main-chat lobby sticky key (`lobby-<chat_id>`). */
+export function isGroupLobbySessionKey(key: string): boolean {
+  return key.startsWith("lobby-");
 }
 
 /** Whether a session key is a synthetic sticky key (not a real Feishu message id). */
 export function isSyntheticSessionKey(key: string): boolean {
-  return key.startsWith("p2p-");
+  return key.startsWith("p2p-") || key.startsWith("lobby-");
 }
 
 function senderOpenIdOf(senderId: LarkMessageEvent["sender_id"]): string {

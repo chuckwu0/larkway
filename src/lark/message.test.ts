@@ -396,7 +396,7 @@ describe("isStopCommand (BL-42 /stop)", () => {
 // 批F (F1) — deriveSessionKey / isSyntheticSessionKey
 // ---------------------------------------------------------------------------
 
-import { deriveSessionKey, isMainChatQuoteReply, isSyntheticSessionKey } from "./message.js";
+import { deriveSessionKey, isGroupLobbySessionKey, isMainChatQuoteReply, isSyntheticSessionKey } from "./message.js";
 
 describe("deriveSessionKey (批F F1 sticky p2p sessions)", () => {
   const base = {
@@ -454,8 +454,61 @@ describe("deriveSessionKey (批F F1 sticky p2p sessions)", () => {
 describe("isSyntheticSessionKey", () => {
   it("recognizes sticky keys and nothing else", () => {
     expect(isSyntheticSessionKey("p2p-oc_chat1")).toBe(true);
+    expect(isSyntheticSessionKey("lobby-oc_group1")).toBe(true);
+    expect(isGroupLobbySessionKey("lobby-oc_group1")).toBe(true);
+    expect(isGroupLobbySessionKey("p2p-oc_chat1")).toBe(false);
     expect(isSyntheticSessionKey("om_msg1")).toBe(false);
     expect(isSyntheticSessionKey("omt_topic1")).toBe(false);
+  });
+});
+
+describe("deriveSessionKey — groupLobbyChats", () => {
+  const baseGroup = {
+    message_id: "om_top1",
+    chat_id: "oc_tl_group",
+    chat_type: "group",
+    sender_id: "ou_sender",
+    content: JSON.stringify({ text: "现在几个专项进展咋样了" }),
+    create_time: "1797218295625",
+  };
+
+  it("maps top-level messages in configured groupLobbyChats to lobby-<chat_id>", () => {
+    expect(deriveSessionKey(baseGroup, { groupLobbyChats: ["oc_tl_group"] })).toBe("lobby-oc_tl_group");
+    expect(deriveSessionKey(baseGroup, { groupLobbyChats: new Set(["oc_tl_group"]) })).toBe("lobby-oc_tl_group");
+  });
+
+  it("keeps non-allowlisted groups on per-message session keys", () => {
+    expect(deriveSessionKey(baseGroup, { groupLobbyChats: ["oc_other"] })).toBe("om_top1");
+  });
+
+  it("keeps in-topic replies (root_id set) on their topic root session key", () => {
+    const inTopic = { ...baseGroup, message_id: "om_reply2", root_id: "om_root0", thread_id: "omt_123" };
+    expect(deriveSessionKey(inTopic, { groupLobbyChats: ["oc_tl_group"] })).toBe("om_root0");
+  });
+
+  it("keeps synthetic topic_dispatch turns on their anchored topic message id", () => {
+    const dispatched = {
+      ...baseGroup,
+      message_id: "synthetic-topic-dispatch-1",
+      root_id: "om_top1",
+      thread_id: "om_top1",
+      larkway_trigger_type: "topic_dispatch",
+    };
+    expect(deriveSessionKey(dispatched, { groupLobbyChats: ["oc_tl_group"] })).toBe("om_top1");
+  });
+
+  it("maps main-chat quote-replies in upgraded groupLobbyChats to lobby-<chat_id> while legacy groups open om_<quote>", () => {
+    const mainChatQuote = {
+      ...baseGroup,
+      message_id: "om_quote_reply",
+      parent_id: "om_question",
+      root_id: "om_question",
+      thread_id: "om_question",
+    };
+    // Mode 2 (upgraded Personal Agent group): main-chat quote-reply continues in lobby-<chat_id>
+    expect(deriveSessionKey(mainChatQuote, { groupLobbyChats: ["oc_tl_group"] })).toBe("lobby-oc_tl_group");
+    // Mode 1 (legacy group): main-chat quote-reply opens a new topic on om_quote_reply
+    expect(deriveSessionKey(mainChatQuote, { groupLobbyChats: ["oc_other_upgraded"] })).toBe("om_quote_reply");
   });
 });
 

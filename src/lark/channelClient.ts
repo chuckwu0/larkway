@@ -40,7 +40,11 @@ import {
   type OutboundCotClient,
   type OutboundCotLarkChannel,
 } from "./channelCotClient.js";
-import { ChannelMessageLookupClient, type MessageLookupClient } from "./messageLookupClient.js";
+import {
+  ChannelMessageLookupClient,
+  realTopicThreadId,
+  type MessageLookupClient,
+} from "./messageLookupClient.js";
 import type { OutboundCardClient } from "./outboundCardClient.js";
 import type { OutboundPostClient } from "./outboundPostClient.js";
 
@@ -244,6 +248,8 @@ interface ChannelNormalizedMessage {
   rawContentType?: string;
   /** Attachments the SDK found (for a debounce-merged burst: across all of it). */
   resources?: Array<{ type?: string; fileKey?: string }>;
+  mentionedBot?: boolean;
+  senderType?: string;
   mentions?: unknown;
   /** Raw im.message.receive_v1 event body (present when includeRawEvent) —
    *  see {@link receiveBodyOf} for the shapes it arrives in. */
@@ -588,7 +594,49 @@ export function synthesizeCardActionEvent(
 /** The im.message.receive_v1 body: the part of the event we read. */
 interface RawReceiveBody {
   message?: Record<string, unknown>;
-  sender?: { sender_id?: { open_id?: string } };
+  sender?: { sender_type?: string; sender_id?: { open_id?: string } };
+}
+
+function isExplicitBotMention(
+  msg: ChannelNormalizedMessage,
+  ev: LarkMessageEvent,
+  botOpenId: string,
+): boolean {
+  if (msg.mentionedBot === true) return true;
+  if (Array.isArray(ev.mentions)) {
+    return ev.mentions.some((m) => m?.id?.open_id === botOpenId);
+  }
+  return false;
+}
+
+function isBotOrAppSender(
+  msg: ChannelNormalizedMessage,
+  ev: LarkMessageEvent,
+  botOpenId: string,
+): boolean {
+  const rawSenderType = receiveBodyOf(msg.raw)?.sender?.sender_type;
+  const senderType = (rawSenderType ?? msg.senderType ?? "").toLowerCase();
+  if (senderType === "app" || senderType === "bot") return true;
+  const senderId =
+    typeof ev.sender_id === "string"
+      ? ev.sender_id
+      : typeof (ev.sender_id as { open_id?: unknown })?.open_id === "string"
+        ? ((ev.sender_id as { open_id: string }).open_id)
+        : "";
+  if (!senderId) return false;
+  return senderId === botOpenId || senderId.startsWith("cli_");
+}
+
+function applyMergedPrefilterText(contentJson: string, mergedText: string): string {
+  try {
+    const parsed = JSON.parse(contentJson) as Record<string, unknown>;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return JSON.stringify({ ...parsed, text: mergedText });
+    }
+  } catch {
+    /* fall through */
+  }
+  return JSON.stringify({ text: mergedText });
 }
 
 /**
@@ -928,6 +976,8 @@ export class ChannelClient {
    * message interrupted by a restart SHOULD be re-dispatchable.
    */
   private readonly inFlightMessageIds = new Set<string>();
+  /** Message IDs currently awaiting async `ambientPrefilter` evaluation. */
+  private readonly ambientFilteringIds = new Set<string>();
   /**
    * Per-message (re-)dispatch counter for the poison-message guard. Incremented
    * ONCE per dispatch — every time a message_id is pushed onto the inbound
@@ -1215,11 +1265,15 @@ export class ChannelClient {
     const log = (s: string) => console.log(`[channel.client] ${s}`);
     await this.loadRecentlySeenChatIds(log);
     await this.loadSeenMessageIds(log);
-    const policy: { requireMention: true; groupAllowlist?: string[] } = {
-      requireMention: true,
+    const ambientChats = this.opts.ambientChatIds;
+    const hasAmbientChats = (ambientChats?.size ?? 0) > 0;
+    const policy: { requireMention: boolean; groupAllowlist?: string[] } = {
+      requireMention: !hasAmbientChats,
     };
     if (this.opts.allowedChatIds.size > 0) {
-      policy.groupAllowlist = [...this.opts.allowedChatIds];
+      policy.groupAllowlist = hasAmbientChats
+        ? [...new Set([...this.opts.allowedChatIds, ...ambientChats!])]
+        : [...this.opts.allowedChatIds];
     }
     const inboundBatchDelayMs = resolveInboundBatchDelayMs();
     log(inboundBatchDelayLogLine(inboundBatchDelayMs, process.env["LARKWAY_INBOUND_BATCH_DELAY_MS"]));
@@ -1314,15 +1368,90 @@ export class ChannelClient {
         log(`dropped (unmappable raw): ${JSON.stringify(msg.messageId ?? "?")}`);
         return;
       }
-      // 批F (F1): the chat's type is learned from live traffic so gap-fill
-      // reconstruction (whose source list items carry no chat_type) derives
-      // the same session key a live delivery would. Persisted alongside the
-      // learned-chats cache (2026-07-17 p2p fix): gap-fill's p2p dispatch path
-      // needs to KNOW a chat is p2p across restarts, before any live traffic.
-      this.noteSeenChat(
-        ev.chat_id,
-        typeof ev.chat_type === "string" && ev.chat_type.length > 0 ? ev.chat_type : undefined,
-      );
+      if (hasAmbientChats && ev.chat_type === "group") {
+        const mentioned = isExplicitBotMention(msg, ev, this.opts.botOpenId);
+        if (mentioned) {
+          if (
+            this.opts.allowedChatIds.size > 0 &&
+            !this.opts.allowedChatIds.has(ev.chat_id) &&
+            !ambientChats!.has(ev.chat_id)
+          ) {
+            return;
+          }
+          this.noteSeenChat(
+            ev.chat_id,
+            typeof ev.chat_type === "string" && ev.chat_type.length > 0 ? ev.chat_type : undefined,
+          );
+        } else {
+          // Strict per-chat ambient allowlist: non-upgraded groups stay in Mode 1 (require @bot).
+          if (!ambientChats!.has(ev.chat_id)) {
+            return;
+          }
+          // Anti-self-excitation: never wake on bot/app messages without explicit @.
+          if (isBotOrAppSender(msg, ev, this.opts.botOpenId)) {
+            return;
+          }
+          // Ambient discovery monitors main-chat discussions (including main-chat
+          // quote-replies without an omt_* thread); unmentioned chatter inside
+          // real omt_* sub-threads stays ignored unless explicitly @-mentioned.
+          if (realTopicThreadId(ev.thread_id) !== undefined) {
+            return;
+          }
+          this.noteSeenChat(
+            ev.chat_id,
+            typeof ev.chat_type === "string" && ev.chat_type.length > 0 ? ev.chat_type : undefined,
+          );
+          if (
+            this.seenMessageIds.has(ev.message_id) ||
+            this.inFlightMessageIds.has(ev.message_id) ||
+            this.ambientFilteringIds.has(ev.message_id)
+          ) {
+            return;
+          }
+          if (this.opts.ambientPrefilter) {
+            this.ambientFilteringIds.add(ev.message_id);
+            void this.opts
+              .ambientPrefilter(ev)
+              .then(
+                (decision) => decision,
+                (err: unknown) => {
+                  log(
+                    `ambient prefilter error (fail-closed drop) message_id=${ev.message_id}: ` +
+                      `${err instanceof Error ? err.message : String(err)}`,
+                  );
+                  return { action: "drop" as const };
+                },
+              )
+              .then((decision) => {
+                this.ambientFilteringIds.delete(ev.message_id);
+                if (this.closed) return;
+                if (decision.action !== "deliver") {
+                  this.seenMessageIds.add(ev.message_id);
+                  return;
+                }
+                if (this.seenMessageIds.has(ev.message_id) || this.inFlightMessageIds.has(ev.message_id)) {
+                  return;
+                }
+                const deliveredEv =
+                  typeof decision.mergedText === "string" && decision.mergedText.trim().length > 0
+                    ? { ...ev, content: applyMergedPrefilterText(ev.content, decision.mergedText) }
+                    : ev;
+                this.inFlightMessageIds.add(deliveredEv.message_id);
+                this.noteInFlightMeta(deliveredEv);
+                this.noteDispatchAttempt(deliveredEv.message_id);
+                log(`dispatching (ambient-prefilter): message_id=${deliveredEv.message_id} chat=${deliveredEv.chat_id}`);
+                this.queue.push({ ...deliveredEv, ws_at: wsAt });
+              });
+            return;
+          }
+        }
+      } else {
+        // 批F (F1): learn chat_type from live traffic for gap-fill (p2p and non-ambient mode).
+        this.noteSeenChat(
+          ev.chat_id,
+          typeof ev.chat_type === "string" && ev.chat_type.length > 0 ? ev.chat_type : undefined,
+        );
+      }
       // Guard against double-delivery without permanently marking seen: if this
       // message is already handled (seen) or in-flight, skip. Otherwise mark it
       // in-flight so gap-fill won't also deliver it while the turn runs. It is
@@ -2554,6 +2683,33 @@ export class ChannelClient {
         }
       }),
     );
+  }
+
+  async addMessageReaction(messageId: string, emojiType: string): Promise<void> {
+    const channel = this.channel;
+    const emoji = emojiType.trim();
+    if (!channel || !emoji) return;
+    const startedAt = Date.now();
+    const op = Promise.resolve()
+      .then(() =>
+        channel.rawClient.im.v1.messageReaction.create({
+          path: { message_id: messageId },
+          data: { reaction_type: { emoji_type: emoji } },
+        }),
+      )
+      .then(() => {
+        console.info(
+          `[channel.client] durable reaction added message=${messageId} emoji=${emoji} ms=${Date.now() - startedAt}`,
+        );
+      })
+      .catch((err: unknown) => {
+        console.warn(
+          `[channel.client] add durable reaction (${emoji}) failed for ${messageId}: ` +
+            `${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+    this.trackReactionOp(op);
+    await op;
   }
 
   private trackReactionOp(op: Promise<unknown>): void {

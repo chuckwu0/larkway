@@ -127,6 +127,16 @@ workspace: /abs/path/to/project
 `sharedKnowledge: true` 才写共享知识库。恢复兼容两个位置并选最新归档，切换配置
 不会删除旧文件。共享原料的规则见 [knowledge-base.md](knowledge-base.md)。
 
+按群配置了 `group_lobby.chats` 的群使用双模式中的群主区常驻会话：
+
+- 未列入 `group_lobby.chats` 的群保持默认模式（显式 `@` 触发并在原消息下建立
+  `sessions/om_<root_id>/` 话题会话）。
+- 列入 `group_lobby.chats` 的群在主聊天流（含无 `omt_` 话题的主群引用回复）复用
+  常驻会话 `sessions/lobby-<chat_id>/`，与单聊 `sessions/p2p-<chat_id>/` 使用
+  同一套 `transcript.md`、`summary.md`、`.larkway/state.json` 与 GC 豁免规则，
+  不新增额外目录；通过 `topic_dispatches` 开启或续接的专项任务仍落地为标准
+  `sessions/om_<root_id>/` 话题会话。
+
 `memory/preferences.md` 只放这个 Agent 的长期偏好,项目工程知识仍放项目内。
 组织知识库的原料、提炼和审计规则统一见知识库文档,不在本目录契约里再维护一套
 已退役的六分类流程。知识文件不是每轮需要全量读入的启动配置。

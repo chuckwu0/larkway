@@ -31,7 +31,7 @@ Larkway 传递飞书触发事实、可选资源指针和最小输出协议。任
 
 `thread-context` 提供：
 
-- `thread_id`：Larkway 话题锚点；sticky 单聊另带 `session_key`。
+- `thread_id`：Larkway 话题锚点；sticky 单聊（`p2p-<chat_id>`）与升级群主区会话（`lobby-<chat_id>`）另带 `session_key`。
 - `message_id`、`chat_id`、`sender_is_owner`；发送者即 `user-message` 每行的 `ou_…:` 前缀，不另列。
 - `is_new_thread`、`trigger_type`、`mention_type`、`scene_type`、`chat_type`。
 - `feishu_thread_id`、`feishu_root_id`：平台实际话题和首楼标识。
@@ -97,6 +97,8 @@ Codex 使用原生 `final_answer` 通道：已知 final phase 的消息直接流
 | `card_progress` | 可选 `{message_id,text}`，当前主卡的简短进展，文本最多 2,000 字符；不改变业务状态 |
 | `response_surface.post.mentions` | `{user_id}` 数组，仅用于视觉 @ |
 | `handoffs` | 最多 3 个 `{to,text}`；bridge 发带真实 at 标签的 post 并直递本地 peer，`text` 自包含 |
+| `suppress_reply` / `react_emoji` | 群主区常驻会话（`lobby-<chat_id>`）可选：静默结束本轮不创建卡片，或仅给触发消息添加表情回应 |
+| `topic_dispatches` | 群主区常驻会话可选：最多 3 个 `{anchor_message_id,prompt}`，在指定 `om_` 消息锚点拉起或续接标准话题会话 |
 | `task_handle` | 仅已配置清单或已有任务关联时，在契约中介绍兼容接口；按需声明 `{create:{summary,due?}}`、`guid`、`note`、`due`/`due_reason`、`blocked`、`done`；不因聊天轮数自动要求使用 |
 
 tasklist 候选行形如 `guid=… | summary=… | thread=omt_…`：`thread` 由 bridge 从描述里的 applink 机械提取（被摘录截断的 id 不提取；描述指向多个话题时不给出），是与本话题 `feishu_thread_id` 精确对照的信号；URL 本身不注入。完整 prompt 另附去掉 URL 的描述摘录。清单 guid 行 `task_handle_tasklist_guid` 与块同条件出现（有候选或已认领），首轮和续轮都带：认领只需要任务 guid，这一行是为已安装的旧版 task-handle skill 保留的块识别标志。delta 续轮的描述摘录只留给 `thread` 等于本话题 `feishu_thread_id` 的候选：候选随轮询变化，续轮才出现的候选此前没有注入过描述，而指向本话题的那一条正是认领会作用的对象，描述里的「由 X 创建」是区分同话题其他 bot 自建任务的依据（摘录的 200 字符上限只计链接以外的文字，链接保持完整、渲染时再去掉，所以 bridge 自建任务在长链接之后的这一行能看到）。已知取舍：续轮才出现、描述里没有话题链接的候选只带 guid 和 summary，agent 只能按 summary 判断。

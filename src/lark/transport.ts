@@ -96,6 +96,10 @@ export interface InboundClient {
    * still in flight, and must then still remove the reaction once it lands.
    */
   removeProcessingReaction?(messageId: string): Promise<void>;
+  /** Best-effort durable Feishu reaction (e.g. "OK") declared via state.json. */
+  addMessageReaction?(messageId: string, emojiType: string): Promise<void>;
+  /** Push a locally synthesized turn (e.g. topic_dispatches, task_comment, task_stall). */
+  enqueueSyntheticEvent?(ev: LarkMessageEvent): void;
   acknowledgeMessage(messageId: string): void;
   /**
    * Promote a message from "in-flight" (dispatched, being handled) to
@@ -135,8 +139,23 @@ export interface ActiveThreadInfo {
   lastActiveTs: number;
 }
 
+export interface AmbientPrefilterResult {
+  action: "deliver" | "drop";
+  mergedText?: string;
+}
+
 export interface LarkClientOptions {
   allowedChatIds: ReadonlySet<string>;
+  /**
+   * Optional allowlist of group `chat_id`s where unmentioned human messages
+   * may be delivered (all other groups still strictly require `@bot`).
+   */
+  ambientChatIds?: ReadonlySet<string>;
+  /**
+   * Optional prefilter gate for unmentioned ambient messages. Must fail-closed
+   * (`drop`) on timeout/error so an outage never causes unprompted group spam.
+   */
+  ambientPrefilter?: (ev: LarkMessageEvent) => Promise<AmbientPrefilterResult>;
   botOpenId: string;
   /** Defaults to 'lark-cli' */
   larkCliPath?: string;
