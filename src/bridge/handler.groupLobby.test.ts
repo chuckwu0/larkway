@@ -553,4 +553,231 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
       },
     ]);
   });
+
+  it("never leaks an 'already muted' card when suppress_reply=true is accompanied by a terminal answer_snapshot", async () => {
+    const runnerKey = `test-lobby-no-leak-${Date.now()}`;
+    const workspacePath = join(rootDir, "ws5");
+    const sessionsDir = join(workspacePath, "sessions");
+    const reposDir = join(workspacePath, "repos");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+
+    registerRunner(runnerKey, () => ({
+      run() {
+        const events = (async function* (): AsyncGenerator<AgentStreamEvent> {
+          yield { type: "system_init", sessionId: "sess_no_leak", raw: {} };
+          const stateDir = join(sessionsDir, "lobby-oc_tl", ".larkway");
+          await mkdir(stateDir, { recursive: true });
+          yield {
+            type: "tool_use",
+            toolName: "write_file",
+            toolInput: { Path: `${stateDir}/state.json` },
+            raw: {},
+          };
+          await writeFile(
+            join(stateDir, "state.json"),
+            JSON.stringify({
+              status: "ready",
+              suppress_reply: true,
+              updated_at: new Date().toISOString(),
+            }),
+            "utf8",
+          );
+          yield { type: "tool_result", raw: {} };
+          // Antigravity CLI always emits a final confirmation snapshot on exit:
+          yield {
+            type: "answer_snapshot",
+            text: "Silent mode active (peer-to-peer human discussion).",
+            raw: {},
+          };
+          yield { type: "result", stopReason: "SUCCESS", raw: {} };
+        })();
+        return {
+          events,
+          done: Promise.resolve({ exitCode: 0, interrupted: false, sessionId: "sess_no_leak" }),
+          kill: () => {},
+        };
+      },
+    }));
+
+    const ev: LarkMessageEvent = {
+      message_id: "om_peer_talk",
+      chat_id: "oc_tl",
+      chat_type: "group",
+      sender_id: "ou_user1",
+      content: JSON.stringify({ text: "I think those two variables were named ak/sk in legacy code" }),
+      create_time: String(Date.now()),
+    };
+    const { client, queue } = makeQueueClient([ev]);
+    const { cardRenderer, starts } = makeTrackingCards();
+    const store = await SessionStore.load(join(rootDir, "sessions5.json"));
+
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      sessionStore: store,
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: join(rootDir, "wt5"),
+        agentWorkspacePath: workspacePath,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3100,
+        readOnly: false,
+      },
+      botConfig: {
+        id: "team-agent",
+        name: "TeamAgent",
+        backend: "antigravity",
+        runnerKey,
+        runtime: "agent_workspace",
+        model: "gemini-4-neon",
+        effort: "high",
+        group_lobby: {
+          chats: ["oc_tl"],
+          model: "gemini-helium",
+          effort: "xhigh",
+          ambient: true,
+        },
+      },
+    });
+
+    setTimeout(() => queue.close(), 100);
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+
+    // ZERO card created despite non-empty terminal answer_snapshot!
+    expect(starts).toHaveLength(0);
+  });
+
+  it("allows silent topic merge (reading local summary.md + suppress_reply=true + topic_dispatches) without emitting a main-chat 'received/merged' card", async () => {
+    const runnerKey = `test-lobby-silent-merge-${Date.now()}`;
+    const workspacePath = join(rootDir, "ws6");
+    const sessionsDir = join(workspacePath, "sessions");
+    const reposDir = join(workspacePath, "repos");
+    await mkdir(join(sessionsDir, "om_existing_topic"), { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+    await writeFile(join(sessionsDir, "om_existing_topic", "summary.md"), "Investigating IP 192.0.2.1", "utf8");
+
+    const seenThreads: string[] = [];
+    registerRunner(runnerKey, () => ({
+      run(opts) {
+        seenThreads.push(opts.threadId ?? "");
+        const isLobby = (opts.threadId ?? "").startsWith("lobby-");
+        const events = (async function* (): AsyncGenerator<AgentStreamEvent> {
+          yield { type: "system_init", sessionId: isLobby ? "sess_lobby" : "sess_topic", raw: {} };
+          if (isLobby) {
+            // Quiet local topic-dedup read (summary.md) must NOT prematurely pop a main-chat card!
+            yield {
+              type: "tool_use",
+              toolName: "read_file",
+              toolInput: { Path: `${sessionsDir}/om_existing_topic/summary.md` },
+              raw: {},
+            };
+            yield { type: "tool_result", raw: {} };
+            const stateDir = join(sessionsDir, "lobby-oc_tl", ".larkway");
+            await mkdir(stateDir, { recursive: true });
+            yield {
+              type: "tool_use",
+              toolName: "write_file",
+              toolInput: { Path: `${stateDir}/state.json` },
+              raw: {},
+            };
+            await writeFile(
+              join(stateDir, "state.json"),
+              JSON.stringify({
+                status: "ready",
+                suppress_reply: true,
+                react_emoji: "OK",
+                topic_dispatches: [
+                  {
+                    anchor_message_id: "om_existing_topic",
+                    prompt: "New 15-min probe update for IP 192.0.2.1.",
+                  },
+                ],
+                updated_at: new Date().toISOString(),
+              }),
+              "utf8",
+            );
+            yield { type: "tool_result", raw: {} };
+            yield { type: "answer_snapshot", text: "Silently merged into om_existing_topic.", raw: {} };
+          } else {
+            yield { type: "answer_snapshot", text: "Updated topic investigation with latest 15-min logs.", raw: {} };
+          }
+          yield { type: "result", stopReason: "SUCCESS", raw: {} };
+        })();
+        return {
+          events,
+          done: Promise.resolve({ exitCode: 0, interrupted: false, sessionId: isLobby ? "sess_lobby" : "sess_topic" }),
+          kill: () => {},
+        };
+      },
+    }));
+
+    const ev: LarkMessageEvent = {
+      message_id: "om_status_paste",
+      chat_id: "oc_tl",
+      chat_type: "group",
+      sender_id: "ou_user1",
+      content: JSON.stringify({ text: "4. Current status: 192.0.2.1 still probing endpoint" }),
+      create_time: String(Date.now()),
+    };
+    const reactions: Array<{ msgId: string; emoji: string }> = [];
+    const { client, queue } = makeQueueClient([ev]);
+    client.addMessageReaction = async (msgId, emoji) => {
+      reactions.push({ msgId, emoji });
+    };
+    const { cardRenderer, starts } = makeTrackingCards();
+    const store = await SessionStore.load(join(rootDir, "sessions6.json"));
+
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      sessionStore: store,
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: join(rootDir, "wt6"),
+        agentWorkspacePath: workspacePath,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3100,
+        readOnly: false,
+      },
+      botConfig: {
+        id: "team-agent",
+        name: "TeamAgent",
+        backend: "antigravity",
+        runnerKey,
+        runtime: "agent_workspace",
+        model: "gemini-4-neon",
+        effort: "high",
+        group_lobby: {
+          chats: ["oc_tl"],
+          model: "gemini-helium",
+          effort: "xhigh",
+          ambient: true,
+        },
+      },
+    });
+
+    setTimeout(() => queue.close(), 180);
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+
+    // Both lobby turn and dispatched topic turn executed:
+    expect(seenThreads).toEqual(["lobby-oc_tl", "om_existing_topic"]);
+    // Main chat got ONLY a lightweight OK reaction (ZERO main-chat receipt card!), while the topic card updated inside om_existing_topic!
+    expect(reactions).toContainEqual({ msgId: "om_status_paste", emoji: "OK" });
+    expect(starts).toEqual([
+      {
+        anchorId: "om_existing_topic",
+        replyInThread: true,
+        threadId: "om_existing_topic",
+      },
+    ]);
+  });
 });

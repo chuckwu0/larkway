@@ -3031,6 +3031,15 @@ export class BridgeHandler {
       const commitLobbySurface = (): Promise<void> => {
         if (!deferLobbySurface) return Promise.resolve();
         lobbySurfaceCommitPromise ??= (async () => {
+          const liveState = await readStateFile(worktreePath).catch(() => null);
+          if (
+            liveState?.updated_at != null &&
+            liveState.updated_at !== preRunUpdatedAt &&
+            liveState.suppress_reply === true
+          ) {
+            lobbySurfaceCommitPromise = undefined;
+            return;
+          }
           await startCardOrDefer();
           await createCardKitPlaceholder();
           surface.attach();
@@ -3896,18 +3905,27 @@ export class BridgeHandler {
               toolUseTotalCount += 1;
               lastToolName = ev.toolName;
               if (deferLobbySurface) {
-                // If the agent is calling any work/research tool (anything other
-                // than reading/writing `.larkway/state.json`), it is actively
-                // investigating to answer -> pop the 1-floor streaming placeholder
-                // card immediately instead of waiting for the final answer!
-                let touchesStateFileOnly = false;
+                // If the agent is calling active external/repo investigation tools
+                // (anything beyond quiet local state/topic-ledger triage files like
+                // `state.json`, `sessions.json`, or `summary.md`), pop the 1-floor
+                // streaming placeholder card immediately instead of waiting for the
+                // final answer. Quiet local triage reads stay deferred so the agent
+                // can inspect active topics and still choose `suppress_reply: true`
+                // with zero main-chat card spam.
+                let isQuietLocalTriageOnly = false;
                 try {
                   const serializedInput = JSON.stringify(ev.toolInput ?? ev.raw ?? "");
-                  touchesStateFileOnly = serializedInput.includes("state.json");
+                  isQuietLocalTriageOnly =
+                    ev.toolName !== "run_command" &&
+                    (serializedInput.includes("state.json") ||
+                      serializedInput.includes("sessions.json") ||
+                      serializedInput.includes("/summary.md") ||
+                      serializedInput.includes("AGENTS.md") ||
+                      serializedInput.includes("CLAUDE.md"));
                 } catch {
-                  touchesStateFileOnly = false;
+                  isQuietLocalTriageOnly = false;
                 }
-                if (!touchesStateFileOnly) {
+                if (!isQuietLocalTriageOnly) {
                   void commitLobbySurface();
                 }
               }
@@ -3954,7 +3972,13 @@ export class BridgeHandler {
             if (ev.type === "result") resultEvent = ev;
             if ((ev.type === "answer_delta" || ev.type === "answer_snapshot") && ev.text.trim()) {
               firstAnswerAt ??= Date.now();
-              if (deferLobbySurface) {
+              // CRITICAL: only commit early on streaming `answer_delta` — NEVER on
+              // terminal `answer_snapshot`! Antigravity CLI always emits a 1-line
+              // `answer_snapshot` confirmation right after writing `state.json`
+              // (`suppress_reply: true`). Committing on `answer_snapshot` before
+              // `handle.done` + `readStateFile` checks `suppress_reply` would leak
+              // internal "已静默..." notes as Feishu cards!
+              if (deferLobbySurface && ev.type === "answer_delta") {
                 void commitLobbySurface();
               }
             }

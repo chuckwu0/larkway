@@ -1391,6 +1391,20 @@ export class ChannelClient {
           if (isBotOrAppSender(msg, ev, this.opts.botOpenId)) {
             return;
           }
+          // Discreet colleague rule: if the message explicitly @-mentions another
+          // specific human (`ou_...`, not `@all`) without @-mentioning this bot,
+          // drop it at 0ms so human-to-human direct exchanges are never interrupted.
+          if (
+            Array.isArray(ev.mentions) &&
+            ev.mentions.some(
+              (m) =>
+                typeof m?.id?.open_id === "string" &&
+                m.id.open_id.startsWith("ou_") &&
+                m.id.open_id !== this.opts.botOpenId,
+            )
+          ) {
+            return;
+          }
           // Ambient discovery monitors main-chat discussions (including main-chat
           // quote-replies without an omt_* thread); unmentioned chatter inside
           // real omt_* sub-threads stays ignored unless explicitly @-mentioned.
