@@ -183,7 +183,7 @@ function renderStateContract(input: RenderPromptInput, full: boolean): string[] 
     answerContract(backend),
     "面向用户直接回答或说明实质进展；不要播报例行工具/技能调用或内部轮次状态。需要用户行动时说明原因和下一步。",
     "主卡展示当前进展与交付结论。进展写card_progress:{message_id:主卡触发message_id,text:摘要}，仅实质变化时更新。普通commentary不展示，不提供过程历史。",
-    "需要单独回复运行中追加输入时，可用lark-cli的bot身份发新普通消息回复该message_id。主动重要补充、需要@人时也可发普通消息；带 --reply-in-thread 和稳定 --idempotency-key，真实@用at标签；不把这些答复重复写进主卡。发送不确定先核对，不换键盲发。",
+    "需要单独回复运行中追加输入时，可用lark-cli的bot身份发新普通消息回复该message_id。主动重要补充、需要@人时也可发普通消息；带 --reply-in-thread 和稳定 --idempotency-key，真实@用at标签，且仅限回复当前话题自身的 thread_id/message_id（严禁跨楼回复话题外的其他群主区 om_ 消息以免劈出空话题）；不把这些答复重复写进主卡。发送不确定先核对，不换键盲发。",
     `纯文字回答不用写 state.json。需要结构化卡片时可写 ${target}。`,
     "state.json: {status:\"ready\"|\"in_progress\"|\"failed\", last_message?:正文, error?:错误, updated_at?:当前ISO时间};原子替换,显式时间勿沿用旧值。status 描述任务结果,单次工具错误不等于任务失败。",
     "可选字段: choices:[{label,value}](最多5个,单选按钮,value逐字回传;多项信息可直接文字提问),choice_prompt;content_blocks:[{type:\"markdown\",content}|{type:\"image\",img_key,alt?}](最多12块/4图,非空时覆盖正文,img_key须已上传)。",
@@ -194,7 +194,7 @@ function renderStateContract(input: RenderPromptInput, full: boolean): string[] 
       "兼容任务投影: task_handle:{create?:{summary,due?},guid?,note?,due?,due_reason?,blocked?,done?};仅显式使用既有任务投影时声明。done 表示交付,非本轮结束。",
     ] : []),
     ...(input.stickySessionKey?.startsWith("lobby-") ? [
-      "群主区控制: suppress_reply:true(静默不发卡;真人互聊/无高把握实质增量/仅在途话题常规补充时优先静默,勿发纯『收到/已并入』回执卡), react_emoji:\"OK\"(给触发消息点表情), topic_dispatches:[{anchor_message_id:\"om_...\",prompt}](在指定消息开启或续接独立话题会话;可与 suppress_reply:true 同用实现静默归并)。",
+      "群主区控制: 无需插话时写 suppress_reply:true 或仅输出 [SILENT](绝对0出卡;严禁发任何『已静默/收到/已并入』提示语), react_emoji:\"OK\"(仅点表情), topic_dispatches:[{anchor_message_id:\"om_...\",prompt}](开启或续接独立话题会话;主群显式@的新提问优先锚定当前 message_id 就地开话题并带入旧上下文)。",
     ] : []),
     "bridge 管理卡片更新,不要自行 PATCH/PUT。业务链接直接放正文;无需固定格式、任务卡或文档导出。",
   ]);

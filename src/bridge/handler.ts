@@ -588,6 +588,12 @@ export interface BridgeHandlerDeps {
 // BridgeHandler
 // ---------------------------------------------------------------------------
 
+function isSilentLobbyAnswerText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  return /^(?:\[SILENT\]|SILENT|NO_REPLY|SUPPRESS_REPLY|已静默(?:[（(：:，,。.！!\s]|$))/i.test(trimmed);
+}
+
 export class BridgeHandler {
   private readonly deps: BridgeHandlerDeps;
   private closed = false;
@@ -1912,11 +1918,22 @@ export class BridgeHandler {
       statusPath: ["已收到"],
       reason: "已进入 bridge，准备创建处理卡片。",
     });
+    const explicitlyMentionedBot =
+      Array.isArray(parsed.raw.mentions) &&
+      (this.deps.botConfig?.bot_open_id
+        ? parsed.raw.mentions.some((m) => m?.id?.open_id === this.deps.botConfig?.bot_open_id)
+        : parsed.raw.mentions.length > 0);
+    // Explicit @bot in a group lobby pops the 1-floor streaming placeholder
+    // card immediately at t=0; unmentioned ambient messages defer all visual
+    // presence (no Typing reaction flicker, no placeholder card) until the
+    // agent actively runs an external research tool or commits real speech.
+    const deferLobbySurface = isLobbySession && !explicitlyMentionedBot;
+
     // WP-0: the ⏳ reaction add / removal on the pre-runner path, timed for the
     // perf sample (the error-path removal further down is not pre-runner).
     // Since WP-3 both calls return before their round trip (ChannelClient
     // logs its duration), so these time only the call itself.
-    if (this.deps.client.addProcessingReaction) {
+    if (this.deps.client.addProcessingReaction && !deferLobbySurface) {
       const reactionAdded = turnPerf.timed("reactionAddMs", this.deps.client.addProcessingReaction(messageId));
       // WP-10: the model-first lane's first step (its removal must follow).
       if (modelFirst) chainSurface(() => reactionAdded);
@@ -1924,7 +1941,9 @@ export class BridgeHandler {
     }
     const removeProcessingReactionPreRunner = async (): Promise<void> => {
       if (!this.deps.client.removeProcessingReaction) return;
-      await turnPerf.timed("reactionRemoveMs", this.deps.client.removeProcessingReaction(messageId));
+      if (!deferLobbySurface) {
+        await turnPerf.timed("reactionRemoveMs", this.deps.client.removeProcessingReaction(messageId));
+      }
       // Clear any queued-turn reactions placed on coalesced followups too.
       for (const f of followups) {
         if (f.message_id && f.message_id !== messageId) {
@@ -2074,15 +2093,6 @@ export class BridgeHandler {
     } else if (isLobbySession) {
       replyInThread = false; // group lobby replies stay directly in the main group stream
     }
-    const explicitlyMentionedBot =
-      Array.isArray(parsed.raw.mentions) &&
-      (this.deps.botConfig?.bot_open_id
-        ? parsed.raw.mentions.some((m) => m?.id?.open_id === this.deps.botConfig?.bot_open_id)
-        : parsed.raw.mentions.length > 0);
-    // Explicit @bot in a group lobby pops the 1-floor streaming placeholder
-    // card immediately at t=0; unmentioned ambient messages defer only until
-    // the agent starts running an inspection tool, emits progress, or speaks.
-    const deferLobbySurface = isLobbySession && !explicitlyMentionedBot;
     const prototypeConfig = this.deps.botConfig?.response_surface_prototype;
     const cardKitAvailable = isResponseSurfaceCardKitAvailable(
       prototypeConfig,
@@ -2458,7 +2468,7 @@ export class BridgeHandler {
               facts: {
                 botId: this.deps.botConfig?.id ?? "v1-default",
                 threadId,
-                triggerMessageId: messageId,
+                triggerMessageId: settleMessageId,
               },
               initialStatusText: "努力回答中...",
               ...(effortStatusSuffix ? { statusSuffix: effortStatusSuffix } : {}),
@@ -2564,7 +2574,7 @@ export class BridgeHandler {
               replyInThread,
               botId: this.deps.botConfig?.id ?? "v1-default",
               threadId,
-              triggerMessageId: messageId,
+              triggerMessageId: settleMessageId,
               finalText: "CardKit 主回复面创建失败, legacy 可见卡片兜底也创建失败。",
               failureReason: String(err),
               title: "Larkway fallback",
@@ -3978,7 +3988,11 @@ export class BridgeHandler {
               // (`suppress_reply: true`). Committing on `answer_snapshot` before
               // `handle.done` + `readStateFile` checks `suppress_reply` would leak
               // internal "已静默..." notes as Feishu cards!
-              if (deferLobbySurface && ev.type === "answer_delta") {
+              if (
+                deferLobbySurface &&
+                ev.type === "answer_delta" &&
+                !isSilentLobbyAnswerText(trustedAnswerText + ev.text)
+              ) {
                 void commitLobbySurface();
               }
             }
@@ -4949,15 +4963,15 @@ export class BridgeHandler {
             if (
               deferLobbySurface &&
               success &&
-              reportedState?.suppress_reply === true &&
+              (reportedState?.suppress_reply === true || isSilentLobbyAnswerText(sanitizedCardBody)) &&
               !cardKitProgress &&
               !card
             ) {
               await removeProcessingReactionPreRunner();
               await recordEvent({
                 status: "running",
-                appendPath: reportedState.react_emoji ? "表情轻反馈" : "静默旁听",
-                reason: reportedState.react_emoji
+                appendPath: reportedState?.react_emoji ? "表情轻反馈" : "静默旁听",
+                reason: reportedState?.react_emoji
                   ? `群主区仅添加表情 ${reportedState.react_emoji}，不发回复卡片。`
                   : "群主区判定无需插话，静默完成本轮。",
               });
@@ -5019,7 +5033,7 @@ export class BridgeHandler {
                   ? prepareCardKitOverflowChunks({
                       botId: this.deps.botConfig?.id ?? "v1-default",
                       threadId,
-                      triggerMessageId: messageId,
+                      triggerMessageId: settleMessageId,
                       overflowText: finalizeRes.overflowText,
                     })
                   : [];
@@ -5031,7 +5045,7 @@ export class BridgeHandler {
                     status: "finalized",
                     sequence: cardKitProgress.sequence,
                     pendingOverflow: {
-                      triggerMessageId: messageId,
+                      triggerMessageId: settleMessageId,
                       chunks: pendingOverflowChunks,
                     },
                   });
@@ -5044,7 +5058,7 @@ export class BridgeHandler {
                       pendingOverflowChunks[idx]!.sent = true;
                       await updateCardKitRecord({
                         pendingOverflow: {
-                          triggerMessageId: messageId,
+                          triggerMessageId: settleMessageId,
                           chunks: pendingOverflowChunks,
                         },
                       }).catch((saveErr) => {
@@ -5115,7 +5129,7 @@ export class BridgeHandler {
                     replyInThread,
                     botId: this.deps.botConfig?.id ?? "v1-default",
                     threadId,
-                    triggerMessageId: messageId,
+                    triggerMessageId: settleMessageId,
                     finalText: baseCardPayload.finalText,
                     failureReason: withHandoffSentNote(
                       `${fallbackReason}; legacy visible card fallback also failed: ${String(legacyErr)}`,
@@ -5170,7 +5184,7 @@ export class BridgeHandler {
                     replyInThread,
                     botId: this.deps.botConfig?.id ?? "v1-default",
                     threadId,
-                    triggerMessageId: messageId,
+                    triggerMessageId: settleMessageId,
                     finalText: baseCardPayload.finalText,
                     failureReason: withHandoffSentNote(failureReason, handoffsSentTo),
                     title: baseCardPayload.titleOverride ?? "Larkway fallback",
@@ -5248,7 +5262,7 @@ export class BridgeHandler {
                       replyAnchorId,
                       chatId: parsed.chatId,
                       threadId,
-                      triggerMessageId: messageId,
+                      triggerMessageId: settleMessageId,
                       localDispatchEnabled: process.env["LARKWAY_LOCAL_HANDOFF"] !== "off",
                       inProcessHandoffAfter,
                       onMirrorPosted: (peerName) => handoffsSentTo.push(peerName),
@@ -5581,7 +5595,7 @@ export class BridgeHandler {
           replyInThread,
           botId: this.deps.botConfig?.id ?? "v1-default",
           threadId,
-          triggerMessageId: messageId,
+          triggerMessageId: settleMessageId,
           finalText: hardFailureText,
           failureReason,
           title: "Larkway failure fallback",

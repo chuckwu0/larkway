@@ -158,10 +158,10 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
     await handler.run();
     await handler.whenAllTurnsSettled();
 
-    // Zero cards created or withdrawn in main chat!
+    // Zero cards created or withdrawn in main chat, and zero Typing reaction flicker on unmentioned ambient turn!
     expect(starts).toHaveLength(0);
     expect(durableReactions).toEqual([{ messageId: "om_human_fix", emoji: "OK" }]);
-    expect(processingRemoved).toContain("om_human_fix");
+    expect(processingRemoved).toHaveLength(0);
   });
 
   it("runs main-chat turns on group_lobby.model (replyInThread=false) and dispatches heavy topics onto bot.model (replyInThread=true)", async () => {
@@ -779,5 +779,227 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
         threadId: "om_existing_topic",
       },
     ]);
+  });
+
+  it("mechanically suppresses '已静默（...）' / '[SILENT]' text and Typing reactions on unmentioned ambient turns even if the agent forgot to write state.json", async () => {
+    const runnerKey = `test-lobby-mechanical-silent-${Date.now()}`;
+    const workspacePath = join(rootDir, "ws7");
+    const sessionsDir = join(workspacePath, "sessions");
+    const reposDir = join(workspacePath, "repos");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+
+    registerRunner(runnerKey, () => ({
+      run() {
+        const events = (async function* (): AsyncGenerator<AgentStreamEvent> {
+          yield { type: "system_init", sessionId: "sess_mech_silent", raw: {} };
+          // Agent omits state.json completely due to stale history inertia and just outputs "已静默（...）":
+          yield {
+            type: "answer_snapshot",
+            text: "已静默（无法核实密码撤回状态，不插话打扰）。",
+            raw: {},
+          };
+          yield { type: "result", stopReason: "SUCCESS", raw: {} };
+        })();
+        return {
+          events,
+          done: Promise.resolve({ exitCode: 0, interrupted: false, sessionId: "sess_mech_silent" }),
+          kill: () => {},
+        };
+      },
+    }));
+
+    const ev: LarkMessageEvent = {
+      message_id: "om_human_status_q",
+      chat_id: "oc_tl",
+      chat_type: "group",
+      sender_id: "ou_user2",
+      content: JSON.stringify({ text: "上面这些密码都撤回了么" }),
+      create_time: String(Date.now()),
+    };
+    let processingReactionsAdded = 0;
+    const { client, queue } = makeQueueClient([ev]);
+    client.addProcessingReaction = async () => {
+      processingReactionsAdded += 1;
+    };
+    const { cardRenderer, starts } = makeTrackingCards();
+    const store = await SessionStore.load(join(rootDir, "sessions7.json"));
+
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      sessionStore: store,
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: join(rootDir, "wt7"),
+        agentWorkspacePath: workspacePath,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3100,
+        readOnly: false,
+      },
+      botConfig: {
+        id: "team-agent",
+        name: "TeamAgent",
+        backend: "antigravity",
+        runnerKey,
+        runtime: "agent_workspace",
+        model: "gemini-4-neon",
+        effort: "high",
+        group_lobby: {
+          chats: ["oc_tl"],
+          model: "gemini-helium",
+          effort: "xhigh",
+          ambient: true,
+        },
+      },
+    });
+
+    setTimeout(() => queue.close(), 120);
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+
+    // ZERO Typing reaction flicker AND ZERO "已静默" card leaked!
+    expect(processingReactionsAdded).toBe(0);
+    expect(starts).toHaveLength(0);
+  });
+
+  it("uses unique CardKit idempotency keys across Turn 1 and Turn 2 when topic_dispatches reuses the same anchor_message_id", async () => {
+    const runnerKey = `test-lobby-cardkit-dedup-${Date.now()}`;
+    const workspacePath = join(rootDir, "ws8");
+    const sessionsDir = join(workspacePath, "sessions");
+    const reposDir = join(workspacePath, "repos");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+
+    let lobbyTurn = 0;
+    registerRunner(runnerKey, () => ({
+      run(opts) {
+        const isLobby = (opts.threadId ?? "").startsWith("lobby-");
+        const events = (async function* (): AsyncGenerator<AgentStreamEvent> {
+          yield { type: "system_init", sessionId: isLobby ? "sess_lobby8" : "sess_topic8", raw: {} };
+          if (isLobby) {
+            lobbyTurn += 1;
+            const stateDir = join(sessionsDir, "lobby-oc_tl", ".larkway");
+            await mkdir(stateDir, { recursive: true });
+            await writeFile(
+              join(stateDir, "state.json"),
+              JSON.stringify({
+                status: "ready",
+                suppress_reply: true,
+                topic_dispatches: [
+                  {
+                    anchor_message_id: "om_root_topic_1",
+                    prompt: `Investigation round ${lobbyTurn}`,
+                  },
+                ],
+                updated_at: new Date(Date.now() + lobbyTurn * 1000).toISOString(),
+              }),
+              "utf8",
+            );
+            yield { type: "answer_snapshot", text: "[SILENT]", raw: {} };
+          } else {
+            yield { type: "answer_snapshot", text: `Topic report for ${opts.prompt.slice(-25)}`, raw: {} };
+          }
+          yield { type: "result", stopReason: "SUCCESS", raw: {} };
+        })();
+        return {
+          events,
+          done: Promise.resolve({ exitCode: 0, interrupted: false, sessionId: isLobby ? "sess_lobby8" : "sess_topic8" }),
+          kill: () => {},
+        };
+      },
+    }));
+
+    const seenIdempotencyKeys: string[] = [];
+    let cardSeq = 0;
+    const mockCardKitClient = {
+      createCardEntity: async () => ({ cardId: `card_${++cardSeq}` }),
+      replyCardEntity: async (_replyTo: string, _cardId: string, opts: { idempotencyKey: string }) => {
+        seenIdempotencyKeys.push(opts.idempotencyKey);
+        return { messageId: `om_card_msg_${cardSeq}` };
+      },
+      updateCardEntity: async () => {},
+      streamElementContent: async () => {},
+      createElements: async () => {},
+      deleteElement: async () => {},
+      patchElement: async () => {},
+      updateElement: async () => {},
+      updateCardSettings: async () => {},
+    };
+
+    const ev1: LarkMessageEvent = {
+      message_id: "om_root_topic_1",
+      chat_id: "oc_tl",
+      chat_type: "group",
+      sender_id: "ou_user1",
+      content: JSON.stringify({ text: "Initial security alert" }),
+      create_time: String(Date.now()),
+    };
+    const ev2: LarkMessageEvent = {
+      message_id: "om_followup_clue_2",
+      chat_id: "oc_tl",
+      chat_type: "group",
+      sender_id: "ou_user1",
+      content: JSON.stringify({ text: "Supplemental clue for initial alert" }),
+      create_time: String(Date.now() + 100),
+    };
+    const { client, queue } = makeQueueClient([ev1, ev2]);
+    const { cardRenderer } = makeTrackingCards();
+    const store = await SessionStore.load(join(rootDir, "sessions8.json"));
+
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      cardKitClient: mockCardKitClient as never,
+      sessionStore: store,
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: join(rootDir, "wt8"),
+        agentWorkspacePath: workspacePath,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3100,
+        readOnly: false,
+      },
+      botConfig: {
+        id: "team-agent",
+        name: "TeamAgent",
+        backend: "antigravity",
+        runnerKey,
+        runtime: "agent_workspace",
+        model: "gemini-4-neon",
+        effort: "high",
+        response_surface_prototype: {
+          enabled: true,
+          allowed_chats: ["oc_tl"],
+          allowed_threads: [],
+          kill_switch: false,
+          post_outbound_enabled: true,
+          cardkit_streaming_enabled: true,
+          allow_agent_mentions: false,
+          denied_mention_open_ids: [],
+          allowed_mention_open_ids: [],
+        },
+        group_lobby: {
+          chats: ["oc_tl"],
+          model: "gemini-helium",
+          effort: "xhigh",
+          ambient: true,
+        },
+      },
+    });
+
+    setTimeout(() => queue.close(), 250);
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+
+    // Both Turn 1 and Turn 2 sent distinct CardKit reply messages with NON-COLLIDING idempotency keys!
+    expect(seenIdempotencyKeys).toHaveLength(2);
+    expect(seenIdempotencyKeys[0]).not.toBe(seenIdempotencyKeys[1]);
   });
 });
