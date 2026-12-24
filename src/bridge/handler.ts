@@ -3914,31 +3914,6 @@ export class BridgeHandler {
               toolsInFlight += 1;
               toolUseTotalCount += 1;
               lastToolName = ev.toolName;
-              if (deferLobbySurface) {
-                // If the agent is calling active external/repo investigation tools
-                // (anything beyond quiet local state/topic-ledger triage files like
-                // `state.json`, `sessions.json`, or `summary.md`), pop the 1-floor
-                // streaming placeholder card immediately instead of waiting for the
-                // final answer. Quiet local triage reads stay deferred so the agent
-                // can inspect active topics and still choose `suppress_reply: true`
-                // with zero main-chat card spam.
-                let isQuietLocalTriageOnly = false;
-                try {
-                  const serializedInput = JSON.stringify(ev.toolInput ?? ev.raw ?? "");
-                  isQuietLocalTriageOnly =
-                    ev.toolName !== "run_command" &&
-                    (serializedInput.includes("state.json") ||
-                      serializedInput.includes("sessions.json") ||
-                      serializedInput.includes("/summary.md") ||
-                      serializedInput.includes("AGENTS.md") ||
-                      serializedInput.includes("CLAUDE.md"));
-                } catch {
-                  isQuietLocalTriageOnly = false;
-                }
-                if (!isQuietLocalTriageOnly) {
-                  void commitLobbySurface();
-                }
-              }
             } else if (ev.type === "tool_result") {
               toolsInFlight = Math.max(0, toolsInFlight - 1);
               if (toolsInFlight === 0) lastToolName = undefined;
@@ -3970,7 +3945,15 @@ export class BridgeHandler {
               latestSwarmProgress = ((ev.raw as Record<string, unknown>).markdown as string).trim();
               emitCombinedProgress();
             }
-            surface.handle(ev);
+            if (
+              !(
+                deferLobbySurface &&
+                (ev.type === "answer_delta" || ev.type === "answer_snapshot") &&
+                isSilentLobbyAnswerText(ev.text)
+              )
+            ) {
+              surface.handle(ev);
+            }
             // COT is a parallel channel, not an either/or with the card: feed
             // it every event regardless of which primary surface is live
             // (through cotSink, which holds them until the handle is adopted).

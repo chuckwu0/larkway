@@ -460,7 +460,7 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
     expect(cotBubblesCreated).not.toContain("om_up_2_chatter");
   });
 
-  it("pops the 1-floor placeholder card immediately when a lobby turn runs a research tool (before final answer), while keeping state.json-only silent turns at zero cards", async () => {
+  it("pops the 1-floor placeholder card at t=0 on explicit @bot lobby turns, while keeping unmentioned ambient turns deferred across arbitrary tool calls so [SILENT] never leaks a card", async () => {
     const runnerKey = `test-lobby-early-card-${Date.now()}`;
     const workspacePath = join(rootDir, "ws4");
     const sessionsDir = join(workspacePath, "sessions");
@@ -468,24 +468,46 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
     await mkdir(sessionsDir, { recursive: true });
     await mkdir(reposDir, { recursive: true });
 
-    let cardCountBeforeAnswer = -1;
+    let explicitAtCardCountDuringTool = -1;
+    let turnNum = 0;
     const { cardRenderer, starts } = makeTrackingCards();
 
     registerRunner(runnerKey, () => ({
       run() {
+        turnNum += 1;
+        const currentTurn = turnNum;
         const events = (async function* (): AsyncGenerator<AgentStreamEvent> {
           yield { type: "system_init", sessionId: "sess_early_card", raw: {} };
-          // Agent starts running a research tool (not state.json) -> card MUST pop immediately!
+          // Both turns call arbitrary inspection tools (run_command + transcript.md):
           yield {
             type: "tool_use",
             toolName: "run_command",
-            toolInput: { CommandLine: "lark-cli im +chat-messages-list" },
+            toolInput: { CommandLine: "ls -la sessions/" },
             raw: {},
           };
           await new Promise((r) => setTimeout(r, 25));
-          cardCountBeforeAnswer = starts.length;
-          yield { type: "tool_result", raw: { ok: true } };
-          yield { type: "answer_snapshot", text: "Currently 1 active topic in the group.", raw: {} };
+          if (currentTurn === 1) {
+            explicitAtCardCountDuringTool = starts.length;
+            yield { type: "tool_result", raw: { ok: true } };
+            yield { type: "answer_snapshot", text: "Currently 1 active topic in the group.", raw: {} };
+          } else {
+            // Turn 2 is unmentioned ambient: after inspecting sessions/ via run_command,
+            // it decides to merge silently (suppress_reply=true + [SILENT]) -> MUST NOT leak a [SILENT] card!
+            yield { type: "tool_result", raw: { ok: true } };
+            const stateDir = join(sessionsDir, "lobby-oc_tl", ".larkway");
+            await mkdir(stateDir, { recursive: true });
+            await writeFile(
+              join(stateDir, "state.json"),
+              JSON.stringify({
+                status: "ready",
+                suppress_reply: true,
+                react_emoji: "OK",
+                updated_at: new Date().toISOString(),
+              }),
+              "utf8",
+            );
+            yield { type: "answer_snapshot", text: "[SILENT]", raw: {} };
+          }
           yield { type: "result", stopReason: "SUCCESS", raw: {} };
         })();
         return {
@@ -496,15 +518,24 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
       },
     }));
 
-    const ev: LarkMessageEvent = {
-      message_id: "om_research_q",
+    const evExplicitAt: LarkMessageEvent = {
+      message_id: "om_research_at",
       chat_id: "oc_tl",
       chat_type: "group",
       sender_id: "ou_user1",
-      content: JSON.stringify({ text: "How do you know which topics are running?" }),
+      mentions: [{ id: { open_id: "ou_bot_team" }, name: "TeamAgent" }],
+      content: JSON.stringify({ text: "@TeamAgent How do you know which topics are running?" }),
       create_time: String(Date.now()),
     };
-    const { client, queue } = makeQueueClient([ev]);
+    const evAmbientToolThenSilent: LarkMessageEvent = {
+      message_id: "om_ambient_tool_silent",
+      chat_id: "oc_tl",
+      chat_type: "group",
+      sender_id: "ou_user1",
+      content: JSON.stringify({ text: "TeamAgent also check summary.md in that recent topic" }),
+      create_time: String(Date.now() + 50),
+    };
+    const { client, queue } = makeQueueClient([evExplicitAt, evAmbientToolThenSilent]);
     const store = await SessionStore.load(join(rootDir, "sessions4.json"));
 
     const handler = new BridgeHandler({
@@ -525,6 +556,7 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
       botConfig: {
         id: "team-agent",
         name: "TeamAgent",
+        bot_open_id: "ou_bot_team",
         backend: "antigravity",
         runnerKey,
         runtime: "agent_workspace",
@@ -539,15 +571,15 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
       },
     });
 
-    setTimeout(() => queue.close(), 120);
+    setTimeout(() => queue.close(), 180);
     await handler.run();
     await handler.whenAllTurnsSettled();
 
-    // Card popped DURING tool execution, strictly before answer_snapshot!
-    expect(cardCountBeforeAnswer).toBe(1);
+    // Explicit @bot popped placeholder card BEFORE answer, while unmentioned tool+[SILENT] turn created ZERO card!
+    expect(explicitAtCardCountDuringTool).toBe(1);
     expect(starts).toEqual([
       {
-        anchorId: "om_research_q",
+        anchorId: "om_research_at",
         replyInThread: false,
         threadId: "lobby-oc_tl",
       },
