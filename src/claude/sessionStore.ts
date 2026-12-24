@@ -117,6 +117,10 @@ export interface SessionRecord {
    * back to the runtime channel-seen-chats cache / live re-learning).
    */
   chatType?: string;
+  /** Real Feishu topic id (`omt_...`) once the topic thread exists on Feishu. */
+  feishuThreadId?: string;
+  /** Direct clickable Feishu AppLink (`https://applink.feishu.cn/client/thread/open?...`) to open this topic. */
+  topicLink?: string;
   /**
    * BL-38 (poison-session self-heal): count of CONSECUTIVE turns on this thread
    * that ended by the idle watchdog (a confirmed hang). Incremented on each
@@ -201,6 +205,10 @@ interface StoredRecord {
   rootText?: string;
   chatId?: string;
   chatType?: string;
+  /** Real Feishu topic id (`omt_...`) once the topic thread exists on Feishu. */
+  feishuThreadId?: string;
+  /** Direct clickable Feishu AppLink (`https://applink.feishu.cn/client/thread/open?...`) to open this topic. */
+  topicLink?: string;
   consecutiveStuckCount?: number;
   turnCount?: number;
   harvestedAt?: number;
@@ -494,6 +502,8 @@ export class SessionStore {
       ...(record.rootText !== undefined ? { rootText: record.rootText } : {}),
       ...(record.chatId !== undefined ? { chatId: record.chatId } : {}),
       ...(record.chatType !== undefined ? { chatType: record.chatType } : {}),
+      ...(record.feishuThreadId !== undefined ? { feishuThreadId: record.feishuThreadId } : {}),
+      ...(record.topicLink !== undefined ? { topicLink: record.topicLink } : {}),
       // BL-38: only persist when > 0 — a 0/undefined counter is a clean thread,
       // so passing consecutiveStuckCount: 0 naturally clears the field on reset.
       ...(record.consecutiveStuckCount ? { consecutiveStuckCount: record.consecutiveStuckCount } : {}),
@@ -711,6 +721,8 @@ function isStoredRecord(value: unknown): value is StoredRecord {
     (v["rootText"] === undefined || typeof v["rootText"] === "string") &&
     (v["chatId"] === undefined || typeof v["chatId"] === "string") &&
     (v["chatType"] === undefined || typeof v["chatType"] === "string") &&
+    (v["feishuThreadId"] === undefined || typeof v["feishuThreadId"] === "string") &&
+    (v["topicLink"] === undefined || typeof v["topicLink"] === "string") &&
     (v["turnCount"] === undefined || typeof v["turnCount"] === "number") &&
     (v["harvestedAt"] === undefined || typeof v["harvestedAt"] === "number") &&
     (v["approxChars"] === undefined || typeof v["approxChars"] === "number") &&

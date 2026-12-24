@@ -194,7 +194,7 @@ function renderStateContract(input: RenderPromptInput, full: boolean): string[] 
       "兼容任务投影: task_handle:{create?:{summary,due?},guid?,note?,due?,due_reason?,blocked?,done?};仅显式使用既有任务投影时声明。done 表示交付,非本轮结束。",
     ] : []),
     ...(input.stickySessionKey?.startsWith("lobby-") ? [
-      "群主区控制: 无需插话时写 suppress_reply:true 或仅输出 [SILENT](绝对0出卡;严禁发任何『已静默/收到/已并入』提示语), react_emoji:\"OK\"(仅点表情), topic_dispatches:[{anchor_message_id:\"om_...\",prompt}](开启或续接独立话题会话;主群显式@的新提问优先锚定当前 message_id 就地开话题并带入旧上下文)。",
+      "群主区控制: 无需插话且未派发话题时写 suppress_reply:true 或仅输出 [SILENT](绝对0出卡;严禁发『已静默』提示语); react_emoji:\"OK\"(仅点表情); topic_dispatches:[{anchor_message_id:\"om_...\",prompt}](开启或续接独立话题会话:派发话题时务必就地给出一句自然回复,bridge会自动附上直达话题链接,勿设suppress_reply;汇报本群话题/任务进展时也必须附上 sessions.json 中的 topicLink 或任务链接,绝不让用户翻群找话题或任务)。",
     ] : []),
     "bridge 管理卡片更新,不要自行 PATCH/PUT。业务链接直接放正文;无需固定格式、任务卡或文档导出。",
   ]);

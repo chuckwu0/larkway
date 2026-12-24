@@ -622,6 +622,8 @@ export class BridgeHandler {
   private readonly activeTurnStops = new Map<string, () => void>();
   /** Fallback map used only when an injected SessionStore test double omits effort-override methods. */
   private readonly fallbackEffortOverrides = new Map<string, string>();
+  /** Resolvers awaiting the newly created Feishu `omt_*` topic link from a child `topic_dispatch` turn. */
+  private readonly topicDispatchLinkWaiters = new Map<string, (link: string | undefined) => void>();
   /** Finished cold turns whose process death has not yet been confirmed. */
   private readonly coldProcessLifetimes = new Set<{
     threadId: string;
@@ -3045,7 +3047,8 @@ export class BridgeHandler {
           if (
             liveState?.updated_at != null &&
             liveState.updated_at !== preRunUpdatedAt &&
-            liveState.suppress_reply === true
+            liveState.suppress_reply === true &&
+            !(liveState.topic_dispatches && liveState.topic_dispatches.length > 0)
           ) {
             lobbySurfaceCommitPromise = undefined;
             return;
@@ -3086,6 +3089,13 @@ export class BridgeHandler {
       // Step 4b–4f: spawn + stream + finalize, with one stale-session retry.
       // `currentExisting` may be reset to undefined on retry (ghost session cleared).
       let currentExisting = existing;
+      let resolvedFeishuTopicId: string | undefined =
+        realTopicThreadId(parsed.raw.thread_id) ?? existing?.feishuThreadId;
+      let resolvedTopicLink: string | undefined =
+        existing?.topicLink ??
+        (resolvedFeishuTopicId
+          ? buildTopicDeepLink(parsed.chatId, resolvedFeishuTopicId)
+          : undefined);
       let attempt = 0;
       // WP-10: a /stop that came while a stale-session retry waited for the
       // lane — the retry's runner is stopped as soon as it starts.
@@ -3196,6 +3206,27 @@ export class BridgeHandler {
           const refreshedThreadId = realTopicThreadId(refreshed?.threadId);
           if (refreshedThreadId) {
             taskRootInfo.topicLink = buildTopicDeepLink(parsed.chatId, refreshedThreadId);
+          }
+        }
+        // Resolve and cache the topic's Feishu `omt_*` deep link as soon as its
+        // initial reply card exists, waking any parent `group_lobby` turn that
+        // is waiting to embed the direct clickable topic link in its reply.
+        if (!isLobbySession && parsed.raw.chat_type === "group") {
+          if (!resolvedTopicLink && replyInThread && this.deps.messageLookup) {
+            if (surfaceReady) await surfaceReady;
+            const refreshed = await this.deps.messageLookup.get(replyAnchorId, { refresh: true }).catch(() => undefined);
+            const omt = realTopicThreadId(refreshed?.threadId);
+            if (omt) {
+              resolvedFeishuTopicId = omt;
+              resolvedTopicLink = buildTopicDeepLink(parsed.chatId, omt);
+            } else if (refreshed?.messageLink) {
+              resolvedTopicLink = refreshed.messageLink;
+            }
+          }
+          const pendingWaiter = this.topicDispatchLinkWaiters.get(settleMessageId);
+          if (pendingWaiter) {
+            this.topicDispatchLinkWaiters.delete(settleMessageId);
+            pendingWaiter(resolvedTopicLink);
           }
         }
 
@@ -4005,6 +4036,11 @@ export class BridgeHandler {
             idleWatchdog = undefined;
           }
           if (stopKey) this.activeTurnStops.delete(stopKey);
+      const pendingWaiter = this.topicDispatchLinkWaiters.get(settleMessageId);
+      if (pendingWaiter) {
+        this.topicDispatchLinkWaiters.delete(settleMessageId);
+        pendingWaiter(undefined);
+      }
           if (this.activeInputs.get(threadId)?.handle === handle) this.activeInputs.delete(threadId);
           // WP-10: everything below reads or finalizes the surfaces — a
           // model-first turn waits for its lane (the card, and the early events
@@ -4603,6 +4639,8 @@ export class BridgeHandler {
               turnCount: 1,
               // 批H (H2): volume accounting starts with this turn's own contribution.
               approxChars: turnToolResultChars + trustedAnswerText.length,
+              ...(resolvedFeishuTopicId ? { feishuThreadId: resolvedFeishuTopicId } : {}),
+              ...(resolvedTopicLink ? { topicLink: resolvedTopicLink } : {}),
               ...(isTopLevel || parsed.raw.larkway_trigger_type === "topic_dispatch"
                 ? {
                     rootText: parsed.text.slice(0, 200),
@@ -4631,6 +4669,12 @@ export class BridgeHandler {
               rootText: currentExisting.rootText,
               chatId: currentExisting.chatId,
               chatType: currentExisting.chatType,
+              ...(resolvedFeishuTopicId ?? currentExisting.feishuThreadId
+                ? { feishuThreadId: resolvedFeishuTopicId ?? currentExisting.feishuThreadId }
+                : {}),
+              ...(resolvedTopicLink ?? currentExisting.topicLink
+                ? { topicLink: resolvedTopicLink ?? currentExisting.topicLink }
+                : {}),
               // Resume gate stamp: the turn that just completed ran under the
               // CURRENT workspace path, so the (possibly new) sessionId belongs
               // to it — re-stamp rather than preserve.
@@ -4867,7 +4911,92 @@ export class BridgeHandler {
           } catch (err) {
             console.warn("[bridge.handler] memory visibility tail failed (continuing):", err);
           }
-          const mechanicalTailLines = [...memoryVisibilityLines];
+          const declaredTopicDispatches = reportedState?.topic_dispatches;
+          const hasTopicDispatches = Boolean(
+            success &&
+              declaredTopicDispatches &&
+              declaredTopicDispatches.length > 0 &&
+              this.deps.client.enqueueSyntheticEvent,
+          );
+          let effectiveSanitizedBody = sanitizedCardBody;
+          const dispatchedTopicLinkLines: string[] = [];
+          if (hasTopicDispatches && declaredTopicDispatches && this.deps.client.enqueueSyntheticEvent) {
+            if (isSilentLobbyAnswerText(effectiveSanitizedBody)) {
+              const allNewOnThisMessage = declaredTopicDispatches.every(
+                (d) => d.anchor_message_id === messageId,
+              );
+              effectiveSanitizedBody = allNewOnThisMessage
+                ? "好，已开启专项话题跟进处理。"
+                : "好，已并入专项话题继续跟进。";
+            }
+            const linkWaitBudgetMs =
+              this.deps.messageLookup && (this.deps.botConfig?.max_concurrent_turns ?? 5) > 1
+                ? 2500
+                : 0;
+            for (const [idx, dispatch] of declaredTopicDispatches.entries()) {
+              const syntheticEventId = `synthetic-topic-dispatch-${messageId}-${idx}-${Date.now()}`;
+              let dispatchTopicLink = this.deps.sessionStore.get(
+                dispatch.anchor_message_id,
+                botId,
+              )?.topicLink;
+              let fallbackMessageLink: string | undefined;
+              if (!dispatchTopicLink && this.deps.messageLookup) {
+                const preInfo = await this.deps.messageLookup
+                  .get(dispatch.anchor_message_id, { refresh: true })
+                  .catch(() => undefined);
+                const preOmt = realTopicThreadId(preInfo?.threadId);
+                if (preOmt) {
+                  dispatchTopicLink = buildTopicDeepLink(parsed.chatId, preOmt);
+                } else {
+                  fallbackMessageLink = preInfo?.messageLink;
+                }
+              }
+              let linkReadyPromise: Promise<string | undefined> | undefined;
+              if (!dispatchTopicLink && linkWaitBudgetMs > 0) {
+                linkReadyPromise = new Promise<string | undefined>((resolve) => {
+                  const timer = setTimeout(() => {
+                    this.topicDispatchLinkWaiters.delete(syntheticEventId);
+                    resolve(undefined);
+                  }, linkWaitBudgetMs);
+                  timer.unref?.();
+                  this.topicDispatchLinkWaiters.set(syntheticEventId, (resolved) => {
+                    clearTimeout(timer);
+                    resolve(resolved);
+                  });
+                });
+              }
+              this.deps.client.enqueueSyntheticEvent({
+                message_id: syntheticEventId,
+                reply_anchor_message_id: dispatch.anchor_message_id,
+                chat_id: parsed.chatId,
+                chat_type: "group",
+                thread_id: dispatch.anchor_message_id,
+                root_id: dispatch.anchor_message_id,
+                larkway_trigger_type: "topic_dispatch",
+                sender_id: senderOpenId,
+                content: JSON.stringify({ text: dispatch.prompt }),
+                create_time: String(Date.now()),
+              });
+              await recordEvent({
+                status: "running",
+                appendPath: "专项话题派发",
+                reason: `已派发专项话题 anchor=${dispatch.anchor_message_id}`,
+              });
+              if (!dispatchTopicLink && linkReadyPromise) {
+                dispatchTopicLink = await linkReadyPromise;
+              }
+              const finalLink = dispatchTopicLink ?? fallbackMessageLink;
+              if (finalLink && !effectiveSanitizedBody.includes(finalLink)) {
+                const linkLabel =
+                  dispatch.anchor_message_id === messageId
+                    ? "点击进入专项话题查看实时进展"
+                    : "点击直达跟进话题";
+                dispatchedTopicLinkLines.push(`👉 [${linkLabel}](${finalLink})`);
+              }
+            }
+          }
+
+          const mechanicalTailLines = [...dispatchedTopicLinkLines, ...memoryVisibilityLines];
           if (reapedStallLabels.size > 0 && success && !stoppedByUser) {
             mechanicalTailLines.push(
               `ℹ️ 已自动清理阻塞退出的挂起后台进程（${[...reapedStallLabels].join("、")}），本次答复完整无损。`,
@@ -4881,8 +5010,8 @@ export class BridgeHandler {
           }
           const cardBodyWithTail =
             mechanicalTailLines.length > 0
-              ? `${sanitizedCardBody}\n\n${mechanicalTailLines.join("\n")}`
-              : sanitizedCardBody;
+              ? `${effectiveSanitizedBody}\n\n${mechanicalTailLines.join("\n")}`
+              : effectiveSanitizedBody;
           // Adversarial-review fix (major): when the agent declares
           // content_blocks, BOTH final renderers ignore finalText for the
           // body — the visibility tail would silently vanish on exactly the
@@ -4946,6 +5075,7 @@ export class BridgeHandler {
             if (
               deferLobbySurface &&
               success &&
+              !hasTopicDispatches &&
               (reportedState?.suppress_reply === true || isSilentLobbyAnswerText(sanitizedCardBody)) &&
               !cardKitProgress &&
               !card
@@ -5270,29 +5400,6 @@ export class BridgeHandler {
           const [cardDelivery] = await Promise.allSettled([cardDelivered, handoffsSettled, taskSignalsSettled, transcriptSaved]);
           if (cardDelivery.status === "rejected") throw cardDelivery.reason;
 
-          const declaredTopicDispatches = reportedState?.topic_dispatches;
-          if (success && declaredTopicDispatches && declaredTopicDispatches.length > 0 && this.deps.client.enqueueSyntheticEvent) {
-            for (const [idx, dispatch] of declaredTopicDispatches.entries()) {
-              this.deps.client.enqueueSyntheticEvent({
-                message_id: `synthetic-topic-dispatch-${messageId}-${idx}-${Date.now()}`,
-                reply_anchor_message_id: dispatch.anchor_message_id,
-                chat_id: parsed.chatId,
-                chat_type: "group",
-                thread_id: dispatch.anchor_message_id,
-                root_id: dispatch.anchor_message_id,
-                larkway_trigger_type: "topic_dispatch",
-                sender_id: senderOpenId,
-                content: JSON.stringify({ text: dispatch.prompt }),
-                create_time: String(Date.now()),
-              });
-              await recordEvent({
-                status: "running",
-                appendPath: "专项话题派发",
-                reason: `已派发专项话题 anchor=${dispatch.anchor_message_id}`,
-              });
-            }
-          }
-
           // BL-49 "任务卡黑洞" diagnostic. The v5 main path has no equivalent of
           // the 辅路径's candidate black-hole alert (§14.1): if the agent simply
           // never declares `task_handle.create`, a long-running thread silently
@@ -5399,6 +5506,11 @@ export class BridgeHandler {
             idleWatchdog = undefined;
           }
           if (stopKey) this.activeTurnStops.delete(stopKey);
+      const pendingWaiter = this.topicDispatchLinkWaiters.get(settleMessageId);
+      if (pendingWaiter) {
+        this.topicDispatchLinkWaiters.delete(settleMessageId);
+        pendingWaiter(undefined);
+      }
           if (this.activeInputs.get(threadId)?.handle === handle) this.activeInputs.delete(threadId);
           // Stale-session fallback: if the backend rejected --resume/thread
           // resume with a ghost session, purge the record and retry once
@@ -5691,6 +5803,11 @@ export class BridgeHandler {
       // BL-42: drop this turn's /stop kill hook on every exit path (no-op if
       // the happy path already deleted it).
       if (stopKey) this.activeTurnStops.delete(stopKey);
+      const pendingWaiter = this.topicDispatchLinkWaiters.get(settleMessageId);
+      if (pendingWaiter) {
+        this.topicDispatchLinkWaiters.delete(settleMessageId);
+        pendingWaiter(undefined);
+      }
       // Safety net for EVERY exit path of handleOne. The success site calls
       // settle(true) and the failure catch calls settle(false); both make
       // settled=true so this is a no-op for them. But if anything threw BEFORE

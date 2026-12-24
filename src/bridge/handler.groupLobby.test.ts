@@ -684,8 +684,8 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
     expect(starts).toHaveLength(0);
   });
 
-  it("allows silent topic merge (reading local summary.md + suppress_reply=true + topic_dispatches) without emitting a main-chat 'received/merged' card", async () => {
-    const runnerKey = `test-lobby-silent-merge-${Date.now()}`;
+  it("always replies where the user interacted with a direct clickable Feishu topic link when topic_dispatches merges into an existing topic (even if suppress_reply=true was set)", async () => {
+    const runnerKey = `test-lobby-topic-link-merge-${Date.now()}`;
     const workspacePath = join(rootDir, "ws6");
     const sessionsDir = join(workspacePath, "sessions");
     const reposDir = join(workspacePath, "repos");
@@ -701,7 +701,6 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
         const events = (async function* (): AsyncGenerator<AgentStreamEvent> {
           yield { type: "system_init", sessionId: isLobby ? "sess_lobby" : "sess_topic", raw: {} };
           if (isLobby) {
-            // Quiet local topic-dedup read (summary.md) must NOT prematurely pop a main-chat card!
             yield {
               type: "tool_use",
               toolName: "read_file",
@@ -711,12 +710,6 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
             yield { type: "tool_result", raw: {} };
             const stateDir = join(sessionsDir, "lobby-oc_tl", ".larkway");
             await mkdir(stateDir, { recursive: true });
-            yield {
-              type: "tool_use",
-              toolName: "write_file",
-              toolInput: { Path: `${stateDir}/state.json` },
-              raw: {},
-            };
             await writeFile(
               join(stateDir, "state.json"),
               JSON.stringify({
@@ -733,8 +726,7 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
               }),
               "utf8",
             );
-            yield { type: "tool_result", raw: {} };
-            yield { type: "answer_snapshot", text: "Silently merged into om_existing_topic.", raw: {} };
+            yield { type: "answer_snapshot", text: "[SILENT]", raw: {} };
           } else {
             yield { type: "answer_snapshot", text: "Updated topic investigation with latest 15-min logs.", raw: {} };
           }
@@ -756,17 +748,37 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
       content: JSON.stringify({ text: "4. Current status: 192.0.2.1 still probing endpoint" }),
       create_time: String(Date.now()),
     };
-    const reactions: Array<{ msgId: string; emoji: string }> = [];
+    const finalizedBodies: Array<{ anchorId: string; text: string }> = [];
     const { client, queue } = makeQueueClient([ev]);
-    client.addMessageReaction = async (msgId, emoji) => {
-      reactions.push({ msgId, emoji });
+    const starts: Array<{ anchorId: string; replyInThread: boolean; threadId?: string }> = [];
+    const cardRenderer = {
+      start: async (anchorId: string, opts?: { replyInThread?: boolean; threadId?: string }) => {
+        starts.push({ anchorId, replyInThread: Boolean(opts?.replyInThread), threadId: opts?.threadId });
+        return {
+          messageId: `card_for_${anchorId}`,
+          handle: () => {},
+          finalize: async (payload: { finalText: string }) => {
+            finalizedBodies.push({ anchorId, text: payload.finalText });
+          },
+        };
+      },
+      handleFor: (id: string) => ({
+        messageId: id,
+        handle: () => {},
+        finalize: async () => {},
+      }),
     };
-    const { cardRenderer, starts } = makeTrackingCards();
     const store = await SessionStore.load(join(rootDir, "sessions6.json"));
 
     const handler = new BridgeHandler({
       client,
-      cardRenderer,
+      cardRenderer: cardRenderer as never,
+      messageLookup: {
+        get: async (msgId: string) =>
+          msgId === "om_existing_topic"
+            ? { threadId: "omt_existing_123" }
+            : undefined,
+      },
       sessionStore: store,
       conventions: {
         runtime: "agent_workspace",
@@ -800,17 +812,17 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
     await handler.run();
     await handler.whenAllTurnsSettled();
 
-    // Both lobby turn and dispatched topic turn executed:
     expect(seenThreads).toEqual(["lobby-oc_tl", "om_existing_topic"]);
-    // Main chat got ONLY a lightweight OK reaction (ZERO main-chat receipt card!), while the topic card updated inside om_existing_topic!
-    expect(reactions).toContainEqual({ msgId: "om_status_paste", emoji: "OK" });
-    expect(starts).toEqual([
-      {
-        anchorId: "om_existing_topic",
-        replyInThread: true,
-        threadId: "om_existing_topic",
-      },
-    ]);
+    // Main-chat reply right where the user interacted carries the direct clickable topic deep link (and NO [SILENT] text!):
+    const lobbyReply = finalizedBodies.find((b) => b.anchorId === "om_status_paste");
+    expect(lobbyReply).toBeDefined();
+    expect(lobbyReply!.text).not.toContain("[SILENT]");
+    expect(lobbyReply!.text).toContain("open_thread_id=omt_existing_123");
+    expect(lobbyReply!.text).toContain("点击直达跟进话题");
+    // SessionStore also persisted topicLink for future progress/task queries!
+    expect(store.get("om_existing_topic", "team-agent")?.topicLink).toContain(
+      "open_thread_id=omt_existing_123",
+    );
   });
 
   it("mechanically suppresses '已静默（...）' / '[SILENT]' text and Typing reactions on unmentioned ambient turns even if the agent forgot to write state.json", async () => {
@@ -945,15 +957,24 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
       },
     }));
 
-    const seenIdempotencyKeys: string[] = [];
+    const seenTopicReplyKeys: string[] = [];
+    const allReplyKeys: string[] = [];
     let cardSeq = 0;
+    let topicCreated = false;
+    const updatedFinalPayloads: string[] = [];
     const mockCardKitClient = {
       createCardEntity: async () => ({ cardId: `card_${++cardSeq}` }),
-      replyCardEntity: async (_replyTo: string, _cardId: string, opts: { idempotencyKey: string }) => {
-        seenIdempotencyKeys.push(opts.idempotencyKey);
+      replyCardEntity: async (replyTo: string, _cardId: string, opts: { replyInThread: boolean; idempotencyKey: string }) => {
+        allReplyKeys.push(opts.idempotencyKey);
+        if (opts.replyInThread && replyTo === "om_root_topic_1") {
+          topicCreated = true;
+          seenTopicReplyKeys.push(opts.idempotencyKey);
+        }
         return { messageId: `om_card_msg_${cardSeq}` };
       },
-      updateCardEntity: async () => {},
+      updateCardEntity: async (_cardId: string, card: unknown) => {
+        updatedFinalPayloads.push(JSON.stringify(card));
+      },
       streamElementContent: async () => {},
       createElements: async () => {},
       deleteElement: async () => {},
@@ -986,6 +1007,12 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
       client,
       cardRenderer,
       cardKitClient: mockCardKitClient as never,
+      messageLookup: {
+        get: async (msgId: string) =>
+          msgId === "om_root_topic_1" && topicCreated
+            ? { threadId: "omt_newly_created_888" }
+            : undefined,
+      },
       sessionStore: store,
       conventions: {
         runtime: "agent_workspace",
@@ -1030,8 +1057,11 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
     await handler.run();
     await handler.whenAllTurnsSettled();
 
-    // Both Turn 1 and Turn 2 sent distinct CardKit reply messages with NON-COLLIDING idempotency keys!
-    expect(seenIdempotencyKeys).toHaveLength(2);
-    expect(seenIdempotencyKeys[0]).not.toBe(seenIdempotencyKeys[1]);
+    // Both Turn 1 and Turn 2 sent distinct CardKit reply messages with NON-COLLIDING idempotency keys,
+    // AND even Turn 1 (when omt_newly_created_888 was created dynamically by the child topic turn) got the direct clickable omt_ link in its main-chat reply!
+    expect(seenTopicReplyKeys).toHaveLength(2);
+    expect(seenTopicReplyKeys[0]).not.toBe(seenTopicReplyKeys[1]);
+    expect(new Set(allReplyKeys).size).toBe(allReplyKeys.length);
+    expect(updatedFinalPayloads.some((p) => p.includes("open_thread_id=omt_newly_created_888"))).toBe(true);
   });
 });
