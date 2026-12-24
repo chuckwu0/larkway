@@ -111,7 +111,8 @@
 | v0.3.104 | v0.3.104 | patch / 已发布 | Stream zero-token Antigravity Swarm live board & worker progress into in-flight Feishu CardKit cards (combining with coordinator card_progress, throttling step-only ticks, refreshing immediately on worker [done]/status transitions, and suppressing stale panels on resumed non-Swarm turns). |
 | v0.3.105 | v0.3.105 | patch / 已发布 | Per-group Personal Agent lobby mode (sticky lobby-<chat_id> sessions, ambient prefilter hook, early single-card placeholder, topic_dispatches) and default COT bubble off |
 | v0.3.106 | v0.3.106 | patch / 已发布 | fix group_lobby suppress_reply card leak on terminal snapshot and quiet triage reads; drop ambient @other_human at 0ms |
-| v0.3.107 | v0.3.107 | 当前 patch / 已发布 | mechanically suppress silent-marker text and ambient typing reactions in group_lobby; use unique per-event CardKit idempotency keys on topic_dispatches continuations |
+| v0.3.107 | v0.3.107 | patch / 已发布 | mechanically suppress silent-marker text and ambient typing reactions in group_lobby; use unique per-event CardKit idempotency keys on topic_dispatches continuations |
+| v0.3.108 | v0.3.108 | 当前 patch / 已发布 | never auto-create placeholder card on tool_use during unmentioned ambient group_lobby turns so silent merges never leak [SILENT] cards |
 
 ## 使用原则
 
@@ -230,4 +231,5 @@ v0.3.104      = Stream zero-token Antigravity Swarm live board & worker progress
 v0.3.105      = Per-group Personal Agent lobby mode (sticky lobby-<chat_id> sessions, ambient prefilter hook, early single-card placeholder, topic_dispatches) and default COT bubble off
 v0.3.106      = fix group_lobby suppress_reply card leak on terminal snapshot and quiet triage reads; drop ambient @other_human at 0ms
 v0.3.107      = mechanically suppress silent-marker text and ambient typing reactions in group_lobby; use unique per-event CardKit idempotency keys on topic_dispatches continuations
+v0.3.108      = never auto-create placeholder card on tool_use during unmentioned ambient group_lobby turns so silent merges never leak [SILENT] cards
 ```
