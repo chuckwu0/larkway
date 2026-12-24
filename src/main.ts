@@ -1,5 +1,5 @@
 import { discoverWorkspaceRepoDirs } from "./agent/workspaceRepos.js";
-import { existsSync, mkdirSync, writeFileSync, renameSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync, renameSync, watch, type FSWatcher } from "node:fs";
 import path from "node:path";
 import { resolveLarkwayVersion } from "./version.js";
 import { Client as LarkSdkClient } from "@larksuiteoapi/node-sdk";
@@ -17,8 +17,14 @@ import { appendMemoryMetric } from "./bridge/memoryMetrics.js";
 import { ensureKnowledgeRepo } from "./knowledge/store.js";
 import type { HandlerConventions } from "./bridge/handler.js";
 import { Housekeeping } from "./housekeeping/gc.js";
-import { loadBotsDetailed, effectiveWarmProcess, effectivePrewarmProcess, createScheduleConfigReloader } from "./config/botLoader.js";
-import type { BotConfig } from "./config/botLoader.js";
+import {
+  loadBotsDetailed,
+  effectiveWarmProcess,
+  effectivePrewarmProcess,
+  createScheduleConfigReloader,
+  createBotRuntimeConfigReloader,
+} from "./config/botLoader.js";
+import type { BotConfig, BotRuntimeConfigSlice } from "./config/botLoader.js";
 import {
   larkwayHome,
   resolveLarkwayDir,
@@ -313,7 +319,66 @@ async function runV2Mode({
      * once available without ever blocking startup.
      */
     avatar: string | undefined;
+    /** Stat-guarded hot-reloader for `bots/<id>.yaml` runtime-mutable fields. */
+    refreshRuntimeConfig: () => Promise<BotRuntimeConfigSlice | null>;
   }
+
+  function buildChannelInboundGate(
+    botId: string,
+    cfg: Pick<BotConfig, "chats" | "group_lobby">,
+  ): {
+    allowedChatIds: Set<string>;
+    ambientChatIds?: Set<string>;
+    ambientPrefilter?: (ev: import("./lark/transport.js").LarkMessageEvent) => Promise<{
+      action: "deliver" | "drop";
+      mergedText?: string;
+    }>;
+  } {
+    const lobbyChatList = cfg.group_lobby?.chats ?? [];
+    const allowedChatIds =
+      cfg.chats.length > 0 ? new Set([...cfg.chats, ...lobbyChatList]) : new Set<string>();
+    const ambientChatIds =
+      cfg.group_lobby?.ambient === true && lobbyChatList.length > 0
+        ? new Set(lobbyChatList)
+        : undefined;
+    const prefilterUrl = cfg.group_lobby?.prefilter_url;
+    const prefilterTimeoutMs = cfg.group_lobby?.prefilter_timeout_ms ?? 12_000;
+    const ambientPrefilter =
+      ambientChatIds && prefilterUrl
+        ? async (ev: import("./lark/transport.js").LarkMessageEvent) => {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), prefilterTimeoutMs);
+            timer.unref?.();
+            try {
+              const res = await fetch(prefilterUrl, {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ botId, chatId: ev.chat_id, event: ev }),
+                signal: ctrl.signal,
+              });
+              if (!res.ok) return { action: "drop" as const };
+              const data = (await res.json()) as { action?: unknown; mergedText?: unknown };
+              return {
+                action: data?.action === "deliver" ? ("deliver" as const) : ("drop" as const),
+                ...(typeof data?.mergedText === "string" ? { mergedText: data.mergedText } : {}),
+              };
+            } catch {
+              return { action: "drop" as const };
+            } finally {
+              clearTimeout(timer);
+            }
+          }
+        : undefined;
+    return {
+      allowedChatIds,
+      ...(ambientChatIds ? { ambientChatIds } : {}),
+      ...(ambientPrefilter ? { ambientPrefilter } : {}),
+    };
+  }
+
+  const botsDirForReload = process.env["LARKWAY_BOTS_DIR"]
+    ? path.resolve(process.env["LARKWAY_BOTS_DIR"])
+    : path.join(larkwayHome(), "bots");
 
   const instances: BotInstance[] = [];
 
@@ -482,45 +547,9 @@ async function runV2Mode({
 
     // Inbound transport — Channel SDK only. In-process WS (robust reconnect,
     // no 1006/3003 self-kill, no subscribe subprocess). Needs raw appId+appSecret.
-    const lobbyChatList = bot.group_lobby?.chats ?? [];
-    const allowedChatIds =
-      bot.chats.length > 0 ? new Set([...bot.chats, ...lobbyChatList]) : new Set<string>();
-    const ambientChatIds =
-      bot.group_lobby?.ambient === true && lobbyChatList.length > 0
-        ? new Set(lobbyChatList)
-        : undefined;
-    const prefilterUrl = bot.group_lobby?.prefilter_url;
-    const prefilterTimeoutMs = bot.group_lobby?.prefilter_timeout_ms ?? 12_000;
-    const ambientPrefilter =
-      ambientChatIds && prefilterUrl
-        ? async (ev: import("./lark/transport.js").LarkMessageEvent) => {
-            const ctrl = new AbortController();
-            const timer = setTimeout(() => ctrl.abort(), prefilterTimeoutMs);
-            timer.unref?.();
-            try {
-              const res = await fetch(prefilterUrl, {
-                method: "POST",
-                headers: { "content-type": "application/json" },
-                body: JSON.stringify({ botId: bot.id, chatId: ev.chat_id, event: ev }),
-                signal: ctrl.signal,
-              });
-              if (!res.ok) return { action: "drop" as const };
-              const data = (await res.json()) as { action?: unknown; mergedText?: unknown };
-              return {
-                action: data?.action === "deliver" ? ("deliver" as const) : ("drop" as const),
-                ...(typeof data?.mergedText === "string" ? { mergedText: data.mergedText } : {}),
-              };
-            } catch {
-              return { action: "drop" as const };
-            } finally {
-              clearTimeout(timer);
-            }
-          }
-        : undefined;
+    const initialInboundGate = buildChannelInboundGate(bot.id, bot);
     const client = new ChannelClient({
-      allowedChatIds,
-      ...(ambientChatIds ? { ambientChatIds } : {}),
-      ...(ambientPrefilter ? { ambientPrefilter } : {}),
+      ...initialInboundGate,
       botOpenId: bot.bot_open_id,
       appId: bot.app_id,
       appSecret,
@@ -832,7 +861,7 @@ async function runV2Mode({
           // practical floor is lower. Warning only — never enforced, per this
           // module's own "bridge stays mechanical, doesn't second-guess
           // operator config" rule; the operator can still configure below it.
-          const isOpenMode = allowedChatIds.size === 0;
+          const isOpenMode = initialInboundGate.allowedChatIds.size === 0;
           // Round-2 adversarial review fix: use the ACTUAL resolved discovery
           // cadence (constructor value > LARKWAY_OPEN_CHAT_DISCOVERY_MS env
           // override > the 300s default), not the raw compile-time constant —
@@ -1046,11 +1075,54 @@ async function runV2Mode({
       );
     }
 
+    const rawRuntimeReloader = createBotRuntimeConfigReloader(botsDirForReload, bot.id);
+    // Prime baseline stat signature at startup so unchanged files emit no reload log.
+    await rawRuntimeReloader();
+    let reloadInFlight: Promise<BotRuntimeConfigSlice | null> | null = null;
+    // Forward references populated right below before any event or watcher runs.
+    let handlerRef: BridgeHandler | undefined;
+    let housekeepingRef: Housekeeping | undefined;
+    const refreshRuntimeConfig = (): Promise<BotRuntimeConfigSlice | null> => {
+      if (reloadInFlight) return reloadInFlight;
+      reloadInFlight = (async () => {
+        const slice = await rawRuntimeReloader();
+        if (!slice) return null;
+        Object.assign(bot, slice);
+        client.updateInboundConfig(buildChannelInboundGate(bot.id, slice));
+        housekeepingRef?.setSharedKnowledge(slice.sharedKnowledge);
+        const nextTransports = {
+          postClient: shouldProvideResponseSurfacePostClient(slice.response_surface_prototype)
+            ? client.outboundPostClient()
+            : undefined,
+          cardKitClient: shouldProvideResponseSurfaceCardKitClient(slice.response_surface_prototype)
+            ? client.outboundCardKitClient()
+            : undefined,
+          cotClient:
+            slice.cot !== "off" && slice.cotSurface === "bubble"
+              ? client.outboundCotClient()
+              : undefined,
+        };
+        handlerRef?.applyRuntimeConfig(slice, nextTransports);
+        const lobbyDesc = slice.group_lobby
+          ? `lobby=${slice.group_lobby.model ?? slice.model ?? "default"}/${slice.group_lobby.effort ?? slice.effort ?? "default"} (${slice.group_lobby.chats.length} chats, ambient=${slice.group_lobby.ambient})`
+          : "lobby=off";
+        console.log(
+          `[larkway] bot "${bot.id}": hot-reloaded runtime config ` +
+            `(model=${slice.model ?? "default"}, effort=${slice.effort ?? "default"}, ${lobbyDesc}, cot=${slice.cot})`,
+        );
+        return slice;
+      })().finally(() => {
+        reloadInFlight = null;
+      });
+      return reloadInFlight;
+    };
+
     const handler = new BridgeHandler({
       client,
       cardRenderer,
       sessionStore,
       conventions,
+      reloadRuntimeConfig: refreshRuntimeConfig,
       permissionsAllowExtra: configJson.permissions.allowExtra,
       // Unset → handler defaults to bypassPermissions (aligns Claude with Codex
       // full-host posture); set to acceptEdits/ask to tighten via config.
@@ -1148,6 +1220,8 @@ async function runV2Mode({
       sessionsDir: workspaceSessionsDir,
       sharedKnowledge: bot.sharedKnowledge,
     });
+    handlerRef = handler;
+    housekeepingRef = housekeeping;
 
     // Dumb-alarm-clock scheduler (docs/schedule.md): cron entries from the
     // bot yaml + one-shot wake files dropped by `larkway wake`. Fire = mirror
@@ -1222,7 +1296,7 @@ async function runV2Mode({
     const inst: BotInstance = {
       bot, client, sessionStore, cardRenderer, handler, housekeeping,
       taskCommentPoller, stallDetector, scheduler, codexPool, claudePool, piPool,
-      statusTimer: null, avatar: undefined,
+      statusTimer: null, avatar: undefined, refreshRuntimeConfig,
     };
     instances.push(inst);
 
@@ -1367,9 +1441,32 @@ async function runV2Mode({
     inst.statusTimer.unref();
   }
 
+  let configWatchHandle: FSWatcher | undefined;
+  let configPollTimer: ReturnType<typeof setInterval> | undefined;
+  let configWatchDebounce: ReturnType<typeof setTimeout> | undefined;
+  const stopRuntimeConfigWatcher = (): void => {
+    if (configWatchDebounce) {
+      clearTimeout(configWatchDebounce);
+      configWatchDebounce = undefined;
+    }
+    if (configPollTimer) {
+      clearInterval(configPollTimer);
+      configPollTimer = undefined;
+    }
+    if (configWatchHandle) {
+      try {
+        configWatchHandle.close();
+      } catch {
+        /* ignore */
+      }
+      configWatchHandle = undefined;
+    }
+  };
+
   // ── Graceful shutdown ────────────────────────────────────────────────────
   async function shutdown(signal: string): Promise<void> {
     console.log(`\n[larkway] Received ${signal}, shutting down V2 bots…`);
+    stopRuntimeConfigWatcher();
     await Promise.all(
       instances.map(async ({ bot, statusTimer, housekeeping, taskCommentPoller, stallDetector, scheduler, handler, sessionStore, client, avatar, codexPool, claudePool, piPool }) => {
         if (statusTimer) clearInterval(statusTimer);
@@ -1493,6 +1590,30 @@ async function runV2Mode({
   for (const inst of instances) {
     startStatusHeartbeat(inst);
   }
+
+  // ── Arm zero-restart bots/*.yaml watcher (inbound allowlists + runtime knobs)
+  const pollAllBotConfigs = (): void => {
+    for (const inst of instances) {
+      void inst.refreshRuntimeConfig().catch((err: unknown) => {
+        console.warn(`[larkway] bot "${inst.bot.id}" runtime config poll failed:`, err);
+      });
+    }
+  };
+  try {
+    if (existsSync(botsDirForReload)) {
+      configWatchHandle = watch(botsDirForReload, (_eventType, filename) => {
+        if (filename && !/\.ya?ml$/i.test(String(filename))) return;
+        if (configWatchDebounce) clearTimeout(configWatchDebounce);
+        configWatchDebounce = setTimeout(pollAllBotConfigs, 80);
+        configWatchDebounce.unref?.();
+      });
+      configWatchHandle.unref?.();
+    }
+  } catch (err) {
+    console.warn("[larkway] fs.watch on botsDir unavailable (falling back to 5s stat polling):", err);
+  }
+  configPollTimer = setInterval(pollAllBotConfigs, 5_000);
+  configPollTimer.unref();
 
   // ── Enter main loop — all bots run concurrently ───────────────────────────
   console.log("[larkway] Entering V2 main loop (all bots listening)…");

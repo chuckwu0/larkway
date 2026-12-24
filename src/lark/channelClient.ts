@@ -506,6 +506,7 @@ interface LarkChannel extends OutboundLarkChannel {
   on(event: "error", handler: (err: { code?: string; message?: string }) => void): void;
   connect(): Promise<void>;
   disconnect(): Promise<void>;
+  updatePolicy?(partial: { requireMention?: boolean; groupAllowlist?: string[] }): void;
   /**
    * BL-55 洞 A: the SDK's own view of the socket. Sampled on a timer to keep
    * {@link ChannelClient.lastHealthyAt} honest — "connected" here means the
@@ -1238,6 +1239,31 @@ export class ChannelClient {
   }
 
   /**
+   * Hot-update inbound chat allowlists and ambient Personal Agent intake gates
+   * in-place without dropping or reconnecting the live Feishu WebSocket.
+   */
+  updateInboundConfig(patch: {
+    allowedChatIds: Set<string>;
+    ambientChatIds?: Set<string>;
+    ambientPrefilter?: LarkClientOptions["ambientPrefilter"];
+  }): void {
+    this.opts.allowedChatIds = patch.allowedChatIds;
+    this.opts.ambientChatIds = patch.ambientChatIds;
+    this.opts.ambientPrefilter = patch.ambientPrefilter;
+    const hasAmbient = (patch.ambientChatIds?.size ?? 0) > 0;
+    const groupAllowlist =
+      patch.allowedChatIds.size > 0
+        ? (hasAmbient
+            ? [...new Set([...patch.allowedChatIds, ...patch.ambientChatIds!])]
+            : [...patch.allowedChatIds])
+        : undefined;
+    this.channel?.updatePolicy?.({
+      requireMention: !hasAmbient,
+      groupAllowlist,
+    });
+  }
+
+  /**
    * Idempotently connect the WS. Safe to call before events() — used by main.ts
    * to ensure the outbound Channel SDK transport is ready before boot
    * reconciliation finalizes any orphaned cards (the reconcile PATCH goes
@@ -1368,13 +1394,15 @@ export class ChannelClient {
         log(`dropped (unmappable raw): ${JSON.stringify(msg.messageId ?? "?")}`);
         return;
       }
-      if (hasAmbientChats && ev.chat_type === "group") {
+      const liveAmbientChats = this.opts.ambientChatIds;
+      const liveHasAmbientChats = (liveAmbientChats?.size ?? 0) > 0;
+      if (liveHasAmbientChats && ev.chat_type === "group") {
         const mentioned = isExplicitBotMention(msg, ev, this.opts.botOpenId);
         if (mentioned) {
           if (
             this.opts.allowedChatIds.size > 0 &&
             !this.opts.allowedChatIds.has(ev.chat_id) &&
-            !ambientChats!.has(ev.chat_id)
+            !liveAmbientChats!.has(ev.chat_id)
           ) {
             return;
           }
@@ -1384,7 +1412,7 @@ export class ChannelClient {
           );
         } else {
           // Strict per-chat ambient allowlist: non-upgraded groups stay in Mode 1 (require @bot).
-          if (!ambientChats!.has(ev.chat_id)) {
+          if (!liveAmbientChats!.has(ev.chat_id)) {
             return;
           }
           // Anti-self-excitation: never wake on bot/app messages without explicit @.
@@ -1422,10 +1450,10 @@ export class ChannelClient {
           ) {
             return;
           }
-          if (this.opts.ambientPrefilter) {
+          const livePrefilter = this.opts.ambientPrefilter;
+          if (livePrefilter) {
             this.ambientFilteringIds.add(ev.message_id);
-            void this.opts
-              .ambientPrefilter(ev)
+            void livePrefilter(ev)
               .then(
                 (decision) => decision,
                 (err: unknown) => {
@@ -1460,6 +1488,11 @@ export class ChannelClient {
           }
         }
       } else {
+        if (ev.chat_type === "group") {
+          if (this.opts.allowedChatIds.size > 0 && !this.opts.allowedChatIds.has(ev.chat_id)) {
+            return;
+          }
+        }
         // 批F (F1): learn chat_type from live traffic for gap-fill (p2p and non-ambient mode).
         this.noteSeenChat(
           ev.chat_id,

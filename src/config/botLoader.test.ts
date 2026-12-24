@@ -1497,3 +1497,76 @@ describe("max_concurrent_turns", () => {
     expect(BotConfigSchema.safeParse({ ...minimal, max_concurrent_turns: value }).success).toBe(false);
   });
 });
+
+describe("createBotRuntimeConfigReloader (zero-restart runtime config hot-reload)", () => {
+  const BASE_YAML = `
+id: team-bot
+name: Team Bot
+description: runtime hot-reload test bot
+app_id: cli_abc123
+app_secret_env: MY_BOT_SECRET
+bot_open_id: ou_abc123
+chats: []
+`;
+
+  it("reloads model, effort, group_lobby, cot, and concurrency on atomic rename and fails safe on broken YAML", async () => {
+    const { createBotRuntimeConfigReloader } = await import("./botLoader.js");
+    const { rename, utimes } = await import("node:fs/promises");
+    await createBotsDir();
+    await writeYaml(
+      "team-bot.yaml",
+      BASE_YAML + `
+model: gemini-4-neon
+effort: high
+max_concurrent_turns: 4
+group_lobby:
+  chats:
+    - oc_alpha
+  model: gemini-helium
+  effort: xhigh
+  ambient: true
+`,
+    );
+    const reload = createBotRuntimeConfigReloader(botsDir(), "team-bot");
+    const initial = await reload();
+    expect(initial).not.toBeNull();
+    expect(initial!.model).toBe("gemini-4-neon");
+    expect(initial!.group_lobby?.model).toBe("gemini-helium");
+    expect(initial!.group_lobby?.effort).toBe("xhigh");
+    // Unchanged file -> stat hit returns null
+    expect(await reload()).toBeNull();
+
+    // Atomic temp-file write + rename (even within the same millisecond -> distinct inode)
+    await writeYaml(
+      "team-bot.yaml.tmp",
+      BASE_YAML + `
+model: gemini-4-neon
+effort: high
+cot: brief
+max_concurrent_turns: 10
+group_lobby:
+  chats:
+    - oc_alpha
+    - oc_beta
+  model: gemini-4-neon
+  effort: medium
+  ambient: true
+`,
+    );
+    await rename(path.join(botsDir(), "team-bot.yaml.tmp"), path.join(botsDir(), "team-bot.yaml"));
+    const updated = await reload();
+    expect(updated).not.toBeNull();
+    expect(updated!.cot).toBe("brief");
+    expect(updated!.max_concurrent_turns).toBe(10);
+    expect(updated!.group_lobby?.model).toBe("gemini-4-neon");
+    expect(updated!.group_lobby?.effort).toBe("medium");
+    expect(updated!.group_lobby?.chats).toEqual(["oc_alpha", "oc_beta"]);
+    expect(await reload()).toBeNull();
+
+    // Malformed YAML mid-edit -> returns null (never wipes running config)
+    await writeYaml("team-bot.yaml", "id: team-bot\ngroup_lobby: [ {broken");
+    const future = new Date(Date.now() + 5_000);
+    await utimes(path.join(botsDir(), "team-bot.yaml"), future, future);
+    expect(await reload()).toBeNull();
+  });
+});

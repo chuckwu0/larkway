@@ -967,6 +967,89 @@ describe("ChannelClient — open chat policy", () => {
     vi.doUnmock("@larksuiteoapi/node-sdk");
     vi.resetModules();
   });
+
+  it("hot-updates inbound chat allowlists and ambient Personal Agent policy live via updateInboundConfig without reconnecting WS", async () => {
+    const listeners = new Map<string, Array<(payload: unknown) => void>>();
+    const policyUpdates: Array<Record<string, unknown>> = [];
+    const fake = {
+      ...makeFakeChannel(),
+      updatePolicy(partial: Record<string, unknown>) {
+        policyUpdates.push(partial);
+      },
+      on(evt: string, fn: (payload: unknown) => void) {
+        const list = listeners.get(evt) ?? [];
+        list.push(fn);
+        listeners.set(evt, list);
+      },
+      emit(evt: string, payload: unknown) {
+        for (const fn of listeners.get(evt) ?? []) fn(payload);
+      },
+    };
+    vi.resetModules();
+    vi.doMock("@larksuiteoapi/node-sdk", () => ({
+      DefaultCache,
+      createLarkChannel: () => fake,
+    }));
+    const { ChannelClient } = await import("./channelClient.js");
+    const client = new ChannelClient({
+      allowedChatIds: new Set(["oc_initial"]),
+      botOpenId: "ou_bot",
+      appId: "cli_x",
+      appSecret: "secret",
+      connectGraceMs: 0,
+      channelStaleMs: 0,
+      openChatDiscoveryMs: 0,
+    });
+
+    const received: string[] = [];
+    const pump = (async () => {
+      for await (const ev of client.events()) {
+        received.push(ev.message_id);
+      }
+    })();
+    await client.connect();
+
+    // Before hot-update: oc_upgraded is rejected by allowedChatIds
+    fake.emit("message", {
+      messageId: "om_before_upgrade",
+      chatId: "oc_upgraded",
+      chatType: "group",
+      senderId: "ou_human",
+      mentionedBot: true,
+      content: "hello before upgrade",
+    });
+
+    // Live hot-reload upgrades oc_upgraded to ambient Personal Agent mode without restart!
+    client.updateInboundConfig({
+      allowedChatIds: new Set(["oc_initial", "oc_upgraded"]),
+      ambientChatIds: new Set(["oc_upgraded"]),
+      ambientPrefilter: async () => ({ action: "deliver" }),
+    });
+    expect(policyUpdates).toEqual([
+      {
+        requireMention: false,
+        groupAllowlist: ["oc_initial", "oc_upgraded"],
+      },
+    ]);
+
+    fake.emit("message", {
+      messageId: "om_after_upgrade_ambient",
+      chatId: "oc_upgraded",
+      chatType: "group",
+      senderId: "ou_human",
+      mentionedBot: false,
+      content: "ambient request after hot-reload",
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+    await client.close();
+    await pump;
+
+    expect(received).toEqual(["om_after_upgrade_ambient"]);
+
+    vi.doUnmock("@larksuiteoapi/node-sdk");
+    vi.resetModules();
+  });
 });
 
 describe("ChannelClient — processing reaction ack", () => {

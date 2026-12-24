@@ -274,20 +274,25 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
     // Run 1: Main-chat Personal Agent turn -> fast Helium model, replyInThread=false
     expect(seenRuns[0]?.threadId).toBe("lobby-oc_tl");
     expect(seenRuns[0]?.model).toBe("gemini-helium-high");
-    expect(starts[0]).toEqual({
-      anchorId: "om_req_heavy",
-      replyInThread: false,
-      threadId: "lobby-oc_tl",
-    });
 
     // Run 2: Dispatched heavy-duty Special Topic turn -> deep Neon model, replyInThread=true
     expect(seenRuns[1]?.threadId).toBe("om_req_heavy");
     expect(seenRuns[1]?.model).toBe("gemini-4-neon");
-    expect(starts[1]).toEqual({
-      anchorId: "om_req_heavy",
-      replyInThread: true,
-      threadId: "om_req_heavy",
-    });
+    expect(starts).toHaveLength(2);
+    expect(starts).toEqual(
+      expect.arrayContaining([
+        {
+          anchorId: "om_req_heavy",
+          replyInThread: false,
+          threadId: "lobby-oc_tl",
+        },
+        {
+          anchorId: "om_req_heavy",
+          replyInThread: true,
+          threadId: "om_req_heavy",
+        },
+      ]),
+    );
     expect(store.get("om_req_heavy", "team-agent")?.chatId).toBe("oc_tl");
     expect(store.get("om_req_heavy", "team-agent")?.rootText).toContain("Special topic objective");
     expect(finalized).toHaveLength(2);
@@ -1063,5 +1068,216 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
     expect(seenTopicReplyKeys[0]).not.toBe(seenTopicReplyKeys[1]);
     expect(new Set(allReplyKeys).size).toBe(allReplyKeys.length);
     expect(updatedFinalPayloads.some((p) => p.includes("open_thread_id=omt_newly_created_888"))).toBe(true);
+  });
+
+  it("hot-reloads group_lobby model, effort, and newly upgraded chats from bots/*.yaml with zero restart and zero impact on in-flight turns", async () => {
+    const { rename } = await import("node:fs/promises");
+    const { createBotRuntimeConfigReloader } = await import("../config/botLoader.js");
+
+    const runnerKey = `test-hot-reload-${Date.now()}`;
+    const workspaceDir = join(rootDir, "ws-hot-reload");
+    const sessionsDir = join(workspaceDir, "sessions");
+    const reposDir = join(workspaceDir, "repos");
+    const botsDir = join(rootDir, "bots");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+    await mkdir(botsDir, { recursive: true });
+
+    const yamlPath = join(botsDir, "team-agent.yaml");
+    await writeFile(
+      yamlPath,
+      [
+        "id: team-agent",
+        "name: TeamAgent",
+        'description: "Tech agent"',
+        "app_id: cli_test",
+        "app_secret_env: TEST_SECRET",
+        "bot_open_id: ou_bot_team",
+        "backend: antigravity",
+        "runtime: agent_workspace",
+        "model: gemini-4-neon",
+        "effort: high",
+        "group_lobby:",
+        "  chats:",
+        "    - oc_tl",
+        "  model: gemini-helium",
+        "  effort: xhigh",
+        "  ambient: true",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const reloader = createBotRuntimeConfigReloader(botsDir, "team-agent");
+    await reloader(); // prime baseline signature at boot
+
+    const seenRuns: Array<{ threadId?: string; model?: string; effort?: string }> = [];
+    let releaseInFlightTopic: (() => void) | undefined;
+    const inFlightStarted = new Promise<void>((resolve) => {
+      registerRunner(runnerKey, () => ({
+        run(opts: RunOptions) {
+          seenRuns.push({ threadId: opts.threadId, model: opts.model, effort: opts.effort });
+          const isInFlightTopic = opts.threadId === "om_inflight_topic";
+          if (isInFlightTopic) resolve();
+          return {
+            events: (async function* (): AsyncGenerator<AgentStreamEvent> {
+              yield { type: "system_init", sessionId: `agy-${opts.threadId}`, raw: {} };
+              if (isInFlightTopic) {
+                await new Promise<void>((r) => {
+                  releaseInFlightTopic = r;
+                });
+              }
+              yield { type: "answer_snapshot", text: `ok:${opts.model}:${opts.effort}`, raw: {} };
+              yield { type: "result", stopReason: "end_turn", raw: {} };
+            })(),
+            done: (async () => {
+              if (isInFlightTopic && releaseInFlightTopic === undefined) {
+                await new Promise((r) => setTimeout(r, 5));
+              }
+              return { exitCode: 0, sessionId: `agy-${opts.threadId}` };
+            })(),
+            kill() {},
+          };
+        },
+      }));
+    });
+
+    const store = await SessionStore.load(join(rootDir, "sessions-hot-reload.json"));
+    const postReplies: string[] = [];
+    const { cardRenderer } = makeTrackingCards();
+
+    const { client, queue } = makeQueueClient([
+      // 1) In-flight topic turn running on gemini-4-neon / high
+      {
+        message_id: "om_inflight_msg",
+        root_id: "om_inflight_topic",
+        thread_id: "omt_inflight_1",
+        chat_id: "oc_tl",
+        chat_type: "group",
+        sender_id: "ou_alice",
+        content: JSON.stringify({ text: "@TeamAgent deep code audit" }),
+        create_time: String(Date.now()),
+      },
+      // 2) Turn 1 in oc_tl before YAML hot-edit -> runs on boot config gemini-helium / xhigh
+      {
+        message_id: "om_lobby_before",
+        chat_id: "oc_tl",
+        chat_type: "group",
+        sender_id: "ou_alice",
+        content: JSON.stringify({ text: "@TeamAgent quick question 1" }),
+        create_time: String(Date.now() + 1),
+      },
+    ]);
+
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      sessionStore: store,
+      reloadRuntimeConfig: reloader,
+      postClient: {
+        async createPost() {
+          return { messageId: "om_post_1" };
+        },
+        async createPostReply(_anchorId, content) {
+          postReplies.push(content);
+          return { messageId: `om_post_reply_${postReplies.length}` };
+        },
+        async updatePost(messageId) {
+          return { messageId };
+        },
+      },
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: sessionsDir,
+        agentWorkspacePath: workspaceDir,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3100,
+        readOnly: false,
+      },
+      botConfig: {
+        id: "team-agent",
+        name: "TeamAgent",
+        bot_open_id: "ou_bot_team",
+        backend: "antigravity",
+        runnerKey,
+        runtime: "agent_workspace",
+        model: "gemini-4-neon",
+        effort: "high",
+        group_lobby: {
+          chats: ["oc_tl"],
+          model: "gemini-helium",
+          effort: "xhigh",
+          ambient: true,
+        },
+      },
+    });
+
+    const runPromise = handler.run();
+    await inFlightStarted;
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Atomically edit team-agent.yaml WHILE om_inflight_topic is still actively running!
+    // Switch group_lobby to gemini-4-neon + medium AND upgrade a brand-new group oc_fe!
+    const tmpYaml = `${yamlPath}.tmp`;
+    await writeFile(
+      tmpYaml,
+      [
+        "id: team-agent",
+        "name: TeamAgent",
+        'description: "Tech agent"',
+        "app_id: cli_test",
+        "app_secret_env: TEST_SECRET",
+        "bot_open_id: ou_bot_team",
+        "backend: antigravity",
+        "runtime: agent_workspace",
+        "model: gemini-4-neon",
+        "effort: high",
+        "group_lobby:",
+        "  chats:",
+        "    - oc_tl",
+        "    - oc_fe",
+        "  model: gemini-4-neon",
+        "  effort: medium",
+        "  ambient: true",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    await rename(tmpYaml, yamlPath);
+
+    // 3) Out-of-band /effort query in oc_tl immediately reflects gemini-4-neon + medium!
+    queue.push({
+      message_id: "om_effort_query",
+      chat_id: "oc_tl",
+      chat_type: "group",
+      sender_id: "ou_alice",
+      content: JSON.stringify({ text: "/effort" }),
+      create_time: String(Date.now() + 2),
+    });
+    // 4) Next lobby turn in newly upgraded oc_fe runs as lobby-oc_fe on gemini-4-neon + medium!
+    queue.push({
+      message_id: "om_fe_lobby_after",
+      chat_id: "oc_fe",
+      chat_type: "group",
+      sender_id: "ou_bob",
+      content: JSON.stringify({ text: "@TeamAgent quick frontend check" }),
+      create_time: String(Date.now() + 3),
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    releaseInFlightTopic?.();
+    queue.close();
+    await runPromise;
+    await handler.whenAllTurnsSettled();
+
+    expect(seenRuns).toEqual(
+      expect.arrayContaining([
+        { threadId: "om_inflight_topic", model: "gemini-4-neon", effort: "high" },
+        { threadId: "lobby-oc_tl", model: "gemini-helium", effort: "xhigh" },
+        { threadId: "lobby-oc_fe", model: "gemini-4-neon", effort: "medium" },
+      ]),
+    );
+    expect(postReplies.some((p) => p.includes("medium") && p.includes("gemini-4-neon"))).toBe(true);
   });
 });

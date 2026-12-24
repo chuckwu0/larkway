@@ -68,7 +68,7 @@ export class Housekeeping {
    * Undefined = derive the default path from botId (existing behavior).
    */
   readonly #sessionsDir: string | undefined;
-  readonly #sharedKnowledge: boolean;
+  #sharedKnowledge: boolean;
 
   /** thread_ids that have already received an idle-notify warn this session */
   readonly #notified = new Set<string>();
@@ -87,6 +87,11 @@ export class Housekeeping {
     this.#scanIntervalMs = opts?.scanIntervalMs ?? DEFAULT_SCAN_INTERVAL_MS;
     this.#idleNotifyMs = opts?.idleNotifyMs ?? DEFAULT_IDLE_NOTIFY_MS;
     this.#idleCleanupMs = opts?.idleCleanupMs ?? DEFAULT_IDLE_CLEANUP_MS;
+  }
+
+  /** Hot-update `sharedKnowledge` when `bots/*.yaml` reloads without a restart. */
+  setSharedKnowledge(enabled?: boolean): void {
+    this.#sharedKnowledge = enabled === true;
   }
 
   /**

@@ -1028,3 +1028,128 @@ export function createScheduleConfigReloader(
     }
   };
 }
+
+// ---------------------------------------------------------------------------
+// General runtime config hot-reload (model / effort / group_lobby / cot / limits)
+// ---------------------------------------------------------------------------
+
+/**
+ * Runtime-mutable slice of `BotConfig` that can be hot-reloaded in-place from
+ * `bots/*.yaml` without restarting the bridge process or interrupting in-flight
+ * turns. Connection-identity / process-topology fields (`id`, `app_id`,
+ * `app_secret_env`, `backend`, `runtime`, `workspace`, `warmProcess*`) remain
+ * startup-pinned.
+ */
+export interface BotRuntimeConfigSlice {
+  name: string;
+  description: string;
+  chats: string[];
+  turn_taking_limit: number;
+  max_concurrent_turns?: number;
+  idle_timeout_seconds?: number;
+  subprocess_timeout_seconds?: number;
+  idle_kill_seconds?: number;
+  cot: "off" | "brief" | "detailed";
+  cotSurface: "card" | "bubble";
+  response_surface_prototype: BotConfig["response_surface_prototype"];
+  model?: string;
+  effort?: string;
+  effort_override?: BotConfig["effort_override"];
+  agy_commands?: BotConfig["agy_commands"];
+  group_lobby?: BotConfig["group_lobby"];
+  promptMode?: BotConfig["promptMode"];
+  sharedKnowledge?: boolean;
+  p2pStickySession?: boolean;
+  sessionReseedTurns?: number;
+  p2pStickyIdleMs?: number;
+  sessionReseedChars?: number;
+  owner_open_id?: string;
+}
+
+const RuntimeConfigSliceSchema = BotConfigSchema.pick({
+  name: true,
+  description: true,
+  chats: true,
+  turn_taking_limit: true,
+  max_concurrent_turns: true,
+  idle_timeout_seconds: true,
+  subprocess_timeout_seconds: true,
+  idle_kill_seconds: true,
+  cot: true,
+  cotSurface: true,
+  response_surface_prototype: true,
+  model: true,
+  effort: true,
+  effort_override: true,
+  agy_commands: true,
+  group_lobby: true,
+  promptMode: true,
+  sharedKnowledge: true,
+  p2pStickySession: true,
+  sessionReseedTurns: true,
+  p2pStickyIdleMs: true,
+  sessionReseedChars: true,
+  owner_open_id: true,
+}).strip();
+
+/**
+ * Create a stat-guarded hot-reloader for a bot's runtime-mutable YAML fields.
+ *
+ * Signature checks `ino:size:mtimeMs:ctimeMs` so:
+ *   - Unchanged YAML costs a single `stat()` (<0.05 ms) and returns `null`.
+ *   - Sub-millisecond atomic `write + rename` edits (where `mtimeMs` can round
+ *     identically) are still detected immediately via `ino` / `ctimeMs`.
+ *   - Mid-edit / invalid YAML returns `null` (fail-safe: keeps running config).
+ */
+export function createBotRuntimeConfigReloader(
+  botsDir: string,
+  botId: string,
+): () => Promise<BotRuntimeConfigSlice | null> {
+  let filePath: string | undefined;
+  let lastStatSig: string | undefined;
+
+  return async () => {
+    try {
+      if (filePath === undefined) {
+        const entries = (await readdir(botsDir)).filter(
+          (f) => f.endsWith(".yaml") || f.endsWith(".yml"),
+        );
+        for (const f of entries.sort()) {
+          const p = path.join(botsDir, f);
+          try {
+            const parsed = yaml.load(await readFile(p, "utf-8")) as
+              | Record<string, unknown>
+              | null
+              | undefined;
+            if (parsed && parsed["id"] === botId) {
+              filePath = p;
+              break;
+            }
+          } catch {
+            /* unparseable candidate — keep scanning */
+          }
+        }
+        if (filePath === undefined) return null;
+      }
+
+      const st = await stat(filePath);
+      const statSig = `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+      if (lastStatSig !== undefined && statSig === lastStatSig) return null;
+
+      const parsed = yaml.load(await readFile(filePath, "utf-8"));
+      const result = RuntimeConfigSliceSchema.safeParse(parsed);
+      if (!result.success) return null;
+
+      lastStatSig = statSig;
+      return result.data;
+    } catch {
+      try {
+        if (filePath !== undefined) await stat(filePath);
+      } catch {
+        filePath = undefined;
+        lastStatSig = undefined;
+      }
+      return null;
+    }
+  };
+}

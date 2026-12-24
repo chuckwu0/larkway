@@ -240,12 +240,14 @@ export class LiveCodexRunner implements AgentRunner {
             }
             selected = prepared.generation;
             selected.reservations++;
+            const effectiveModel =
+              opts.modelOverride && opts.model ? opts.model : prepared.settings.model;
             const effectiveEffort =
               opts.effortOverride && opts.effort ? opts.effort : prepared.settings.effort;
-            active = { threadId: opts.threadId, ...prepared.settings, effort: effectiveEffort };
+            active = { threadId: opts.threadId, ...prepared.settings, model: effectiveModel, effort: effectiveEffort };
             this.#active.add(active);
             const remaining = budget === undefined ? undefined : Math.max(1, budget - (Date.now() - started));
-            inner = selected.pool.run({ ...opts, model: prepared.settings.model, effort: effectiveEffort,
+            inner = selected.pool.run({ ...opts, model: effectiveModel, effort: effectiveEffort,
               serviceTier: prepared.settings.serviceTier,
               timeoutMs: remaining, abortSignal: controller.signal });
           });

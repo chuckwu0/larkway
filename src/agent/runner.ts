@@ -180,6 +180,8 @@ export interface RunOptions {
    * @default undefined — unset preserves the backend/host default model.
    */
   model?: string;
+  /** True when `model` is an explicit per-session override (e.g. `group_lobby.model`). */
+  modelOverride?: boolean;
   /**
    * Optional per-bot reasoning-effort override (perf plan 批C). The claude
    * CLI supports `--effort <low|medium|high|max>` (confirmed, incl. in

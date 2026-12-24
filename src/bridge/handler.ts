@@ -46,7 +46,8 @@ import type { PeerBot, RepoRef } from "../claude/prompt.js";
 import { createRunner } from "../agent/runner.js";
 import { resolveRunTimeoutMs } from "../agent/runTimeout.js";
 import type { AgentStreamEvent, PerfMarkerName, RunHandle } from "../agent/runner.js";
-import type { BotConfig } from "../config/botLoader.js";
+import type { BotConfig, BotRuntimeConfigSlice } from "../config/botLoader.js";
+import { botRunLimits } from "../config/runLimits.js";
 import {
   appendTranscriptAnswer,
   buildFreshStartSeed,
@@ -582,6 +583,13 @@ export interface BridgeHandlerDeps {
    * `inspectActiveChildProcess`; omitted by default so unit tests stay pure.
    */
   inspectIdleProcess?: (pid: number) => Promise<string | undefined>;
+  /**
+   * Optional stat-guarded runtime config reloader. Invoked at inbound event
+   * admission so edits to `bots/*.yaml` (`model`, `effort`, `group_lobby`,
+   * `cot`, timeouts, concurrency, etc.) apply immediately on the very next
+   * message without restarting the bridge or interrupting in-flight turns.
+   */
+  reloadRuntimeConfig?: () => Promise<BotRuntimeConfigSlice | null>;
 }
 
 // ---------------------------------------------------------------------------
@@ -681,6 +689,8 @@ export class BridgeHandler {
   private readonly ensuredWorkspaces = new Map<string, { dirIno: number | bigint; agentsMdIno: number | bigint }>();
   /** Single-flight lock for concurrent cold-boot `ensureAgentWorkspace` calls on the same `wsPath`. */
   private readonly ensuringWorkspaces = new Map<string, Promise<void>>();
+  /** Optional wake callback to release queued semaphore waiters when `max_concurrent_turns` increases live. */
+  private drainConcurrencyWaiters: (() => void) | undefined;
 
   private async isManagedWorkspaceStillValid(wsPath: string): Promise<boolean> {
     const cached = this.ensuredWorkspaces.get(wsPath);
@@ -719,6 +729,64 @@ export class BridgeHandler {
     this.inputDeliveries = new InputDeliveryStore(path.join(
       deps.conventions.workspaceSessionsDir ?? deps.conventions.worktreesDir, "_input-deliveries", deps.botConfig?.id ?? "default",
     ));
+  }
+
+  /**
+   * Apply a hot-reloaded `bots/*.yaml` slice in-place without interrupting
+   * in-flight turns. Subsequent turns and slash commands immediately observe
+   * the updated model, effort, group_lobby, COT, concurrency, and timeout knobs.
+   */
+  applyRuntimeConfig(
+    slice: BotRuntimeConfigSlice,
+    transports?: {
+      postClient?: OutboundPostClient;
+      cardKitClient?: OutboundCardKitClient;
+      cotClient?: OutboundCotClient;
+    },
+  ): void {
+    if (this.deps.botConfig) {
+      this.deps.botConfig.name = slice.name;
+      this.deps.botConfig.description = slice.description;
+      this.deps.botConfig.turn_taking_limit = slice.turn_taking_limit;
+      this.deps.botConfig.max_concurrent_turns = slice.max_concurrent_turns;
+      this.deps.botConfig.cot = slice.cot;
+      this.deps.botConfig.cotSurface = slice.cotSurface;
+      this.deps.botConfig.response_surface_prototype = slice.response_surface_prototype;
+      this.deps.botConfig.model = slice.model;
+      this.deps.botConfig.effort = slice.effort;
+      this.deps.botConfig.effort_override = slice.effort_override;
+      this.deps.botConfig.agy_commands = slice.agy_commands;
+      this.deps.botConfig.group_lobby = slice.group_lobby;
+      this.deps.botConfig.promptMode = slice.promptMode;
+      this.deps.botConfig.sharedKnowledge = slice.sharedKnowledge;
+      this.deps.botConfig.p2pStickySession = slice.p2pStickySession;
+      this.deps.botConfig.sessionReseedTurns = slice.sessionReseedTurns;
+      this.deps.botConfig.p2pStickyIdleMs = slice.p2pStickyIdleMs;
+      this.deps.botConfig.sessionReseedChars = slice.sessionReseedChars;
+      this.deps.botConfig.owner_open_id = slice.owner_open_id;
+    }
+    const limits = botRunLimits(slice);
+    this.deps.subprocessTimeoutMs = limits.subprocessTimeoutMs;
+    this.deps.responseSurfaceIdleTimeoutMs = limits.responseSurfaceIdleTimeoutMs;
+    this.deps.responseSurfaceIdleKillMs = limits.responseSurfaceIdleKillMs;
+    if (transports) {
+      if ("postClient" in transports) this.deps.postClient = transports.postClient;
+      if ("cardKitClient" in transports) this.deps.cardKitClient = transports.cardKitClient;
+      if ("cotClient" in transports) this.deps.cotClient = transports.cotClient;
+    }
+    this.drainConcurrencyWaiters?.();
+  }
+
+  private async refreshRuntimeConfig(): Promise<void> {
+    if (!this.deps.reloadRuntimeConfig) return;
+    try {
+      const slice = await this.deps.reloadRuntimeConfig();
+      if (slice) {
+        this.applyRuntimeConfig(slice);
+      }
+    } catch (err) {
+      console.warn("[bridge.handler] runtime config hot-reload check failed (keeping current config):", err);
+    }
   }
 
   private async inputReceipt(event: import("../lark/transport.js").LarkMessageEvent, text: string, replyMessageId?: string): Promise<void> {
@@ -917,26 +985,29 @@ export class BridgeHandler {
     // event already absorbed and no-op.
     const pendingByKey = new Map<string, import("../lark/transport.js").LarkMessageEvent[]>();
 
-    // Semaphore: cap concurrent handleOne() calls across all threads.
-    const MAX_CONCURRENT = this.deps.botConfig?.max_concurrent_turns ?? 5;
-    console.log(`[bridge.handler] bot ${this.deps.botConfig?.id ?? "default"}: max_concurrent_turns=${MAX_CONCURRENT}`);
+    // Semaphore: cap concurrent handleOne() calls across all threads (dynamically hot-reloadable).
+    const maxConcurrent = (): number => this.deps.botConfig?.max_concurrent_turns ?? 5;
+    console.log(`[bridge.handler] bot ${this.deps.botConfig?.id ?? "default"}: max_concurrent_turns=${maxConcurrent()}`);
     let running = 0;
     const waiters: Array<() => void> = [];
+    this.drainConcurrencyWaiters = (): void => {
+      while (running < maxConcurrent() && waiters.length > 0) {
+        running++;
+        const next = waiters.shift()!;
+        next();
+      }
+    };
 
     const acquire = (): Promise<void> => {
-      if (running < MAX_CONCURRENT) {
+      if (running < maxConcurrent()) {
         running++;
         return Promise.resolve();
       }
       return new Promise<void>((resolve) => waiters.push(resolve));
     };
     const release = (): void => {
-      const next = waiters.shift();
-      if (next) {
-        next(); // hand the slot to the next waiter (running stays the same)
-      } else {
-        running--;
-      }
+      running--;
+      this.drainConcurrencyWaiters?.();
     };
 
     const routing = new Map<string, Promise<void>>();
@@ -994,6 +1065,10 @@ export class BridgeHandler {
     for await (const event of this.deps.client.events()) {
       if (this.closed) break;
       if (signal?.aborted) break;
+
+      if (this.deps.reloadRuntimeConfig) {
+        await this.refreshRuntimeConfig();
+      }
 
       // Queue key must SERIALIZE every event that can end up on the same
       // session. Base rule: session key = deriveSessionKey (message.ts —
@@ -1071,9 +1146,13 @@ export class BridgeHandler {
           continue;
         }
         if (leading.effortCmd !== null) {
+          const isLobby = isGroupLobbySessionKey(sessionKey);
+          const targetModel = isLobby
+            ? (this.deps.botConfig?.group_lobby?.model ?? this.deps.botConfig?.model)
+            : this.deps.botConfig?.model;
           const effortResolution = resolveEffortCommand(leading.effortCmd, {
             backend: this.deps.botConfig?.backend,
-            model: this.deps.botConfig?.model,
+            model: targetModel,
             policy: this.deps.botConfig?.effort_override,
             senderOpenId: senderId,
             ownerOpenId: this.deps.botConfig?.owner_open_id,
@@ -1350,10 +1429,17 @@ export class BridgeHandler {
     this.deps.client.acknowledgeMessage(event.message_id);
     const botId = this.deps.botConfig?.id;
     const stickyP2p = isSyntheticSessionKey(sessionKey);
+    const isLobby = isGroupLobbySessionKey(sessionKey);
+    const sessionModel = isLobby
+      ? (this.deps.botConfig?.group_lobby?.model ?? this.deps.botConfig?.model)
+      : this.deps.botConfig?.model;
+    const sessionDefaultEffort = isLobby
+      ? (this.deps.botConfig?.group_lobby?.effort ?? this.deps.botConfig?.effort)
+      : this.deps.botConfig?.effort;
     const normalizedDefault = normalizeEffortForBackend(
-      this.deps.botConfig?.effort,
+      sessionDefaultEffort,
       this.deps.botConfig?.backend,
-      this.deps.botConfig?.model,
+      sessionModel,
     );
     const receivedAt = new Date().toISOString();
     const triggerType =
@@ -1390,7 +1476,7 @@ export class BridgeHandler {
       const reply = formatEffortStatusReply({
         threadOverride,
         defaultEffort: normalizedDefault,
-        model: this.deps.botConfig?.model,
+        model: sessionModel,
         spec: effortResolution.spec,
         allowedLevels: effortResolution.allowedLevels,
         enabled: effortResolution.enabled,
@@ -1702,10 +1788,14 @@ export class BridgeHandler {
     const leadingCommands = event.larkway_trigger_type == null ? parseLeadingCommands(event) : null;
     let agyMode: AgyMode | null = null;
     if (leadingCommands) {
+      const isInlineLobby = isGroupLobbySessionKey(threadId);
+      const inlineModel = isInlineLobby
+        ? (this.deps.botConfig?.group_lobby?.model ?? this.deps.botConfig?.model)
+        : this.deps.botConfig?.model;
       if (leadingCommands.effortCmd && leadingCommands.effortCmd.kind !== "query") {
         const inlineEffortRes = resolveEffortCommand(leadingCommands.effortCmd, {
           backend: this.deps.botConfig?.backend,
-          model: this.deps.botConfig?.model,
+          model: inlineModel,
           policy: this.deps.botConfig?.effort_override,
           senderOpenId,
           ownerOpenId: this.deps.botConfig?.owner_open_id,
@@ -3208,26 +3298,30 @@ export class BridgeHandler {
             taskRootInfo.topicLink = buildTopicDeepLink(parsed.chatId, refreshedThreadId);
           }
         }
-        // Resolve and cache the topic's Feishu `omt_*` deep link as soon as its
-        // initial reply card exists, waking any parent `group_lobby` turn that
-        // is waiting to embed the direct clickable topic link in its reply.
-        if (!isLobbySession && parsed.raw.chat_type === "group") {
-          if (!resolvedTopicLink && replyInThread && this.deps.messageLookup) {
-            if (surfaceReady) await surfaceReady;
-            const refreshed = await this.deps.messageLookup.get(replyAnchorId, { refresh: true }).catch(() => undefined);
-            const omt = realTopicThreadId(refreshed?.threadId);
-            if (omt) {
-              resolvedFeishuTopicId = omt;
-              resolvedTopicLink = buildTopicDeepLink(parsed.chatId, omt);
-            } else if (refreshed?.messageLink) {
-              resolvedTopicLink = refreshed.messageLink;
+        // Resolve and cache the topic's Feishu `omt_*` deep link in parallel
+        // with `runner.run()` whenever a parent `group_lobby` turn is waiting
+        // (`topicDispatchLinkWaiters`), keeping the WP-10 model-first pre-runner
+        // path completely unblocked (zero serial round trips before `run()`).
+        let topicLinkProbePromise: Promise<void> | undefined;
+        if (!isLobbySession && parsed.raw.chat_type === "group" && this.topicDispatchLinkWaiters.has(settleMessageId)) {
+          topicLinkProbePromise = (async () => {
+            if (!resolvedTopicLink && replyInThread && this.deps.messageLookup) {
+              if (surfaceReady) await surfaceReady;
+              const refreshed = await this.deps.messageLookup.get(replyAnchorId, { refresh: true }).catch(() => undefined);
+              const omt = realTopicThreadId(refreshed?.threadId);
+              if (omt) {
+                resolvedFeishuTopicId = omt;
+                resolvedTopicLink = buildTopicDeepLink(parsed.chatId, omt);
+              } else if (refreshed?.messageLink) {
+                resolvedTopicLink = refreshed.messageLink;
+              }
             }
-          }
-          const pendingWaiter = this.topicDispatchLinkWaiters.get(settleMessageId);
-          if (pendingWaiter) {
-            this.topicDispatchLinkWaiters.delete(settleMessageId);
-            pendingWaiter(resolvedTopicLink);
-          }
+            const pendingWaiter = this.topicDispatchLinkWaiters.get(settleMessageId);
+            if (pendingWaiter) {
+              this.topicDispatchLinkWaiters.delete(settleMessageId);
+              pendingWaiter(resolvedTopicLink);
+            }
+          })();
         }
 
         // 批G P1 (R2): the knowledge map only renders inside the workspace
@@ -3487,8 +3581,11 @@ export class BridgeHandler {
             ? { larkCliConfigDir: resolveBotLarkCliDir(this.deps.botConfig.id) }
             : {}),
           model: effectiveModel,
+          ...(isLobbySession && this.deps.botConfig?.group_lobby?.model ? { modelOverride: true } : {}),
           effort: effectiveEffort,
-          ...(threadEffortOverride ? { effortOverride: true } : {}),
+          ...(threadEffortOverride || (isLobbySession && this.deps.botConfig?.group_lobby?.effort)
+            ? { effortOverride: true }
+            : {}),
           // For Antigravity turns without an explicit leading `/swarm` or `/goal`,
           // pass `--disable-slash-commands` so mid-sentence mentions of `/goal`
           // never accidentally activate the goal stop hook (skills remain discoverable).
@@ -4579,6 +4676,25 @@ export class BridgeHandler {
           const stuckResetTriggered = idleHangObserved && nextStuckCount >= stuckResetAfter;
 
           // Step 4e: session persistence (3 cases).
+          if (topicLinkProbePromise) {
+            await topicLinkProbePromise;
+          } else if (
+            !isLobbySession &&
+            parsed.raw.chat_type === "group" &&
+            !resolvedTopicLink &&
+            replyInThread &&
+            this.deps.messageLookup &&
+            Boolean(this.deps.botConfig?.group_lobby?.chats?.includes(parsed.chatId))
+          ) {
+            const refreshed = await this.deps.messageLookup.get(replyAnchorId, { refresh: true }).catch(() => undefined);
+            const omt = realTopicThreadId(refreshed?.threadId);
+            if (omt) {
+              resolvedFeishuTopicId = omt;
+              resolvedTopicLink = buildTopicDeepLink(parsed.chatId, omt);
+            } else if (refreshed?.messageLink) {
+              resolvedTopicLink = refreshed.messageLink;
+            }
+          }
           const now = Date.now();
 
           if (stuckResetTriggered) {
