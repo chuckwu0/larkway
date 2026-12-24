@@ -114,7 +114,8 @@
 | v0.3.107 | v0.3.107 | patch / 已发布 | mechanically suppress silent-marker text and ambient typing reactions in group_lobby; use unique per-event CardKit idempotency keys on topic_dispatches continuations |
 | v0.3.108 | v0.3.108 | patch / 已发布 | never auto-create placeholder card on tool_use during unmentioned ambient group_lobby turns so silent merges never leak [SILENT] cards |
 | v0.3.109 | v0.3.109 | patch / 已发布 | mechanically embed direct clickable Feishu topic deep links in main-chat group_lobby replies and persist topicLink in SessionStore |
-| v0.3.110 | v0.3.110 | 当前 patch / 已发布 | Zero-restart hot-reload for bot YAML runtime settings (model, effort, group_lobby, cot, concurrency, timeouts, and live WebSocket inbound chat/ambient policy) |
+| v0.3.110 | v0.3.110 | patch / 已发布 | Zero-restart hot-reload for bot YAML runtime settings (model, effort, group_lobby, cot, concurrency, timeouts, and live WebSocket inbound chat/ambient policy) |
+| v0.3.111 | v0.3.111 | 当前 patch / 已发布 | group_lobby: opt-in allowed_bot_senders for ambient alerting bots with strict self-loop guard and hot-reload |
 
 ## 使用原则
 
@@ -236,4 +237,5 @@ v0.3.107      = mechanically suppress silent-marker text and ambient typing reac
 v0.3.108      = never auto-create placeholder card on tool_use during unmentioned ambient group_lobby turns so silent merges never leak [SILENT] cards
 v0.3.109      = mechanically embed direct clickable Feishu topic deep links in main-chat group_lobby replies and persist topicLink in SessionStore
 v0.3.110      = Zero-restart hot-reload for bot YAML runtime settings (model, effort, group_lobby, cot, concurrency, timeouts, and live WebSocket inbound chat/ambient policy)
+v0.3.111      = group_lobby: opt-in allowed_bot_senders for ambient alerting bots with strict self-loop guard and hot-reload
 ```
