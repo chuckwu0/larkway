@@ -1050,6 +1050,124 @@ describe("ChannelClient — open chat policy", () => {
     vi.doUnmock("@larksuiteoapi/node-sdk");
     vi.resetModules();
   });
+
+  it("allows allowlisted external alerting bots into ambient prefilter (even when @-ing another human) while strictly blocking self and unlisted bots", async () => {
+    const listeners = new Map<string, Array<(payload: unknown) => void>>();
+    const fake = {
+      ...makeFakeChannel(),
+      on(evt: string, fn: (payload: unknown) => void) {
+        const list = listeners.get(evt) ?? [];
+        list.push(fn);
+        listeners.set(evt, list);
+      },
+      emit(evt: string, payload: unknown) {
+        for (const fn of listeners.get(evt) ?? []) fn(payload);
+      },
+    };
+    vi.resetModules();
+    vi.doMock("@larksuiteoapi/node-sdk", () => ({
+      DefaultCache,
+      createLarkChannel: () => fake,
+    }));
+    const { ChannelClient } = await import("./channelClient.js");
+    const prefilterSeen: Array<{ id: string; senderType?: string }> = [];
+    const client = new ChannelClient({
+      allowedChatIds: new Set(),
+      ambientChatIds: new Set(["oc_incident"]),
+      // Deliberately include own botOpenId & appId alongside trusted alert bot to verify self-excitation guard.
+      ambientAllowedBotSenders: new Set(["ou_alert_bot", "ou_self_bot", "cli_self_app"]),
+      ambientPrefilter: async (ev) => {
+        prefilterSeen.push({ id: ev.message_id, senderType: ev.sender_type });
+        return { action: "deliver" };
+      },
+      botOpenId: "ou_self_bot",
+      appId: "cli_self_app",
+      appSecret: "secret",
+      connectGraceMs: 0,
+      channelStaleMs: 0,
+      openChatDiscoveryMs: 0,
+    });
+
+    const received: string[] = [];
+    const pump = (async () => {
+      for await (const ev of client.events()) {
+        received.push(ev.message_id);
+      }
+    })();
+    await client.connect();
+
+    // 1) Self bot message (even though misconfigured in allowlist) -> 0ms drop
+    fake.emit("message", {
+      messageId: "om_self",
+      chatId: "oc_incident",
+      chatType: "group",
+      senderId: "ou_self_bot",
+      senderType: "bot",
+      mentionedBot: false,
+      content: "self message loop guard",
+    });
+    // 2) Unlisted external bot -> 0ms drop
+    fake.emit("message", {
+      messageId: "om_unlisted_bot",
+      chatId: "oc_incident",
+      chatType: "group",
+      senderId: "ou_other_bot",
+      senderType: "bot",
+      mentionedBot: false,
+      content: "random bot chatter",
+    });
+    // 3) Allowlisted alert bot mentioning an on-call human -> passes to prefilter with sender_type intact
+    fake.emit("message", {
+      messageId: "om_alert_bot",
+      chatId: "oc_incident",
+      chatType: "group",
+      senderId: "ou_alert_bot",
+      senderType: "bot",
+      mentionedBot: false,
+      content: "P0 security alert on endpoint",
+      raw: {
+        sender: { sender_type: "bot", sender_id: { open_id: "ou_alert_bot" } },
+        message: {
+          message_id: "om_alert_bot",
+          chat_id: "oc_incident",
+          chat_type: "group",
+          message_type: "post",
+          content: JSON.stringify({ text: "P0 security alert on endpoint" }),
+          mentions: [{ key: "@_user_1", id: { open_id: "ou_oncall_human" }, name: "OnCall" }],
+        },
+      },
+    });
+    // 4) Hot-remove alert bot from allowlist -> next alert message is dropped
+    await new Promise((r) => setTimeout(r, 20));
+    client.updateInboundConfig({
+      allowedChatIds: new Set(),
+      ambientChatIds: new Set(["oc_incident"]),
+      ambientAllowedBotSenders: undefined,
+      ambientPrefilter: async (ev) => {
+        prefilterSeen.push({ id: ev.message_id, senderType: ev.sender_type });
+        return { action: "deliver" };
+      },
+    });
+    fake.emit("message", {
+      messageId: "om_alert_after_remove",
+      chatId: "oc_incident",
+      chatType: "group",
+      senderId: "ou_alert_bot",
+      senderType: "bot",
+      mentionedBot: false,
+      content: "alert after removal",
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+    await client.close();
+    await pump;
+
+    expect(prefilterSeen).toEqual([{ id: "om_alert_bot", senderType: "bot" }]);
+    expect(received).toEqual(["om_alert_bot"]);
+
+    vi.doUnmock("@larksuiteoapi/node-sdk");
+    vi.resetModules();
+  });
 });
 
 describe("ChannelClient — processing reaction ack", () => {

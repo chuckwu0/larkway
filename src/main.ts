@@ -326,9 +326,11 @@ async function runV2Mode({
   function buildChannelInboundGate(
     botId: string,
     cfg: Pick<BotConfig, "chats" | "group_lobby">,
+    selfIds: { botOpenId: string; appId: string },
   ): {
     allowedChatIds: Set<string>;
     ambientChatIds?: Set<string>;
+    ambientAllowedBotSenders?: Set<string>;
     ambientPrefilter?: (ev: import("./lark/transport.js").LarkMessageEvent) => Promise<{
       action: "deliver" | "drop";
       mergedText?: string;
@@ -340,6 +342,14 @@ async function runV2Mode({
     const ambientChatIds =
       cfg.group_lobby?.ambient === true && lobbyChatList.length > 0
         ? new Set(lobbyChatList)
+        : undefined;
+    const rawAllowedBots = cfg.group_lobby?.allowed_bot_senders ?? [];
+    const filteredAllowedBots = rawAllowedBots.filter(
+      (id) => id !== selfIds.botOpenId && id !== selfIds.appId,
+    );
+    const ambientAllowedBotSenders =
+      ambientChatIds && filteredAllowedBots.length > 0
+        ? new Set(filteredAllowedBots)
         : undefined;
     const prefilterUrl = cfg.group_lobby?.prefilter_url;
     const prefilterTimeoutMs = cfg.group_lobby?.prefilter_timeout_ms ?? 12_000;
@@ -372,6 +382,7 @@ async function runV2Mode({
     return {
       allowedChatIds,
       ...(ambientChatIds ? { ambientChatIds } : {}),
+      ...(ambientAllowedBotSenders ? { ambientAllowedBotSenders } : {}),
       ...(ambientPrefilter ? { ambientPrefilter } : {}),
     };
   }
@@ -547,7 +558,10 @@ async function runV2Mode({
 
     // Inbound transport — Channel SDK only. In-process WS (robust reconnect,
     // no 1006/3003 self-kill, no subscribe subprocess). Needs raw appId+appSecret.
-    const initialInboundGate = buildChannelInboundGate(bot.id, bot);
+    const initialInboundGate = buildChannelInboundGate(bot.id, bot, {
+      botOpenId: bot.bot_open_id,
+      appId: bot.app_id,
+    });
     const client = new ChannelClient({
       ...initialInboundGate,
       botOpenId: bot.bot_open_id,
@@ -1088,7 +1102,12 @@ async function runV2Mode({
         const slice = await rawRuntimeReloader();
         if (!slice) return null;
         Object.assign(bot, slice);
-        client.updateInboundConfig(buildChannelInboundGate(bot.id, slice));
+        client.updateInboundConfig(
+          buildChannelInboundGate(bot.id, slice, {
+            botOpenId: bot.bot_open_id,
+            appId: bot.app_id,
+          }),
+        );
         housekeepingRef?.setSharedKnowledge(slice.sharedKnowledge);
         const nextTransports = {
           postClient: shouldProvideResponseSurfacePostClient(slice.response_surface_prototype)
@@ -1103,8 +1122,10 @@ async function runV2Mode({
               : undefined,
         };
         handlerRef?.applyRuntimeConfig(slice, nextTransports);
+        const allowedBotCount = slice.group_lobby?.allowed_bot_senders?.length ?? 0;
+        const allowedBotsSuffix = allowedBotCount > 0 ? `, allowedBots=${allowedBotCount}` : "";
         const lobbyDesc = slice.group_lobby
-          ? `lobby=${slice.group_lobby.model ?? slice.model ?? "default"}/${slice.group_lobby.effort ?? slice.effort ?? "default"} (${slice.group_lobby.chats.length} chats, ambient=${slice.group_lobby.ambient})`
+          ? `lobby=${slice.group_lobby.model ?? slice.model ?? "default"}/${slice.group_lobby.effort ?? slice.effort ?? "default"} (${slice.group_lobby.chats.length} chats, ambient=${slice.group_lobby.ambient}${allowedBotsSuffix})`
           : "lobby=off";
         console.log(
           `[larkway] bot "${bot.id}": hot-reloaded runtime config ` +

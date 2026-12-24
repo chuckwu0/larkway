@@ -551,6 +551,16 @@ export const BotConfigSchema = z.object({
       model: z.string().trim().min(1).optional(),
       effort: z.string().trim().min(1).optional(),
       ambient: z.boolean().default(false),
+      /**
+       * Optional allowlist of external bot/app sender IDs (`ou_...` open_id
+       * in this bot's app scope or `cli_...` app_id) whose unmentioned
+       * messages in `group_lobby.chats` may pass into `prefilter_url`
+       * (e.g., an alerting/monitoring bot). This bot's own `bot_open_id` and
+       * `app_id` are always excluded to prevent self-excitation loops.
+       * Note: Feishu also requires `im:message.group_msg.include_bot:read`
+       * on the receiving app to push unmentioned messages from other bots.
+       */
+      allowed_bot_senders: z.array(z.string().min(1)).optional(),
       prefilter_url: z.string().url().optional(),
       prefilter_timeout_ms: z.number().int().min(50).max(20_000).optional(),
     })

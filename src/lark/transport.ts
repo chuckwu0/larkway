@@ -45,6 +45,8 @@ export interface LarkMessageEvent {
   parent_id?: string;
   /** open_id of the sender; some SDK paths may pass the raw sender_id object. */
   sender_id: string | Record<string, unknown>;
+  /** Feishu sender_type when available ('user' | 'bot' | 'app'). */
+  sender_type?: string;
   mentions?: Array<{
     key?: string;
     id: { open_id?: string; union_id?: string; user_id?: string | null };
@@ -151,6 +153,13 @@ export interface LarkClientOptions {
    * may be delivered (all other groups still strictly require `@bot`).
    */
   ambientChatIds?: ReadonlySet<string>;
+  /**
+   * Optional allowlist of external bot/app sender IDs (`ou_...` open_id in this
+   * bot's app scope or `cli_...` app_id) whose unmentioned messages in
+   * `ambientChatIds` may pass into `ambientPrefilter`. This bot's own
+   * `botOpenId` and `appId` are ALWAYS rejected even if listed.
+   */
+  ambientAllowedBotSenders?: ReadonlySet<string>;
   /**
    * Optional prefilter gate for unmentioned ambient messages. Must fail-closed
    * (`drop`) on timeout/error so an outage never causes unprompted group spam.

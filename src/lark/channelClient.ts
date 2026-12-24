@@ -610,20 +610,33 @@ function isExplicitBotMention(
   return false;
 }
 
+function senderIdString(ev: LarkMessageEvent): string {
+  if (typeof ev.sender_id === "string") return ev.sender_id;
+  if (typeof (ev.sender_id as { open_id?: unknown })?.open_id === "string") {
+    return (ev.sender_id as { open_id: string }).open_id;
+  }
+  return "";
+}
+
+function isSelfBotSender(
+  ev: LarkMessageEvent,
+  botOpenId: string,
+  appId?: string,
+): boolean {
+  const senderId = senderIdString(ev);
+  if (!senderId) return false;
+  return senderId === botOpenId || (typeof appId === "string" && appId.length > 0 && senderId === appId);
+}
+
 function isBotOrAppSender(
   msg: ChannelNormalizedMessage,
   ev: LarkMessageEvent,
   botOpenId: string,
 ): boolean {
   const rawSenderType = receiveBodyOf(msg.raw)?.sender?.sender_type;
-  const senderType = (rawSenderType ?? msg.senderType ?? "").toLowerCase();
+  const senderType = (rawSenderType ?? msg.senderType ?? ev.sender_type ?? "").toLowerCase();
   if (senderType === "app" || senderType === "bot") return true;
-  const senderId =
-    typeof ev.sender_id === "string"
-      ? ev.sender_id
-      : typeof (ev.sender_id as { open_id?: unknown })?.open_id === "string"
-        ? ((ev.sender_id as { open_id: string }).open_id)
-        : "";
+  const senderId = senderIdString(ev);
   if (!senderId) return false;
   return senderId === botOpenId || senderId.startsWith("cli_");
 }
@@ -796,6 +809,10 @@ export function channelMsgToLarkEvent(
       ? liveContent(msg, rawContent, messageType)
       : rawContent ?? JSON.stringify({ text: "" });
 
+  const rawSenderType = body?.sender?.sender_type ?? msg.senderType;
+  const sender_type =
+    typeof rawSenderType === "string" && rawSenderType.length > 0 ? rawSenderType : undefined;
+
   return {
     message_id,
     chat_id,
@@ -804,6 +821,7 @@ export function channelMsgToLarkEvent(
     root_id,
     parent_id,
     sender_id: senderOpenId,
+    ...(sender_type ? { sender_type } : {}),
     mentions: (m?.["mentions"] as LarkMessageEvent["mentions"]) ?? undefined,
     content,
     create_time: (m?.["create_time"] as string) ?? String(msg.createTime ?? Date.now()),
@@ -1245,10 +1263,12 @@ export class ChannelClient {
   updateInboundConfig(patch: {
     allowedChatIds: Set<string>;
     ambientChatIds?: Set<string>;
+    ambientAllowedBotSenders?: Set<string>;
     ambientPrefilter?: LarkClientOptions["ambientPrefilter"];
   }): void {
     this.opts.allowedChatIds = patch.allowedChatIds;
     this.opts.ambientChatIds = patch.ambientChatIds;
+    this.opts.ambientAllowedBotSenders = patch.ambientAllowedBotSenders;
     this.opts.ambientPrefilter = patch.ambientPrefilter;
     const hasAmbient = (patch.ambientChatIds?.size ?? 0) > 0;
     const groupAllowlist =
@@ -1415,14 +1435,25 @@ export class ChannelClient {
           if (!liveAmbientChats!.has(ev.chat_id)) {
             return;
           }
-          // Anti-self-excitation: never wake on bot/app messages without explicit @.
-          if (isBotOrAppSender(msg, ev, this.opts.botOpenId)) {
+          // Anti-self-excitation: never wake on own messages; other bot/app
+          // messages require explicit opt-in via `ambientAllowedBotSenders`.
+          if (isSelfBotSender(ev, this.opts.botOpenId, this.opts.appId)) {
             return;
           }
-          // Discreet colleague rule: if the message explicitly @-mentions another
-          // specific human (`ou_...`, not `@all`) without @-mentioning this bot,
-          // drop it at 0ms so human-to-human direct exchanges are never interrupted.
+          const senderIsBot = isBotOrAppSender(msg, ev, this.opts.botOpenId);
+          const allowedBots = this.opts.ambientAllowedBotSenders;
+          const isAllowedExternalBot =
+            senderIsBot && allowedBots !== undefined && allowedBots.has(senderIdString(ev));
+          if (senderIsBot && !isAllowedExternalBot) {
+            return;
+          }
+          // Discreet colleague rule: if a human message explicitly @-mentions
+          // another specific human (`ou_...`, not `@all`) without @-mentioning
+          // this bot, drop it at 0ms so human-to-human direct exchanges are
+          // never interrupted. Allowlisted alerting bots bypass this guard so
+          // alerts that also @ an on-call human still reach the prefilter.
           if (
+            !isAllowedExternalBot &&
             Array.isArray(ev.mentions) &&
             ev.mentions.some(
               (m) =>
