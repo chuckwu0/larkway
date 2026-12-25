@@ -1168,6 +1168,148 @@ describe("ChannelClient — open chat policy", () => {
     vi.doUnmock("@larksuiteoapi/node-sdk");
     vi.resetModules();
   });
+
+  it("bypasses ambientPrefilter for in-thread bare /stop from a human (even in Mode 1 groups) while dropping non-/stop unmentioned thread replies", async () => {
+    const listeners = new Map<string, Array<(payload: unknown) => void>>();
+    const fake = {
+      botIdentity: { openId: "ou_bot", name: "Test Bot" },
+      async connect() {},
+      async disconnect() {},
+      on(evt: string, fn: (payload: unknown) => void) {
+        const list = listeners.get(evt) ?? [];
+        list.push(fn);
+        listeners.set(evt, list);
+      },
+      emit(evt: string, payload: unknown) {
+        for (const fn of listeners.get(evt) ?? []) fn(payload);
+      },
+    };
+    vi.resetModules();
+    vi.doMock("@larksuiteoapi/node-sdk", () => ({ DefaultCache, createLarkChannel: () => fake }));
+
+    const { ChannelClient } = await import("./channelClient.js");
+    const prefilterCalls: string[] = [];
+    const client = new ChannelClient({
+      allowedChatIds: new Set(["oc_mode1", "oc_mode2"]),
+      ambientChatIds: new Set(["oc_mode2"]),
+      ambientPrefilter: async (ev) => {
+        prefilterCalls.push(ev.message_id);
+        return { action: "drop", reason: "should_not_run_for_stop" };
+      },
+      botOpenId: "ou_bot",
+      appId: "cli_x",
+      appSecret: "secret",
+      connectGraceMs: 0,
+      channelStaleMs: 0,
+      openChatDiscoveryMs: 0,
+    });
+
+    const received: string[] = [];
+    const pump = (async () => {
+      for await (const ev of client.events()) received.push(ev.message_id);
+    })();
+    await client.connect();
+
+    // 1) Bare /stop inside an omt_* topic in Mode 2 group -> delivered directly without calling prefilter
+    fake.emit("message", {
+      messageId: "om_stop_m2",
+      chatId: "oc_mode2",
+      chatType: "group",
+      senderId: "ou_human",
+      senderType: "user",
+      mentionedBot: false,
+      content: "/stop",
+      raw: {
+        message: {
+          message_id: "om_stop_m2",
+          chat_id: "oc_mode2",
+          chat_type: "group",
+          root_id: "om_topic_root_1",
+          thread_id: "omt_topic_1",
+          message_type: "text",
+          content: JSON.stringify({ text: "/stop" }),
+        },
+        sender: { sender_type: "user", sender_id: { open_id: "ou_human" } },
+      },
+    });
+    // 2) Bare /stop inside an omt_* topic in Mode 1 group -> also delivered directly (silent when idle)
+    fake.emit("message", {
+      messageId: "om_stop_m1",
+      chatId: "oc_mode1",
+      chatType: "group",
+      senderId: "ou_human",
+      senderType: "user",
+      mentionedBot: false,
+      content: "/stop",
+      raw: {
+        message: {
+          message_id: "om_stop_m1",
+          chat_id: "oc_mode1",
+          chat_type: "group",
+          root_id: "om_topic_root_2",
+          thread_id: "omt_topic_2",
+          message_type: "text",
+          content: JSON.stringify({ text: "/stop" }),
+        },
+        sender: { sender_type: "user", sender_id: { open_id: "ou_human" } },
+      },
+    });
+    // 3) Regular unmentioned human chat inside an omt_* topic -> stays dropped (never dispatched)
+    fake.emit("message", {
+      messageId: "om_chatter_in_thread",
+      chatId: "oc_mode2",
+      chatType: "group",
+      senderId: "ou_human",
+      senderType: "user",
+      mentionedBot: false,
+      content: "等下我再看看",
+      raw: {
+        message: {
+          message_id: "om_chatter_in_thread",
+          chat_id: "oc_mode2",
+          chat_type: "group",
+          root_id: "om_topic_root_1",
+          thread_id: "omt_topic_1",
+          message_type: "text",
+          content: JSON.stringify({ text: "等下我再看看" }),
+        },
+        sender: { sender_type: "user", sender_id: { open_id: "ou_human" } },
+      },
+    });
+    // 4) In-thread /stop explicitly @-ing another human -> dropped (targeted elsewhere)
+    fake.emit("message", {
+      messageId: "om_stop_other_human",
+      chatId: "oc_mode2",
+      chatType: "group",
+      senderId: "ou_human",
+      senderType: "user",
+      mentionedBot: false,
+      content: "@Other /stop",
+      raw: {
+        message: {
+          message_id: "om_stop_other_human",
+          chat_id: "oc_mode2",
+          chat_type: "group",
+          root_id: "om_topic_root_1",
+          thread_id: "omt_topic_1",
+          message_type: "text",
+          content: JSON.stringify({ text: "@_user_1 /stop" }),
+          mentions: [{ key: "@_user_1", id: { open_id: "ou_other_human" }, name: "Other" }],
+        },
+        sender: { sender_type: "user", sender_id: { open_id: "ou_human" } },
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+    await client.close();
+    await pump;
+
+    expect(received).toEqual(["om_stop_m2", "om_stop_m1"]);
+    expect(prefilterCalls).toEqual([]);
+
+    vi.doUnmock("@larksuiteoapi/node-sdk");
+    vi.resetModules();
+  });
 });
 
 describe("ChannelClient — processing reaction ack", () => {
@@ -1289,6 +1431,20 @@ describe("ChannelClient — processing reaction ack", () => {
       { op: "create", messageId: "om_user", emoji: "Typing" },
       { op: "delete", messageId: "om_user", reactionId: "reaction_1" },
     ]);
+  });
+
+  it("is a zero-call no-op for synthetic-* message IDs (topic_dispatch / wake)", async () => {
+    const { calls, fakeChannel } = makeReactionChannel();
+    const client = await connectedClient(fakeChannel);
+
+    await client.addProcessingReaction("synthetic-topic-dispatch-om_1-0");
+    await client.removeProcessingReaction("synthetic-topic-dispatch-om_1-0");
+    await client.addProcessingReaction("synthetic-wake-abc123");
+    await client.removeProcessingReaction("synthetic-wake-abc123");
+    await flush();
+    await client.close();
+
+    expect(calls).toEqual([]);
   });
 
   it("returns before either round trip lands, and a removal made mid-add still removes it", async () => {

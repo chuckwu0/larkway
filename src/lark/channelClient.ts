@@ -45,6 +45,7 @@ import {
   realTopicThreadId,
   type MessageLookupClient,
 } from "./messageLookupClient.js";
+import { isStopCommand } from "./message.js";
 import type { OutboundCardClient } from "./outboundCardClient.js";
 import type { OutboundPostClient } from "./outboundPostClient.js";
 
@@ -1431,16 +1432,55 @@ export class ChannelClient {
             typeof ev.chat_type === "string" && ev.chat_type.length > 0 ? ev.chat_type : undefined,
           );
         } else {
-          // Strict per-chat ambient allowlist: non-upgraded groups stay in Mode 1 (require @bot).
-          if (!liveAmbientChats!.has(ev.chat_id)) {
-            return;
-          }
           // Anti-self-excitation: never wake on own messages; other bot/app
           // messages require explicit opt-in via `ambientAllowedBotSenders`.
           if (isSelfBotSender(ev, this.opts.botOpenId, this.opts.appId)) {
             return;
           }
           const senderIsBot = isBotOrAppSender(msg, ev, this.opts.botOpenId);
+          // Bare in-thread `/stop` escape hatch: allow a human to interrupt a
+          // running topic turn by typing exact `/stop` inside that omt_* thread
+          // without having to remember `@bot /stop`. Out-of-band handler
+          // silently no-ops when this bot has no active turn on that thread.
+          const isInThreadBareStop =
+            !senderIsBot &&
+            realTopicThreadId(ev.thread_id) !== undefined &&
+            isStopCommand(ev) &&
+            !(
+              Array.isArray(ev.mentions) &&
+              ev.mentions.some(
+                (m) =>
+                  typeof m?.id?.open_id === "string" &&
+                  m.id.open_id.startsWith("ou_") &&
+                  m.id.open_id !== this.opts.botOpenId,
+              )
+            );
+          if (isInThreadBareStop) {
+            if (
+              this.opts.allowedChatIds.size > 0 &&
+              !this.opts.allowedChatIds.has(ev.chat_id) &&
+              !liveAmbientChats!.has(ev.chat_id)
+            ) {
+              return;
+            }
+            this.noteSeenChat(
+              ev.chat_id,
+              typeof ev.chat_type === "string" && ev.chat_type.length > 0 ? ev.chat_type : undefined,
+            );
+            if (this.seenMessageIds.has(ev.message_id) || this.inFlightMessageIds.has(ev.message_id)) {
+              return;
+            }
+            this.inFlightMessageIds.add(ev.message_id);
+            this.noteInFlightMeta(ev);
+            this.noteDispatchAttempt(ev.message_id);
+            log(`dispatching (in-thread bare /stop): message_id=${ev.message_id} thread=${ev.thread_id}`);
+            this.queue.push({ ...ev, ws_at: wsAt });
+            return;
+          }
+          // Strict per-chat ambient allowlist: non-upgraded groups stay in Mode 1 (require @bot).
+          if (!liveAmbientChats!.has(ev.chat_id)) {
+            return;
+          }
           const allowedBots = this.opts.ambientAllowedBotSenders;
           const isAllowedExternalBot =
             senderIsBot && allowedBots !== undefined && allowedBots.has(senderIdString(ev));
@@ -2689,6 +2729,7 @@ export class ChannelClient {
    * times the call, which no longer includes it).
    */
   async addProcessingReaction(messageId: string): Promise<void> {
+    if (!messageId || messageId.startsWith("synthetic-")) return;
     if (this.processingReactions.has(messageId)) return;
     const channel = this.channel;
     if (!channel) return;
@@ -2738,6 +2779,7 @@ export class ChannelClient {
    * removed.
    */
   async removeProcessingReaction(messageId: string): Promise<void> {
+    if (!messageId || messageId.startsWith("synthetic-")) return;
     const pending = this.processingReactions.get(messageId);
     if (!pending) return;
     this.processingReactions.delete(messageId);

@@ -1267,17 +1267,42 @@ async function runV2Mode({
         bot.id,
       ),
       log: (line) => console.log(`[schedule] ${line}`),
-      fire: async ({ prompt, note, chatId, source, id, occurrence }) => {
+      fire: async ({ prompt, note, chatId, source, id, occurrence, anchorMessageId, displayText }) => {
+        const validAnchor =
+          typeof anchorMessageId === "string" && /^om_[A-Za-z0-9_-]+$/.test(anchorMessageId)
+            ? anchorMessageId
+            : undefined;
+        if (validAnchor) {
+          // Reuse an already-posted real Feishu message as the wake anchor so
+          // external alert/patrol scripts don't double-post a noisy mirror with
+          // raw internal agent instructions into the group chat.
+          const syntheticWakeId = `synthetic-wake-${safeIdempotencyKey(`schedule:${bot.id}:${id}:${occurrence}`)}`;
+          return client.ingestLocalEvent(
+            {
+              message_id: syntheticWakeId,
+              reply_anchor_message_id: validAnchor,
+              chat_id: chatId,
+              chat_type: "group",
+              larkway_trigger_type: "schedule",
+              sender_id: SCHEDULE_SENDER_ID,
+              content: JSON.stringify({ text: prompt }),
+              create_time: String(Date.now()),
+            },
+            "schedule",
+          );
+        }
         // (a) MIRROR first — if this fails, the wake did not happen (same
         // invariant as localHandoff.ts). Idempotency key is stable per
         // occurrence so a retried one-shot whose first post actually landed
-        // doesn't double-post.
+        // doesn't double-post. When `displayText` is set, humans see only that
+        // concise summary while the agent still receives full `prompt` below.
         let mirrorId: string;
         try {
           const header = `⏰ ${note ?? "定时唤醒"} · ${source === "cron" ? "周期" : "一次性"}闹钟`;
+          const mirrorBody = displayText ? `${header}\n${displayText}` : `${header}\n${prompt}`;
           const sent = await client.outboundPostClient().createPost(
             chatId,
-            buildPostContent({ text: `${header}\n${prompt}` }),
+            buildPostContent({ text: mirrorBody }),
             // Hashed: Feishu's uuid field rejects long/odd-charset keys with
             // 99992402 (see safeIdempotencyKey) — raw cron keys contain
             // spaces/asterisks and overflow the cap.

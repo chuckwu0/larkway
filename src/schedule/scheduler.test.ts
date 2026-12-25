@@ -272,6 +272,38 @@ describe("BotScheduler one-shot wakes", () => {
     expect(fired).toHaveLength(0);
     expect(await readdir(wakesDir)).toEqual([]);
   });
+
+  it("forwards optional anchor_message_id and display_text from one-shot wakes into FireRequest", async () => {
+    const wakesDir = path.join(botDir, "wakes");
+    await mkdir(wakesDir, { recursive: true });
+    await writeFile(
+      path.join(wakesDir, "wake-anchored.json"),
+      JSON.stringify({
+        at: "2026-07-17T00:00:00Z",
+        chat_id: "oc_sec",
+        prompt: "Long internal agent instructions that must stay hidden from humans",
+        anchor_message_id: "om_alert_msg_1",
+        display_text: "巡检异常自动复核",
+        note: "巡检唤醒",
+      }),
+      "utf8",
+    );
+    const { scheduler, fired } = makeScheduler({
+      defaultChatId: "oc_default",
+      now: () => new Date("2026-07-17T00:01:00Z"),
+    });
+    await tickOnce(scheduler);
+    expect(fired).toHaveLength(1);
+    expect(fired[0]).toMatchObject({
+      source: "oneshot",
+      chatId: "oc_sec",
+      prompt: "Long internal agent instructions that must stay hidden from humans",
+      anchorMessageId: "om_alert_msg_1",
+      displayText: "巡检异常自动复核",
+      note: "巡检唤醒",
+    });
+    expect(await readdir(wakesDir)).toEqual([]);
+  });
 });
 
 describe("BotScheduler config hot-reload", () => {

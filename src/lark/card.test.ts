@@ -948,3 +948,38 @@ describe("CardRenderer.start() — transient create retry (Fix 2)", () => {
     }
   });
 });
+
+describe("sanitizeOperatorMarkdown — local file:// paths & malformed bold cleanup", () => {
+  it("converts markdown file:// links and bare local file:// paths into clean inline code while preserving https links", async () => {
+    const { sanitizeOperatorMarkdown } = await import("./card.js");
+    const input = [
+      "已检查 [handler.ts](file:///Users/dev/repo/src/handler.ts#L42-L88) 与 [patrol.py](file:///home/ops/patrol.py).",
+      "脚本位于 file:///Users/dev/repo/scripts/check.py，文档见 [规范](https://example.com/spec)。",
+    ].join("\n");
+    const out = sanitizeOperatorMarkdown(input);
+    expect(out).toBe(
+      "已检查 `handler.ts` 与 `patrol.py`.\n" +
+        "脚本位于 `check.py`，文档见 [规范](https://example.com/spec)。",
+    );
+    expect(out).not.toContain("file:///");
+  });
+
+  it("normalizes quadruple asterisks and bold-wrapped inline code while leaving fenced code blocks untouched", async () => {
+    const { sanitizeOperatorMarkdown } = await import("./card.js");
+    const input = [
+      "****重要结论****：请改 **`config.yaml`** 里的阈值。",
+      "```bash",
+      "cat file:///Users/dev/raw.log && echo '****keep****'",
+      "```",
+    ].join("\n");
+    const out = sanitizeOperatorMarkdown(input);
+    expect(out).toBe(
+      [
+        "**重要结论**：请改 `config.yaml` 里的阈值。",
+        "```bash",
+        "cat file:///Users/dev/raw.log && echo '****keep****'",
+        "```",
+      ].join("\n"),
+    );
+  });
+});

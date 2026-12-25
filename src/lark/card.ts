@@ -262,7 +262,7 @@ function buildContentBlockElements(
   }
   for (const block of blocks) {
     if (block.type === "markdown") {
-      const clean = stripLeakedToolMarkup(block.content);
+      const clean = sanitizeOperatorMarkdown(stripLeakedToolMarkup(block.content));
       if (clean) pushMarkdownElements(elements, clean, reservedTail);
       continue;
     }
@@ -284,6 +284,57 @@ function buildContentBlockElements(
  * content — so we sanitize it for operator-facing display. Conservative: only
  * removes the tool-call XML tags/blocks, never arbitrary prose.
  */
+/**
+ * Sanitize operator-facing markdown before rendering into Feishu cards or
+ * posts:
+ *   1. Strip local host `file:///` links pointing into machine-local paths
+ *      (`/Users/...`, `/home/...`, `/private/...`, `/var/...`, `/tmp/...`) —
+ *      Feishu cannot open host filesystem URIs, so `[name](file:///...)`
+ *      degrades cleanly to inline code `` `name` `` (never touching fenced
+ *      code blocks or `http(s)://` URLs).
+ *   2. Collapse doubled bold markers (`****text****` -> `**text**`) and unwrap
+ *      `**\`code\`**` -> `` `code` ``, which Feishu Card 2.0 markdown often
+ *      renders as broken literal `**` next to CJK punctuation.
+ */
+export function sanitizeOperatorMarkdown(text: string): string {
+  if (!text) return text;
+  const parts = text.split(/(```[\s\S]*?```)/g);
+  return parts
+    .map((segment, idx) => {
+      // Odd indices are fenced code blocks — leave verbatim.
+      if (idx % 2 === 1) return segment;
+      let out = segment;
+      // 1a. Markdown links to host-local file:/// paths -> inline code label
+      out = out.replace(
+        /\[([^\]]+)\]\(file:\/\/\/(?:Users|home|private|var|tmp)\/[^\s)]+\)/g,
+        (_m, label: string) => {
+          const trimmed = label.trim();
+          if (trimmed.startsWith("`") && trimmed.endsWith("`")) return trimmed;
+          return `\`${trimmed}\``;
+        },
+      );
+      // 1b. Bare (or backtick-wrapped) host-local file:/// URIs -> inline code basename
+      out = out.replace(
+        /`?file:\/\/\/(?:Users|home|private|var|tmp)\/[A-Za-z0-9._~:/?#@!$&*+,;=%-]+`?/g,
+        (match: string) => {
+          const wrapped = match.startsWith("`") && match.endsWith("`");
+          const rawUri = wrapped ? match.slice(1, -1) : match;
+          const trailingPunct = wrapped ? "" : (rawUri.match(/[.,;:!?]+$/)?.[0] ?? "");
+          const uri = trailingPunct ? rawUri.slice(0, -trailingPunct.length) : rawUri;
+          const noHash = uri.split("#")[0] ?? uri;
+          const base = noHash.split("/").filter(Boolean).pop() ?? "file";
+          return `\`${base}\`${trailingPunct}`;
+        },
+      );
+      // 2a. Doubled bold markers: ****foo**** -> **foo**
+      out = out.replace(/\*{4}([^*\n]+?)\*{4}/g, "**$1**");
+      // 2b. Bold tightly wrapping a single inline code span: **`foo`** -> `foo`
+      out = out.replace(/\*\*(`[^`\n]+`)\*\*/g, "$1");
+      return out;
+    })
+    .join("");
+}
+
 function stripLeakedToolMarkup(text: string): string {
   return text
     // complete blocks (multiline)
@@ -425,7 +476,9 @@ function buildCardJson(opts: {
   // `<invoke …>` / `<parameter …>` XML when the model mis-emits a tool call as
   // text. May reduce to empty (whole body was leaked markup) → fall through.
   const mentionPrefix = atMentionMarkdown(opts.mentionOpenId);
-  const cleanBody = opts.bodyText ? stripLeakedToolMarkup(opts.bodyText) : "";
+  const cleanBody = opts.bodyText
+    ? sanitizeOperatorMarkdown(stripLeakedToolMarkup(opts.bodyText))
+    : "";
   const bodyWithMention = [mentionPrefix, cleanBody].filter(Boolean).join("\n\n");
   if (hasContentBlocks) {
     elements.push(

@@ -96,11 +96,35 @@ const ContentBlocksSchema = z
   });
 
 export const StateFileSchema = z.object({
-  // Thin channel: the bridge only validates `status`. Any other key the bot
-  // writes (incl. a legacy `stage`) is a business field — z.object STRIPS
-  // unknown keys, so a bad/extra field never discards the status the bridge
-  // needs.
-  status: z.enum(["in_progress", "ready", "failed"]),
+  // Thin channel: the bridge only validates `status`. Normalize common agent
+  // status synonyms ("done"/"completed"/"idle"/"waiting_human" -> "ready",
+  // "running"/"working" -> "in_progress", "error"/"fail" -> "failed") so minor
+  // vocabulary drift never discards the entire state.json (topic_dispatches /
+  // choices / content_blocks). Unrecognized values still fail validation.
+  status: z.preprocess((v) => {
+    if (typeof v !== "string") return v;
+    const norm = v.trim().toLowerCase();
+    if (norm === "in_progress" || norm === "running" || norm === "working") {
+      return "in_progress";
+    }
+    if (
+      norm === "ready" ||
+      norm === "done" ||
+      norm === "completed" ||
+      norm === "complete" ||
+      norm === "idle" ||
+      norm === "waiting_human" ||
+      norm === "waiting" ||
+      norm === "ok" ||
+      norm === "success"
+    ) {
+      return "ready";
+    }
+    if (norm === "failed" || norm === "fail" || norm === "error") {
+      return "failed";
+    }
+    return v;
+  }, z.enum(["in_progress", "ready", "failed"])),
   // Invalid optional presentation data cannot discard a valid final result.
   card_progress: z.preprocess((value) => {
     const parsed = CardProgressSchema.safeParse(value);

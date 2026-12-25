@@ -559,4 +559,15 @@ describe("isMainChatQuoteReply & main-chat quote-reply session keying", () => {
     const ev = { ...base, chat_type: "p2p", parent_id: "om_quoted", root_id: "om_quoted", thread_id: "om_quoted" };
     expect(deriveSessionKey(ev, { p2pStickySession: true })).toBe("om_quote");
   });
+
+  it("uses reply_anchor_message_id for anchored synthetic wakes in non-lobby groups while routing lobby groups to lobby-<chat_id>", () => {
+    const anchoredWake = {
+      ...base,
+      message_id: "synthetic-wake-abc123",
+      reply_anchor_message_id: "om_alert_root",
+      larkway_trigger_type: "schedule",
+    };
+    expect(deriveSessionKey(anchoredWake)).toBe("om_alert_root");
+    expect(deriveSessionKey(anchoredWake, { groupLobbyChats: ["oc_group1"] })).toBe("lobby-oc_group1");
+  });
 });

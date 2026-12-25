@@ -1280,4 +1280,273 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
     );
     expect(postReplies.some((p) => p.includes("medium") && p.includes("gemini-4-neon"))).toBe(true);
   });
+
+  it("commits the main-chat lobby card BEFORE dispatching a same-anchor topic so Feishu never folds the lobby card into the thread", async () => {
+    const runnerKey = `test-lobby-card-order-${Date.now()}`;
+    const workspacePath = join(rootDir, "ws_order");
+    const sessionsDir = join(workspacePath, "sessions");
+    const reposDir = join(workspacePath, "repos");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+
+    let queueRef: AsyncQueue<LarkMessageEvent> | undefined;
+    registerRunner(runnerKey, () => ({
+      run(opts: RunOptions) {
+        const isLobby = opts.threadId === "lobby-oc_order";
+        const sid = isLobby ? "sess_lobby_order" : "sess_worker_order";
+        const events = (async function* (): AsyncGenerator<AgentStreamEvent> {
+          yield { type: "system_init", sessionId: sid, raw: {} };
+          if (isLobby) {
+            const stateDir = join(sessionsDir, "lobby-oc_order", ".larkway");
+            await mkdir(stateDir, { recursive: true });
+            await writeFile(
+              join(stateDir, "state.json"),
+              JSON.stringify({
+                status: "ready",
+                topic_dispatches: [
+                  {
+                    anchor_message_id: "om_trigger_unmentioned",
+                    prompt: "Inspect latency spikes on /api/search",
+                  },
+                ],
+                updated_at: new Date().toISOString(),
+              }),
+              "utf8",
+            );
+            yield {
+              type: "answer_snapshot",
+              text: "收到，已开专项话题排查 [handler.ts](file:///Users/dev/repo/src/handler.ts)。",
+              raw: {},
+            };
+          } else {
+            yield {
+              type: "answer_snapshot",
+              text: "Worker started analyzing /api/search.",
+              raw: {},
+            };
+            setTimeout(() => queueRef?.close(), 30);
+          }
+          yield { type: "result", stopReason: "SUCCESS", raw: {} };
+        })();
+        return {
+          events,
+          done: Promise.resolve({ exitCode: 0, interrupted: false, sessionId: sid }),
+          kill: () => {},
+        };
+      },
+    }));
+
+    // Unmentioned ambient message (deferLobbySurface=true) -> previously waited until
+    // AFTER worker started its replyInThread=true card, causing Feishu to fold the
+    // lobby card inside the thread.
+    const ev: LarkMessageEvent = {
+      message_id: "om_trigger_unmentioned",
+      chat_id: "oc_order",
+      chat_type: "group",
+      sender_id: "ou_alice",
+      content: JSON.stringify({ text: "帮我排查一下 /api/search 慢查询" }),
+      create_time: String(Date.now()),
+    };
+    const { client, queue } = makeQueueClient([ev]);
+    queueRef = queue;
+    const { cardRenderer, starts, finalized } = makeTrackingCards();
+    const store = await SessionStore.load(join(rootDir, "sessions_order.json"));
+
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      sessionStore: store,
+      messageLookup: {
+        get: async (id) => ({
+          messageId: id,
+          chatId: "oc_order",
+          threadId: starts.some((s) => s.replyInThread) ? "omt_resolved_999" : undefined,
+          text: "",
+        }),
+      },
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: join(rootDir, "wt_order"),
+        agentWorkspacePath: workspacePath,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3100,
+        readOnly: false,
+      },
+      botConfig: {
+        id: "team-agent",
+        name: "TeamAgent",
+        bot_open_id: "ou_bot",
+        backend: "antigravity",
+        runnerKey,
+        runtime: "agent_workspace",
+        model: "gemini-4-neon",
+        effort: "high",
+        max_concurrent_turns: 4,
+        group_lobby: {
+          chats: ["oc_order"],
+          model: "gemini-4-neon",
+          effort: "medium",
+          ambient: true,
+        },
+      },
+    });
+
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+
+    // Strict ordering invariant: Lobby card (replyInThread=false) MUST be created
+    // BEFORE Worker card (replyInThread=true) on the same anchor message!
+    expect(starts).toHaveLength(2);
+    expect(starts[0]).toEqual({
+      anchorId: "om_trigger_unmentioned",
+      replyInThread: false,
+      threadId: "lobby-oc_order",
+    });
+    expect(starts[1]).toEqual({
+      anchorId: "om_trigger_unmentioned",
+      replyInThread: true,
+      threadId: "om_trigger_unmentioned",
+    });
+    // Lobby card finalization must sanitize local file:// paths AND include the resolved topic link.
+    const lobbyFinal = finalized.find((f) => f.finalText.includes("收到，已开专项话题排查"));
+    expect(lobbyFinal).toBeDefined();
+    expect(lobbyFinal!.finalText).toContain("`handler.ts`");
+    expect(lobbyFinal!.finalText).not.toContain("file:///");
+    expect(lobbyFinal!.finalText).toContain("omt_resolved_999");
+  });
+
+  it("in-thread /stop stops only that topic and never kills a concurrent main-chat lobby turn", async () => {
+    const runnerKey = `test-stop-isolation-${Date.now()}`;
+    const workspacePath = join(rootDir, "ws_stop");
+    const sessionsDir = join(workspacePath, "sessions");
+    const reposDir = join(workspacePath, "repos");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+
+    let lobbyKilled = false;
+    let topicKilled = false;
+    let releaseLobby: (() => void) | undefined;
+    let releaseTopic: (() => void) | undefined;
+    let bothRunningResolve: (() => void) | undefined;
+    let startedCount = 0;
+    const bothRunning = new Promise<void>((r) => {
+      bothRunningResolve = r;
+    });
+
+    registerRunner(runnerKey, () => ({
+      run(opts: RunOptions) {
+        const isLobby = opts.threadId === "lobby-oc_iso";
+        startedCount++;
+        if (startedCount === 2) bothRunningResolve?.();
+        const events = (async function* (): AsyncGenerator<AgentStreamEvent> {
+          yield { type: "system_init", sessionId: `sid-${opts.threadId}`, raw: {} };
+          await new Promise<void>((resolve) => {
+            if (isLobby) releaseLobby = resolve;
+            else releaseTopic = resolve;
+          });
+          yield { type: "answer_snapshot", text: isLobby ? "lobby done" : "topic done", raw: {} };
+          yield { type: "result", stopReason: "SUCCESS", raw: {} };
+        })();
+        return {
+          events,
+          done: Promise.resolve({ exitCode: 0, interrupted: false, sessionId: `sid-${opts.threadId}` }),
+          kill: () => {
+            if (isLobby) {
+              lobbyKilled = true;
+              releaseLobby?.();
+            } else {
+              topicKilled = true;
+              releaseTopic?.();
+            }
+          },
+        };
+      },
+    }));
+
+    const { client, queue } = makeQueueClient([
+      {
+        message_id: "om_lobby_active",
+        chat_id: "oc_iso",
+        chat_type: "group",
+        sender_id: "ou_alice",
+        content: JSON.stringify({ text: "@TeamAgent summarize morning updates" }),
+        mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "TeamAgent" }],
+        create_time: String(Date.now()),
+      },
+      {
+        message_id: "om_topic_active",
+        root_id: "om_topic_root_iso",
+        thread_id: "omt_iso_1",
+        chat_id: "oc_iso",
+        chat_type: "group",
+        sender_id: "ou_bob",
+        content: JSON.stringify({ text: "@TeamAgent run heavy migration" }),
+        mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "TeamAgent" }],
+        create_time: String(Date.now() + 1),
+      },
+    ]);
+    const { cardRenderer } = makeTrackingCards();
+    const store = await SessionStore.load(join(rootDir, "sessions_iso.json"));
+
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      sessionStore: store,
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: join(rootDir, "wt_iso"),
+        agentWorkspacePath: workspacePath,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3100,
+        readOnly: false,
+      },
+      botConfig: {
+        id: "team-agent",
+        name: "TeamAgent",
+        bot_open_id: "ou_bot",
+        backend: "antigravity",
+        runnerKey,
+        runtime: "agent_workspace",
+        model: "gemini-4-neon",
+        effort: "high",
+        max_concurrent_turns: 4,
+        group_lobby: {
+          chats: ["oc_iso"],
+          model: "gemini-4-neon",
+          effort: "medium",
+          ambient: true,
+        },
+      },
+    });
+
+    const runPromise = handler.run();
+    await bothRunning;
+
+    // Send bare /stop inside omt_iso_1 -> MUST kill only the topic turn, NEVER lobby-oc_iso!
+    queue.push({
+      message_id: "om_stop_in_topic",
+      root_id: "om_topic_root_iso",
+      thread_id: "omt_iso_1",
+      chat_id: "oc_iso",
+      chat_type: "group",
+      sender_id: "ou_bob",
+      content: JSON.stringify({ text: "/stop" }),
+      create_time: String(Date.now() + 10),
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    expect(topicKilled).toBe(true);
+    expect(lobbyKilled).toBe(false);
+
+    releaseLobby?.();
+    queue.close();
+    await runPromise;
+    await handler.whenAllTurnsSettled();
+  });
 });

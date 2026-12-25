@@ -485,7 +485,7 @@ export function isMainChatQuoteReply(
 export function deriveSessionKey(
   event: Pick<
     LarkMessageEvent,
-    "message_id" | "root_id" | "parent_id" | "thread_id" | "chat_id" | "chat_type"
+    "message_id" | "root_id" | "parent_id" | "thread_id" | "chat_id" | "chat_type" | "reply_anchor_message_id"
   > & { larkway_trigger_type?: unknown },
   opts?: SessionKeyOptions,
 ): string {
@@ -520,6 +520,9 @@ export function deriveSessionKey(
     event.larkway_trigger_type !== "topic_dispatch"
   ) {
     return `lobby-${event.chat_id}`;
+  }
+  if (typeof event.reply_anchor_message_id === "string" && event.reply_anchor_message_id) {
+    return event.reply_anchor_message_id;
   }
   return event.message_id;
 }

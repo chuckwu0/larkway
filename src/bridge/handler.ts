@@ -22,7 +22,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { InboundClient } from "../lark/transport.js";
 import { larkEpochMs } from "../lark/transport.js";
-import type { CardRenderer } from "../lark/card.js";
+import { sanitizeOperatorMarkdown, type CardRenderer } from "../lark/card.js";
 import type { SessionStore } from "../claude/sessionStore.js";
 import {
   deriveSessionKey,
@@ -1285,6 +1285,7 @@ export class BridgeHandler {
     }
     if (
       event.chat_type !== "p2p" &&
+      realTopicThreadId(event.thread_id) === undefined &&
       typeof event.chat_id === "string" &&
       event.chat_id.length > 0 &&
       this.deps.botConfig?.group_lobby?.chats?.includes(event.chat_id)
@@ -4960,8 +4961,9 @@ export class BridgeHandler {
                 : (success && (backend === "pi" || backend === "antigravity") ? trustedAnswerText.trim() : "") ||
                   (reportedState?.last_message ??
                     (fallbackAnswer ? fallbackAnswer : taskCardProgress?.hasProgress ? taskCardProgress.latestText : noOutputFallback));
-          const sanitizedCardBody =
+          const rawSanitizedCardBody =
             backend === "antigravity" ? sanitizeAntigravityControlMarkers(cardBody) : cardBody;
+          const sanitizedCardBody = sanitizeOperatorMarkdown(rawSanitizedCardBody);
 
           // 批F (F2): persist this turn's user-facing answer into the session
           // transcript concurrently with card delivery (joined before handleOne
@@ -5037,13 +5039,27 @@ export class BridgeHandler {
           let effectiveSanitizedBody = sanitizedCardBody;
           const dispatchedTopicLinkLines: string[] = [];
           if (hasTopicDispatches && declaredTopicDispatches && this.deps.client.enqueueSyntheticEvent) {
+            const matchesTriggerAnchor = (anchorId: string): boolean =>
+              anchorId === replyAnchorId || anchorId === messageId;
             if (isSilentLobbyAnswerText(effectiveSanitizedBody)) {
-              const allNewOnThisMessage = declaredTopicDispatches.every(
-                (d) => d.anchor_message_id === messageId,
+              const allNewOnThisMessage = declaredTopicDispatches.every((d) =>
+                matchesTriggerAnchor(d.anchor_message_id),
               );
               effectiveSanitizedBody = allNewOnThisMessage
                 ? "好，已开启专项话题跟进处理。"
                 : "好，已并入专项话题继续跟进。";
+            }
+            const dispatchesNewThreadOnTrigger = declaredTopicDispatches.some((d) =>
+              matchesTriggerAnchor(d.anchor_message_id),
+            );
+            if (deferLobbySurface && dispatchesNewThreadOnTrigger && !cardKitProgress && !card) {
+              // Commit the lobby's main-chat reply card BEFORE enqueueing any
+              // topic_dispatch anchored on this message. Once a worker replies
+              // with reply_in_thread=true on the same anchor, Feishu forcibly
+              // folds any later reply(anchor, replyInThread=false) inside that
+              // thread. Finalization below patches the resolved deep link onto
+              // this exact main-chat card.
+              await commitLobbySurface();
             }
             const linkWaitBudgetMs =
               this.deps.messageLookup && (this.deps.botConfig?.max_concurrent_turns ?? 5) > 1
@@ -5103,10 +5119,9 @@ export class BridgeHandler {
               }
               const finalLink = dispatchTopicLink ?? fallbackMessageLink;
               if (finalLink && !effectiveSanitizedBody.includes(finalLink)) {
-                const linkLabel =
-                  dispatch.anchor_message_id === messageId
-                    ? "点击进入专项话题查看实时进展"
-                    : "点击直达跟进话题";
+                const linkLabel = matchesTriggerAnchor(dispatch.anchor_message_id)
+                  ? "点击进入专项话题查看实时进展"
+                  : "点击直达跟进话题";
                 dispatchedTopicLinkLines.push(`👉 [${linkLabel}](${finalLink})`);
               }
             }
@@ -5135,7 +5150,9 @@ export class BridgeHandler {
           // markdown block instead (skipped only at the schema's 12-block
           // cap — rare, and the metric below reflects computed-not-shown by
           // design, documented in knowledge-base.md).
-          const declaredContentBlocks = reportedState?.content_blocks;
+          const declaredContentBlocks = reportedState?.content_blocks?.map((b) =>
+            b.type === "markdown" ? { ...b, content: sanitizeOperatorMarkdown(b.content) } : b,
+          );
           const contentBlocksWithTail =
             declaredContentBlocks &&
             declaredContentBlocks.length > 0 &&

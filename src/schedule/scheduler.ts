@@ -75,6 +75,19 @@ export interface OneShotWake {
   prompt: string;
   note?: string;
   chat_id?: string;
+  /**
+   * Optional real Feishu message id (`om_...`) already posted in `chat_id` to
+   * reuse as the wake anchor. When set, the scheduler skips posting a separate
+   * `⏰ ...` mirror message into the chat and dispatches the prompt locally
+   * anchored on `anchor_message_id` (zero duplicate alarm spam).
+   */
+  anchor_message_id?: string;
+  /**
+   * Optional concise human-readable text shown in the `⏰ ...` mirror post
+   * instead of dumping the full internal `prompt` into the group chat. The
+   * woken agent still receives the full `prompt`.
+   */
+  display_text?: string;
   /** Minutes after `at` beyond which a missed wake is dropped instead of fired. */
   expire_after?: number;
   created_at?: string;
@@ -95,6 +108,10 @@ export interface FireRequest {
    * first mirror actually landed doesn't double-post.
    */
   occurrence: string;
+  /** Existing Feishu message id (`om_...`) to reuse as wake anchor without posting a duplicate mirror. */
+  anchorMessageId?: string;
+  /** Concise human-facing text to show in the mirror post instead of the raw prompt. */
+  displayText?: string;
 }
 
 export interface BotSchedulerDeps {
@@ -437,6 +454,14 @@ export class BotScheduler {
         await unlink(full).catch(() => undefined);
         continue;
       }
+      const anchorMessageId =
+        typeof wake.anchor_message_id === "string" && wake.anchor_message_id.trim()
+          ? wake.anchor_message_id.trim()
+          : undefined;
+      const displayText =
+        typeof wake.display_text === "string" && wake.display_text.trim()
+          ? wake.display_text.trim()
+          : undefined;
       const ok = await this.#deps.fire({
         prompt: wake.prompt,
         note: wake.note,
@@ -444,6 +469,8 @@ export class BotScheduler {
         source: "oneshot",
         id: file,
         occurrence: wake.at,
+        ...(anchorMessageId ? { anchorMessageId } : {}),
+        ...(displayText ? { displayText } : {}),
       });
       if (ok) {
         await unlink(full).catch(() => undefined);
