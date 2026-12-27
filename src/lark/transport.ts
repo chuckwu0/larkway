@@ -148,8 +148,9 @@ export interface ActiveThreadInfo {
 }
 
 export interface AmbientPrefilterResult {
-  action: "deliver" | "drop";
+  action: "deliver" | "absorb" | "drop";
   mergedText?: string;
+  reason?: string;
 }
 
 export interface LarkClientOptions {
@@ -177,6 +178,17 @@ export interface LarkClientOptions {
    * `ambientPrefilter` (lets the sidecar cancel its debounce burst immediately).
    */
   onAmbientSuperseded?: (info: { chatId: string; senderId: string; messageId: string }) => void;
+  /**
+   * Optional zero-LLM hook invoked when `ambientPrefilter` returns
+   * `action: "absorb"`: persists durable group context into the lobby's
+   * `context-inbox.md` and optionally adds a subtle reaction without waking
+   * the main model or posting a reply card.
+   */
+  onAmbientAbsorbed?: (info: {
+    event: LarkMessageEvent;
+    text: string;
+    reason?: string;
+  }) => Promise<void> | void;
   botOpenId: string;
   /** Defaults to 'lark-cli' */
   larkCliPath?: string;

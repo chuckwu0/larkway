@@ -1301,12 +1301,14 @@ export class ChannelClient {
     ambientAllowedBotSenders?: Set<string>;
     ambientPrefilter?: LarkClientOptions["ambientPrefilter"];
     onAmbientSuperseded?: LarkClientOptions["onAmbientSuperseded"];
+    onAmbientAbsorbed?: LarkClientOptions["onAmbientAbsorbed"];
   }): void {
     this.opts.allowedChatIds = patch.allowedChatIds;
     this.opts.ambientChatIds = patch.ambientChatIds;
     this.opts.ambientAllowedBotSenders = patch.ambientAllowedBotSenders;
     this.opts.ambientPrefilter = patch.ambientPrefilter;
     this.opts.onAmbientSuperseded = patch.onAmbientSuperseded;
+    this.opts.onAmbientAbsorbed = patch.onAmbientAbsorbed;
     const hasAmbient = (patch.ambientChatIds?.size ?? 0) > 0;
     const groupAllowlist =
       patch.allowedChatIds.size > 0
@@ -1652,6 +1654,40 @@ export class ChannelClient {
                 if (pendingEntry?.superseded) {
                   this.seenMessageIds.add(ev.message_id);
                   log(`dropped ambient message_id=${ev.message_id} (superseded by explicit @)`);
+                  return;
+                }
+                if (decision.action === "absorb") {
+                  if (this.seenMessageIds.has(ev.message_id) || this.inFlightMessageIds.has(ev.message_id)) {
+                    return;
+                  }
+                  this.seenMessageIds.add(ev.message_id);
+                  const absorbedText =
+                    typeof decision.mergedText === "string" && decision.mergedText.trim().length > 0
+                      ? decision.mergedText.trim()
+                      : extractText(ev).trim() || ambientText;
+                  if (senderKey) {
+                    this.recentAmbientBySender.set(senderKey, {
+                      messageId: ev.message_id,
+                      text: absorbedText,
+                      arrivedAt: Date.now(),
+                      dispatched: false,
+                    });
+                  }
+                  log(`absorbing (ambient-prefilter): message_id=${ev.message_id} chat=${ev.chat_id}`);
+                  if (absorbedText && this.opts.onAmbientAbsorbed) {
+                    void Promise.resolve(
+                      this.opts.onAmbientAbsorbed({
+                        event: ev,
+                        text: absorbedText,
+                        reason: decision.reason,
+                      }),
+                    ).catch((err: unknown) => {
+                      log(
+                        `onAmbientAbsorbed failed message_id=${ev.message_id}: ` +
+                          `${err instanceof Error ? err.message : String(err)}`,
+                      );
+                    });
+                  }
                   return;
                 }
                 if (decision.action !== "deliver") {

@@ -59,6 +59,12 @@ import { discoverWorkspaceRepoDirs } from "../agent/workspaceRepos.js";
 import type { FreshStartReason } from "../claude/sessionStore.js";
 import { resolveKnowledgeDir, resolveBotLarkCliDir, resolveAgentWorkspacePath, resolveAgentHomeSessionsDir } from "../config/paths.js";
 import {
+  readContextInboxEntries,
+  readLobbyCharterExcerpt,
+  resolveLobbyContextInboxPath,
+  resolveLobbySummaryPath,
+} from "./contextInbox.js";
+import {
   commitKnowledgeIfDirty,
   ensureKnowledgeRepo,
   knowledgeMapSummary,
@@ -701,6 +707,13 @@ export class BridgeHandler {
    * Avoids re-injecting the unchanged candidate list on every delta turn.
    */
   private readonly taskCandidatesSent = new Map<string, string>();
+  /**
+   * Per-session fingerprint of the last `<group-context-inbox>` snapshot
+   * delivered on a successful turn so live sticky lobby sessions do not repeat
+   * identical undigested notes on every delta turn while still re-injecting on
+   * fresh/reseed turns or whenever new absorbed context arrives.
+   */
+  private readonly contextInboxSent = new Map<string, string>();
   /**
    * Managed agent workspaces already scaffolded in this process, keyed by
    * workspace path → { dirIno, agentsMdIno }. Validated cheaply with two stats
@@ -3524,6 +3537,46 @@ export class BridgeHandler {
           ((currentExisting?.turnCount ?? 0) % 15 === 0 ||
             (await isSummaryFileStillPlaceholder(worktreePath)));
 
+        const isLobbyConfiguredChat = Boolean(
+          this.deps.botConfig?.group_lobby?.chats?.includes(parsed.chatId),
+        );
+        let groupContextInbox:
+          | { path: string; summaryPath: string; content: string }
+          | undefined;
+        let groupContextInboxFingerprint = "";
+        let groupCharterExcerpt: { path: string; content: string } | undefined;
+        if (isAgentWorkspace && isLobbyConfiguredChat) {
+          const sessionsDir = path.dirname(worktreePath);
+          const inboxPath = resolveLobbyContextInboxPath(sessionsDir, parsed.chatId);
+          const lobbySummaryPath = resolveLobbySummaryPath(sessionsDir, parsed.chatId);
+          if (isLobbySession && rendersFullPrompt) {
+            this.contextInboxSent.delete(threadId);
+          }
+          const inboxData = await readContextInboxEntries(inboxPath);
+          groupContextInboxFingerprint = inboxData.fingerprint;
+          if (
+            inboxData.entries.length > 0 &&
+            (isLobbySession
+              ? rendersFullPrompt || this.contextInboxSent.get(threadId) !== inboxData.fingerprint
+              : rendersFullPrompt)
+          ) {
+            groupContextInbox = {
+              path: inboxPath,
+              summaryPath: lobbySummaryPath,
+              content: inboxData.renderedText,
+            };
+          }
+          if (!isLobbySession && rendersFullPrompt) {
+            const charterContent = await readLobbyCharterExcerpt(lobbySummaryPath);
+            if (charterContent) {
+              groupCharterExcerpt = {
+                path: lobbySummaryPath,
+                content: charterContent,
+              };
+            }
+          }
+        }
+
         const promptRenderStartedAt = Date.now();
         const renderedPrompt = await renderPrompt({
           parsed,
@@ -3538,6 +3591,8 @@ export class BridgeHandler {
           stickySessionKey: stickySession ? threadId : undefined,
           explicitlyMentionedBot,
           lobbySummaryNudge,
+          ...(groupContextInbox ? { groupContextInbox } : {}),
+          ...(groupCharterExcerpt ? { groupCharterExcerpt } : {}),
           queuedFollowups,
           conventions: {
             worktreePath,
@@ -4752,6 +4807,13 @@ export class BridgeHandler {
               this.taskCandidatesSent.set(threadId, taskCandidatesKey);
             } else if (taskHandleClaimed) {
               this.taskCandidatesSent.delete(threadId);
+            }
+            if (isLobbySession && isLobbyConfiguredChat) {
+              if (groupContextInbox && groupContextInboxFingerprint) {
+                this.contextInboxSent.set(threadId, groupContextInboxFingerprint);
+              } else if (!groupContextInboxFingerprint) {
+                this.contextInboxSent.delete(threadId);
+              }
             }
           }
 

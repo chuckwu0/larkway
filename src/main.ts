@@ -10,6 +10,7 @@ import { CardRenderer } from "./lark/card.js";
 import { silentSdkLogger, compactErrorText } from "./lark/sdkLogger.js";
 import { SessionStore } from "./claude/sessionStore.js";
 import { BridgeHandler } from "./bridge/handler.js";
+import { appendContextInboxEntry, resolveLobbyContextInboxPath } from "./bridge/contextInbox.js";
 import { LocalHandoffRegistry } from "./bridge/localHandoff.js";
 import { upsertRuntimeEvent } from "./bridge/eventLog.js";
 import { appendPerfSample } from "./bridge/perfLog.js";
@@ -327,15 +328,17 @@ async function runV2Mode({
     botId: string,
     cfg: Pick<BotConfig, "chats" | "group_lobby">,
     selfIds: { botOpenId: string; appId: string },
+    absorbDeps?: {
+      workspaceSessionsDir?: string;
+      addReaction?: (messageId: string, emojiType: string) => Promise<void>;
+    },
   ): {
     allowedChatIds: Set<string>;
     ambientChatIds?: Set<string>;
     ambientAllowedBotSenders?: Set<string>;
-    ambientPrefilter?: (ev: import("./lark/transport.js").LarkMessageEvent) => Promise<{
-      action: "deliver" | "drop";
-      mergedText?: string;
-    }>;
+    ambientPrefilter?: import("./lark/transport.js").LarkClientOptions["ambientPrefilter"];
     onAmbientSuperseded?: import("./lark/transport.js").LarkClientOptions["onAmbientSuperseded"];
+    onAmbientAbsorbed?: import("./lark/transport.js").LarkClientOptions["onAmbientAbsorbed"];
   } {
     const lobbyChatList = cfg.group_lobby?.chats ?? [];
     const allowedChatIds =
@@ -368,10 +371,21 @@ async function runV2Mode({
                 signal: ctrl.signal,
               });
               if (!res.ok) return { action: "drop" as const };
-              const data = (await res.json()) as { action?: unknown; mergedText?: unknown };
+              const data = (await res.json()) as {
+                action?: unknown;
+                mergedText?: unknown;
+                reason?: unknown;
+              };
+              const action =
+                data?.action === "deliver"
+                  ? ("deliver" as const)
+                  : data?.action === "absorb"
+                    ? ("absorb" as const)
+                    : ("drop" as const);
               return {
-                action: data?.action === "deliver" ? ("deliver" as const) : ("drop" as const),
+                action,
                 ...(typeof data?.mergedText === "string" ? { mergedText: data.mergedText } : {}),
+                ...(typeof data?.reason === "string" ? { reason: data.reason } : {}),
               };
             } catch {
               return { action: "drop" as const };
@@ -404,12 +418,45 @@ async function runV2Mode({
               .finally(() => clearTimeout(timer));
           }
         : undefined;
+    const absorbReaction =
+      cfg.group_lobby?.absorb_reaction === undefined
+        ? "Get"
+        : cfg.group_lobby.absorb_reaction;
+    const onAmbientAbsorbed =
+      ambientChatIds && prefilterUrl && absorbDeps?.workspaceSessionsDir
+        ? async (info: {
+            event: import("./lark/transport.js").LarkMessageEvent;
+            text: string;
+            reason?: string;
+          }) => {
+            const rawSender = info.event.sender_id;
+            const senderId =
+              typeof rawSender === "string"
+                ? rawSender
+                : rawSender && typeof rawSender === "object" && typeof rawSender["open_id"] === "string"
+                  ? String(rawSender["open_id"])
+                  : "unknown";
+            const inboxPath = resolveLobbyContextInboxPath(
+              absorbDeps.workspaceSessionsDir!,
+              info.event.chat_id,
+            );
+            const result = await appendContextInboxEntry(inboxPath, {
+              messageId: info.event.message_id,
+              senderId,
+              text: info.text,
+            });
+            if (result.appended && absorbReaction !== false && absorbReaction.trim()) {
+              await absorbDeps.addReaction?.(info.event.message_id, absorbReaction.trim());
+            }
+          }
+        : undefined;
     return {
       allowedChatIds,
       ...(ambientChatIds ? { ambientChatIds } : {}),
       ...(ambientAllowedBotSenders ? { ambientAllowedBotSenders } : {}),
       ...(ambientPrefilter ? { ambientPrefilter } : {}),
       ...(onAmbientSuperseded ? { onAmbientSuperseded } : {}),
+      ...(onAmbientAbsorbed ? { onAmbientAbsorbed } : {}),
     };
   }
 
@@ -584,10 +631,22 @@ async function runV2Mode({
 
     // Inbound transport — Channel SDK only. In-process WS (robust reconnect,
     // no 1006/3003 self-kill, no subscribe subprocess). Needs raw appId+appSecret.
-    const initialInboundGate = buildChannelInboundGate(bot.id, bot, {
-      botOpenId: bot.bot_open_id,
-      appId: bot.app_id,
-    });
+    let clientRef: ChannelClient | undefined;
+    const absorbDeps = {
+      workspaceSessionsDir,
+      addReaction: async (messageId: string, emojiType: string) => {
+        await clientRef?.addMessageReaction(messageId, emojiType);
+      },
+    };
+    const initialInboundGate = buildChannelInboundGate(
+      bot.id,
+      bot,
+      {
+        botOpenId: bot.bot_open_id,
+        appId: bot.app_id,
+      },
+      absorbDeps,
+    );
     const client = new ChannelClient({
       ...initialInboundGate,
       botOpenId: bot.bot_open_id,
@@ -597,6 +656,7 @@ async function runV2Mode({
       ...(larkCliConfigDir ? { larkCliConfigDir } : {}),
       larkwayDir: larkwayHome(),
     });
+    clientRef = client;
     // Gap-fill tracked-chat seeding (2026-07-17 p2p message-loss fix): the
     // runtime channel-seen-chats cache is best-effort; sessions.json is the
     // durable record of every chat this bot has served. Seeding from it keeps
@@ -1129,10 +1189,15 @@ async function runV2Mode({
         if (!slice) return null;
         Object.assign(bot, slice);
         client.updateInboundConfig(
-          buildChannelInboundGate(bot.id, slice, {
-            botOpenId: bot.bot_open_id,
-            appId: bot.app_id,
-          }),
+          buildChannelInboundGate(
+            bot.id,
+            slice,
+            {
+              botOpenId: bot.bot_open_id,
+              appId: bot.app_id,
+            },
+            absorbDeps,
+          ),
         );
         housekeepingRef?.setSharedKnowledge(slice.sharedKnowledge);
         const nextTransports = {

@@ -570,6 +570,13 @@ export const BotConfigSchema = z.object({
        * deep multi-turn topic sessions or lowering `group_lobby.effort`.
        */
       reseed_turns: z.number().int().nonnegative().optional(),
+      /**
+       * Feishu emoji_type reacted on a message silently absorbed into
+       * `sessions/lobby-<chat_id>/context-inbox.md` when `prefilter_url`
+       * returns `action: "absorb"`. Defaults to `"Get"`; set `false` to
+       * absorb with zero reaction.
+       */
+      absorb_reaction: z.union([z.string().trim().min(1), z.literal(false)]).optional(),
     })
     .strict()
     .optional(),

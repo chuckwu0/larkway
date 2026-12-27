@@ -83,6 +83,23 @@ export interface RenderPromptInput {
    * to refresh `summary.md` with durable group agreements and active topics.
    */
   lobbySummaryNudge?: boolean;
+  /**
+   * Undigested silent-absorb group context notes captured into
+   * `sessions/lobby-<chat_id>/context-inbox.md` by the zero-LLM intake path.
+   */
+  groupContextInbox?: {
+    path: string;
+    summaryPath: string;
+    content: string;
+  };
+  /**
+   * Living group mission charter (`sessions/lobby-<chat_id>/summary.md`)
+   * inherited by fresh `om_*` topic sessions spawned in a `group_lobby` chat.
+   */
+  groupCharterExcerpt?: {
+    path: string;
+    content: string;
+  };
   /** Codex uses its native final-answer channel; other adapters use markers. */
   backend?: string;
   /** Legacy identity only. Agent workspaces use their native AGENTS.md. */
@@ -487,6 +504,21 @@ export async function renderPrompt(input: RenderPromptInput): Promise<string> {
     block("workspace-file-changes", input.mtimeFacts ?? []),
     renderTaskContext(input, full, trigger.feishuThreadId),
     renderReseed(input.sessionReseed),
+    ...(input.groupCharterExcerpt ? [
+      block("group-charter", [
+        `source: ${input.groupCharterExcerpt.path}`,
+        "以下为本群当前生效的目标契约与长期约束,请在本专项话题执行时一并遵守:",
+        input.groupCharterExcerpt.content,
+      ]),
+    ] : []),
+    ...(input.groupContextInbox ? [
+      block("group-context-inbox", [
+        `inbox_path: ${input.groupContextInbox.path}`,
+        `summary_path: ${input.groupContextInbox.summaryPath}`,
+        "说明: 以下为本群近期静默吸收的群外上下文与红线约束(尚未归并进 summary.md)。本轮执行或研判时请直接遵守;顺手把仍长期有效的条文合并进 summary.md 并清空本文件中已消化条目:",
+        input.groupContextInbox.content,
+      ]),
+    ] : []),
     ...(!input.isNewThread && (input.reseedWarning || input.lobbySummaryNudge) ? [
       block("session-notice", [
         ...(input.reseedWarning ? ["reseed_threshold_near: true;已配置的会话重开阈值临近,请顺手更新当前会话目录 summary.md 留存关键长期口径与活跃进展。"] : []),

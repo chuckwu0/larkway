@@ -4626,4 +4626,113 @@ describe("ChannelClient — gap-fill window + paging (BL-55)", () => {
       vi.resetModules();
     }
   });
+
+  it("handles prefilter action='absorb' without dispatching a turn, invokes onAmbientAbsorbed, and lets a bare @ inherit the text", async () => {
+    vi.resetModules();
+    const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+    const fake = {
+      on(ev: string, fn: (...args: unknown[]) => void) {
+        const list = listeners.get(ev) ?? [];
+        list.push(fn);
+        listeners.set(ev, list);
+      },
+      emit(ev: string, ...args: unknown[]) {
+        for (const fn of listeners.get(ev) ?? []) fn(...args);
+      },
+      async connect() {},
+      async disconnect() {},
+      updatePolicy() {},
+    };
+    vi.doMock("@larksuiteoapi/node-sdk", () => ({
+      DefaultCache,
+      createLarkChannel: () => fake,
+    }));
+
+    try {
+      const { ChannelClient } = await import("./channelClient.js");
+      const absorbed: Array<{ messageId: string; text: string; reason?: string }> = [];
+      const client = new ChannelClient({
+        allowedChatIds: new Set(),
+        ambientChatIds: new Set(["oc_pod"]),
+        ambientPrefilter: async () => ({
+          action: "absorb",
+          mergedText: "load test host 198.51.100.10 active today",
+          reason: "external_context",
+        }),
+        onAmbientAbsorbed: (info) => {
+          absorbed.push({
+            messageId: info.event.message_id,
+            text: info.text,
+            reason: info.reason,
+          });
+        },
+        botOpenId: "ou_bot",
+        appId: "cli_x",
+        appSecret: "secret",
+        connectGraceMs: 0,
+        channelStaleMs: 0,
+        openChatDiscoveryMs: 0,
+      });
+
+      const received: Array<{ id: string; content: string }> = [];
+      const pump = (async () => {
+        for await (const ev of client.events()) {
+          received.push({ id: ev.message_id, content: ev.content });
+        }
+      })();
+      for (let i = 0; i < 50 && !listeners.has("message"); i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      fake.emit("message", {
+        messageId: "om_absorb_1",
+        chatId: "oc_pod",
+        chatType: "group",
+        senderId: "ou_ops",
+        mentionedBot: false,
+        content: "198.51.100.10 active today",
+      });
+      await new Promise((r) => setTimeout(r, 25));
+
+      // Zero turns dispatched for absorb; hook invoked once with mergedText.
+      expect(received).toHaveLength(0);
+      expect(absorbed).toEqual([
+        {
+          messageId: "om_absorb_1",
+          text: "load test host 198.51.100.10 active today",
+          reason: "external_context",
+        },
+      ]);
+
+      // If the same user immediately sends a bare `@bot`, it inherits the absorbed text and dispatches!
+      fake.emit("message", {
+        messageId: "om_bare_after_absorb",
+        chatId: "oc_pod",
+        chatType: "group",
+        senderId: "ou_ops",
+        mentionedBot: true,
+        content: "@_user_1",
+        raw: {
+          message: {
+            message_id: "om_bare_after_absorb",
+            chat_id: "oc_pod",
+            chat_type: "group",
+            content: JSON.stringify({ text: "@_user_1" }),
+            mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "Bot" }],
+          },
+          sender: { sender_type: "user", sender_id: { open_id: "ou_ops" } },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 25));
+
+      await client.close();
+      await pump;
+
+      expect(received.map((r) => r.id)).toEqual(["om_bare_after_absorb"]);
+      expect(received[0]!.content).toContain("load test host 198.51.100.10 active today");
+    } finally {
+      vi.doUnmock("@larksuiteoapi/node-sdk");
+      vi.resetModules();
+    }
+  });
 });

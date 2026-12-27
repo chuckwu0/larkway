@@ -1942,4 +1942,163 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
       srv.close();
     }
   });
+
+  it("injects absorbed context-inbox.md into lobby turns (deduped across unchanged delta turns) and inherits group charter + inbox into fresh om_* topics", async () => {
+    const { appendContextInboxEntry, resolveLobbyContextInboxPath, resolveLobbySummaryPath } = await import("./contextInbox.js");
+    const runnerKey = `test-context-inbox-${Date.now()}`;
+    const workspacePath = join(rootDir, "ws_inbox");
+    const sessionsDir = join(workspacePath, "sessions");
+    const reposDir = join(workspacePath, "repos");
+    await mkdir(join(sessionsDir, "lobby-oc_pod"), { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+
+    const summaryPath = resolveLobbySummaryPath(sessionsDir, "oc_pod");
+    const inboxPath = resolveLobbyContextInboxPath(sessionsDir, "oc_pod");
+    await writeFile(
+      summaryPath,
+      "# Pod Mission Charter\n- Protect APIs; never deploy during 18:00-22:00 freeze.\n",
+      "utf8",
+    );
+    await appendContextInboxEntry(inboxPath, {
+      messageId: "om_abs_1",
+      senderId: "ou_ops",
+      text: "198.51.100.88 is internal load tester today",
+    });
+
+    const promptsSeen: Array<{ threadId: string; prompt: string }> = [];
+    registerRunner(runnerKey, () => ({
+      run(opts: RunOptions) {
+        promptsSeen.push({ threadId: opts.threadId ?? "", prompt: opts.prompt });
+        const sid = opts.threadId === "lobby-oc_pod" ? "sess_lobby_inbox" : "sess_topic_inbox";
+        const events = (async function* (): AsyncGenerator<AgentStreamEvent> {
+          yield { type: "system_init", sessionId: sid, raw: {} };
+          yield { type: "answer_snapshot", text: "ok", raw: {} };
+          yield { type: "result", stopReason: "SUCCESS", raw: {} };
+        })();
+        return {
+          events,
+          done: Promise.resolve({ exitCode: 0, interrupted: false, sessionId: sid }),
+          kill: () => {},
+        };
+      },
+    }));
+
+    const { client, queue } = makeQueueClient([
+      // Turn 1: lobby turn sees <group-context-inbox>
+      {
+        message_id: "om_lobby_t1",
+        chat_id: "oc_pod",
+        chat_type: "group",
+        sender_id: "ou_lead",
+        content: JSON.stringify({ text: "@_user_1 check traffic" }),
+        mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "TeamAgent" }],
+        create_time: String(Date.now()),
+      },
+    ]);
+    const { cardRenderer } = makeTrackingCards();
+    const store = await SessionStore.load(join(rootDir, "sessions_inbox.json"));
+
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      sessionStore: store,
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: join(rootDir, "wt_inbox"),
+        agentWorkspacePath: workspacePath,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3100,
+        readOnly: false,
+      },
+      botConfig: {
+        id: "team-agent",
+        name: "TeamAgent",
+        bot_open_id: "ou_bot",
+        backend: "antigravity",
+        runnerKey,
+        runtime: "agent_workspace",
+        model: "gemini-4-neon",
+        effort: "high",
+        group_lobby: {
+          chats: ["oc_pod"],
+          model: "gemini-4-neon",
+          effort: "medium",
+          ambient: true,
+        },
+      },
+    });
+
+    const runPromise = handler.run();
+    for (let i = 0; i < 60 && promptsSeen.length < 1; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    await handler.whenAllTurnsSettled();
+
+    // Turn 2: unchanged inbox -> delta lobby turn skips duplicate <group-context-inbox>
+    queue.push({
+      message_id: "om_lobby_t2",
+      chat_id: "oc_pod",
+      chat_type: "group",
+      sender_id: "ou_lead",
+      content: JSON.stringify({ text: "@_user_1 quick follow up" }),
+      mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "TeamAgent" }],
+      create_time: String(Date.now() + 10),
+    });
+    for (let i = 0; i < 60 && promptsSeen.length < 2; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    await handler.whenAllTurnsSettled();
+
+    // New absorbed entry arrives -> Turn 3 delta lobby turn re-injects updated <group-context-inbox>
+    await appendContextInboxEntry(inboxPath, {
+      messageId: "om_abs_2",
+      senderId: "ou_lead",
+      text: "freeze window 18:00-22:00 PR only",
+    });
+    queue.push({
+      message_id: "om_lobby_t3",
+      chat_id: "oc_pod",
+      chat_type: "group",
+      sender_id: "ou_lead",
+      content: JSON.stringify({ text: "@_user_1 status?" }),
+      mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "TeamAgent" }],
+      create_time: String(Date.now() + 20),
+    });
+    // Fresh om_* topic in oc_pod inherits BOTH <group-charter> and <group-context-inbox>!
+    queue.push({
+      message_id: "om_topic_reply_1",
+      root_id: "om_topic_root_pod",
+      thread_id: "omt_pod_1",
+      chat_id: "oc_pod",
+      chat_type: "group",
+      sender_id: "ou_lead",
+      content: JSON.stringify({ text: "@_user_1 fix auth bug in topic" }),
+      mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "TeamAgent" }],
+      create_time: String(Date.now() + 30),
+    });
+    for (let i = 0; i < 80 && promptsSeen.length < 4; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    queue.close();
+    await runPromise;
+    await handler.whenAllTurnsSettled();
+
+    const lobbyPrompts = promptsSeen.filter((p) => p.threadId === "lobby-oc_pod");
+    const topicPrompt = promptsSeen.find((p) => p.threadId === "om_topic_root_pod");
+    expect(lobbyPrompts).toHaveLength(3);
+    expect(lobbyPrompts[0]!.prompt).toContain("<group-context-inbox>");
+    expect(lobbyPrompts[0]!.prompt).toContain("198.51.100.88 is internal load tester today");
+    expect(lobbyPrompts[1]!.prompt).not.toContain("<group-context-inbox>");
+    expect(lobbyPrompts[2]!.prompt).toContain("<group-context-inbox>");
+    expect(lobbyPrompts[2]!.prompt).toContain("freeze window 18:00-22:00 PR only");
+
+    expect(topicPrompt).toBeDefined();
+    expect(topicPrompt!.prompt).toContain("<group-charter>");
+    expect(topicPrompt!.prompt).toContain("never deploy during 18:00-22:00 freeze");
+    expect(topicPrompt!.prompt).toContain("<group-context-inbox>");
+    expect(topicPrompt!.prompt).toContain("198.51.100.88 is internal load tester today");
+  });
 });
