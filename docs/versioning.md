@@ -117,7 +117,8 @@
 | v0.3.110 | v0.3.110 | patch / 已发布 | Zero-restart hot-reload for bot YAML runtime settings (model, effort, group_lobby, cot, concurrency, timeouts, and live WebSocket inbound chat/ambient policy) |
 | v0.3.111 | v0.3.111 | patch / 已发布 | group_lobby: opt-in allowed_bot_senders for ambient alerting bots with strict self-loop guard and hot-reload |
 | v0.3.112 | v0.3.112 | patch / 已发布 | prevent folded lobby cards on topic_dispatch, sanitize host-local file:// links and malformed bold in cards, support anchor_message_id/display_text for one-shot wakes, allow bare in-thread /stop with lobby isolation, guard synthetic reaction calls, and normalize agent state status aliases |
-| v0.3.113 | v0.3.113 | 当前 patch / 已发布 | guard explicit-@ [SILENT] leaks, dedupe ambient-@ collisions, add silent_triage wakes, /ambient opt-out, and lobby reseed/summary nudges |
+| v0.3.113 | v0.3.113 | patch / 已发布 | guard explicit-@ [SILENT] leaks, dedupe ambient-@ collisions, add silent_triage wakes, /ambient opt-out, and lobby reseed/summary nudges |
+| v0.3.114 | v0.3.114 | 当前 patch / 已发布 | group_lobby silent context absorption (prefilter action=absorb -> context-inbox.md + subtle reaction), auto-injection on lobby/silent-triage turns, and Mission Charter inheritance into fresh om_* topics |
 
 ## 使用原则
 
@@ -242,4 +243,5 @@ v0.3.110      = Zero-restart hot-reload for bot YAML runtime settings (model, ef
 v0.3.111      = group_lobby: opt-in allowed_bot_senders for ambient alerting bots with strict self-loop guard and hot-reload
 v0.3.112      = prevent folded lobby cards on topic_dispatch, sanitize host-local file:// links and malformed bold in cards, support anchor_message_id/display_text for one-shot wakes, allow bare in-thread /stop with lobby isolation, guard synthetic reaction calls, and normalize agent state status aliases
 v0.3.113      = guard explicit-@ [SILENT] leaks, dedupe ambient-@ collisions, add silent_triage wakes, /ambient opt-out, and lobby reseed/summary nudges
+v0.3.114      = group_lobby silent context absorption (prefilter action=absorb -> context-inbox.md + subtle reaction), auto-injection on lobby/silent-triage turns, and Mission Charter inheritance into fresh om_* topics
 ```
