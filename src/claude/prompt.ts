@@ -71,6 +71,18 @@ export interface RenderPromptInput {
    * `mentioned_others` fact; absent, a lone mention is taken to be the bot.
    */
   botOpenId?: string;
+  /**
+   * In a group lobby session (`lobby-<chat_id>`), explicitly states whether
+   * the user `@`-mentioned THIS bot directly (prevents false `[SILENT]` when
+   * a message `@`s both this bot and another colleague and the bot's own `@`
+   * placeholder was stripped from `parsed.text`).
+   */
+  explicitlyMentionedBot?: boolean;
+  /**
+   * Periodic nudge on sticky `lobby-<chat_id>` sessions reminding the agent
+   * to refresh `summary.md` with durable group agreements and active topics.
+   */
+  lobbySummaryNudge?: boolean;
   /** Codex uses its native final-answer channel; other adapters use markers. */
   backend?: string;
   /** Legacy identity only. Agent workspaces use their native AGENTS.md. */
@@ -377,6 +389,19 @@ export async function renderPrompt(input: RenderPromptInput): Promise<string> {
     ...(quoted ? [`quoted_message:   lark-cli api GET /open-apis/im/v1/messages/${quoted}${profile} --as bot`] : []),
   ];
 
+  const isLobby = Boolean(input.stickySessionKey?.startsWith("lobby-"));
+  const isSilentTriage = parsed.raw.larkway_silent_triage === true;
+  const lobbyTriggerFacts = [
+    ...(isLobby && input.explicitlyMentionedBot === true
+      ? ["mentioned_bot:    yes (用户显式@了你,必须回复,严禁输出[SILENT]或suppress_reply)"]
+      : []),
+    ...(isSilentTriage
+      ? [
+          "silent_triage:    yes (后台静默研判:确认无风险/误报/无需打扰时写suppress_reply:true或仅输出[SILENT]保持0消息;确认真风险/需人工知晓时直接输出精炼结论,bridge会自动发往群主区;如需开专项话题将topic_dispatches[].anchor_message_id设为\"self\")",
+        ]
+      : []),
+  ];
+
   // The sender is the `ou_…:` prefix of every user-message line, never a separate fact.
   const facts = full ? [
     `thread_id:        ${parsed.threadId}`,
@@ -387,6 +412,7 @@ export async function renderPrompt(input: RenderPromptInput): Promise<string> {
     `is_new_thread:    ${input.isNewThread}`,
     `trigger_type:     ${trigger.triggerType}`,
     `mention_type:     ${trigger.mentionType}`,
+    ...lobbyTriggerFacts,
     `scene_type:       ${sceneFacts(parsed, input.isNewThread, input.stickySessionKey)}`,
     `chat_type:        ${trigger.chatType}`,
     `feishu_thread_id: ${trigger.feishuThreadId ?? "none"}`,
@@ -406,6 +432,7 @@ export async function renderPrompt(input: RenderPromptInput): Promise<string> {
     ...(owner !== "unknown" ? [`sender_is_owner:  ${owner}`] : []),
     ...(trigger.triggerType !== DEFAULT_CONTINUATION_TRIGGER_TYPE ? [`trigger_type:     ${trigger.triggerType}`] : []),
     ...(!DEFAULT_MENTION_TYPES.has(trigger.mentionType) ? [`mention_type:     ${trigger.mentionType}`] : []),
+    ...lobbyTriggerFacts,
     ...(trigger.feishuThreadId?.startsWith("omt_") ? [`feishu_thread_id: ${trigger.feishuThreadId}`] : []),
     // Also for a resource that arrived as a text marker, a card/sticker with no
     // readable text, or an @ / quote the parsed text dropped.
@@ -460,8 +487,11 @@ export async function renderPrompt(input: RenderPromptInput): Promise<string> {
     block("workspace-file-changes", input.mtimeFacts ?? []),
     renderTaskContext(input, full, trigger.feishuThreadId),
     renderReseed(input.sessionReseed),
-    ...(!input.isNewThread && input.reseedWarning ? [
-      block("session-notice", ["reseed_threshold_near: true;已配置的会话重开阈值临近。"]),
+    ...(!input.isNewThread && (input.reseedWarning || input.lobbySummaryNudge) ? [
+      block("session-notice", [
+        ...(input.reseedWarning ? ["reseed_threshold_near: true;已配置的会话重开阈值临近,请顺手更新当前会话目录 summary.md 留存关键长期口径与活跃进展。"] : []),
+        ...(!input.reseedWarning && input.lobbySummaryNudge ? ["lobby_summary_due: true;请顺手把本群近期重要长期口径、工作规则与活跃专项脉络更新到当前会话目录 summary.md。"] : []),
+      ]),
     ] : []),
     block("user-message", userLines),
   ];

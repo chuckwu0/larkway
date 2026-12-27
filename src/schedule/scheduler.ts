@@ -88,6 +88,14 @@ export interface OneShotWake {
    * woken agent still receives the full `prompt`.
    */
   display_text?: string;
+  /**
+   * Silent-first triage mode: skip posting any upfront `⏰ ...` mirror message
+   * into the group chat and run the woken turn silently. If the agent concludes
+   * no action is needed (`suppress_reply: true` / `[SILENT]`), zero messages
+   * are posted; if real action/risk is found, the bridge posts one concise
+   * top-level message (and optional specialist topic) to the chat.
+   */
+  silent_triage?: boolean;
   /** Minutes after `at` beyond which a missed wake is dropped instead of fired. */
   expire_after?: number;
   created_at?: string;
@@ -112,6 +120,8 @@ export interface FireRequest {
   anchorMessageId?: string;
   /** Concise human-facing text to show in the mirror post instead of the raw prompt. */
   displayText?: string;
+  /** Skip posting an upfront mirror message; only publish if the woken turn yields a non-silent verdict. */
+  silentTriage?: boolean;
 }
 
 export interface BotSchedulerDeps {
@@ -462,6 +472,7 @@ export class BotScheduler {
         typeof wake.display_text === "string" && wake.display_text.trim()
           ? wake.display_text.trim()
           : undefined;
+      const silentTriage = wake.silent_triage === true;
       const ok = await this.#deps.fire({
         prompt: wake.prompt,
         note: wake.note,
@@ -471,6 +482,7 @@ export class BotScheduler {
         occurrence: wake.at,
         ...(anchorMessageId ? { anchorMessageId } : {}),
         ...(displayText ? { displayText } : {}),
+        ...(silentTriage ? { silentTriage: true } : {}),
       });
       if (ok) {
         await unlink(full).catch(() => undefined);

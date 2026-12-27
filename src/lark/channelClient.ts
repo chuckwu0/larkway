@@ -45,7 +45,7 @@ import {
   realTopicThreadId,
   type MessageLookupClient,
 } from "./messageLookupClient.js";
-import { isStopCommand } from "./message.js";
+import { extractText, isStopCommand } from "./message.js";
 import type { OutboundCardClient } from "./outboundCardClient.js";
 import type { OutboundPostClient } from "./outboundPostClient.js";
 
@@ -642,6 +642,36 @@ function isBotOrAppSender(
   return senderId === botOpenId || senderId.startsWith("cli_");
 }
 
+/** Short window (ms) for cross-channel dedup & bare-@ inheritance after an unmentioned message from the same sender. */
+const AMBIENT_FOLLOWUP_WINDOW_MS = 15_000;
+
+function normalizeDedupText(text: string): string {
+  return text.replace(/\s+/g, "").trim().toLowerCase();
+}
+
+function isNearDuplicateAmbientFollowup(ambientText: string, explicitText: string): boolean {
+  const a = normalizeDedupText(ambientText);
+  const b = normalizeDedupText(explicitText);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (a.length >= 6 && b.length >= 6 && (a.includes(b) || b.includes(a))) return true;
+  return false;
+}
+
+interface PendingAmbientEntry {
+  messageId: string;
+  text: string;
+  arrivedAt: number;
+  superseded: boolean;
+}
+
+interface RecentAmbientEntry {
+  messageId: string;
+  text: string;
+  arrivedAt: number;
+  dispatched: boolean;
+}
+
 function applyMergedPrefilterText(contentJson: string, mergedText: string): string {
   try {
     const parsed = JSON.parse(contentJson) as Record<string, unknown>;
@@ -998,6 +1028,10 @@ export class ChannelClient {
   private readonly inFlightMessageIds = new Set<string>();
   /** Message IDs currently awaiting async `ambientPrefilter` evaluation. */
   private readonly ambientFilteringIds = new Set<string>();
+  /** Per-(chatId, senderId) in-flight ambient messages awaiting `ambientPrefilter`. */
+  private readonly pendingAmbientBySender = new Map<string, PendingAmbientEntry>();
+  /** Short-window (15s) recent ambient messages per-(chatId, senderId) for explicit-@ dedup & bare-@ inheritance. */
+  private readonly recentAmbientBySender = new Map<string, RecentAmbientEntry>();
   /**
    * Per-message (re-)dispatch counter for the poison-message guard. Incremented
    * ONCE per dispatch — every time a message_id is pushed onto the inbound
@@ -1266,11 +1300,13 @@ export class ChannelClient {
     ambientChatIds?: Set<string>;
     ambientAllowedBotSenders?: Set<string>;
     ambientPrefilter?: LarkClientOptions["ambientPrefilter"];
+    onAmbientSuperseded?: LarkClientOptions["onAmbientSuperseded"];
   }): void {
     this.opts.allowedChatIds = patch.allowedChatIds;
     this.opts.ambientChatIds = patch.ambientChatIds;
     this.opts.ambientAllowedBotSenders = patch.ambientAllowedBotSenders;
     this.opts.ambientPrefilter = patch.ambientPrefilter;
+    this.opts.onAmbientSuperseded = patch.onAmbientSuperseded;
     const hasAmbient = (patch.ambientChatIds?.size ?? 0) > 0;
     const groupAllowlist =
       patch.allowedChatIds.size > 0
@@ -1415,6 +1451,7 @@ export class ChannelClient {
         log(`dropped (unmappable raw): ${JSON.stringify(msg.messageId ?? "?")}`);
         return;
       }
+      let outboundEv = ev;
       const liveAmbientChats = this.opts.ambientChatIds;
       const liveHasAmbientChats = (liveAmbientChats?.size ?? 0) > 0;
       if (liveHasAmbientChats && ev.chat_type === "group") {
@@ -1431,6 +1468,62 @@ export class ChannelClient {
             ev.chat_id,
             typeof ev.chat_type === "string" && ev.chat_type.length > 0 ? ev.chat_type : undefined,
           );
+          // Cross-channel dedup & bare-@ inheritance in upgraded main-chat lobby:
+          // prevents "unmentioned question → user fears no reply → sends bare @bot
+          // or repeats question with @bot → 2-3 colliding cards".
+          if (liveAmbientChats!.has(ev.chat_id) && realTopicThreadId(ev.thread_id) === undefined) {
+            const senderId = senderIdString(ev);
+            if (senderId) {
+              const senderKey = `${ev.chat_id}:${senderId}`;
+              const pending = this.pendingAmbientBySender.get(senderKey);
+              if (pending && wsAt - pending.arrivedAt <= AMBIENT_FOLLOWUP_WINDOW_MS) {
+                pending.superseded = true;
+                this.pendingAmbientBySender.delete(senderKey);
+                try {
+                  this.opts.onAmbientSuperseded?.({
+                    chatId: ev.chat_id,
+                    senderId,
+                    messageId: pending.messageId,
+                  });
+                } catch {
+                  /* best-effort sidecar cancel */
+                }
+              }
+              const recent = this.recentAmbientBySender.get(senderKey);
+              if (recent && wsAt - recent.arrivedAt <= AMBIENT_FOLLOWUP_WINDOW_MS) {
+                const explicitText = extractText(ev).trim();
+                const isBareMention = explicitText.length === 0;
+                if (isBareMention) {
+                  if (recent.dispatched) {
+                    this.seenMessageIds.add(ev.message_id);
+                    log(
+                      `deduped bare @ follow-up message_id=${ev.message_id} ` +
+                        `(already dispatched ambient message_id=${recent.messageId})`,
+                    );
+                    return;
+                  }
+                  if (recent.text.length > 0) {
+                    outboundEv = {
+                      ...ev,
+                      content: applyMergedPrefilterText(ev.content, recent.text),
+                    };
+                    this.recentAmbientBySender.delete(senderKey);
+                    log(
+                      `inherited prior ambient text (${recent.messageId}) into bare @ message_id=${ev.message_id}`,
+                    );
+                  }
+                } else if (recent.dispatched && isNearDuplicateAmbientFollowup(recent.text, explicitText)) {
+                  this.seenMessageIds.add(ev.message_id);
+                  this.recentAmbientBySender.delete(senderKey);
+                  log(
+                    `deduped near-duplicate @ resend message_id=${ev.message_id} ` +
+                      `(already dispatched ambient message_id=${recent.messageId})`,
+                  );
+                  return;
+                }
+              }
+            }
+          }
         } else {
           // Anti-self-excitation: never wake on own messages; other bot/app
           // messages require explicit opt-in via `ambientAllowedBotSenders`.
@@ -1524,6 +1617,21 @@ export class ChannelClient {
           const livePrefilter = this.opts.ambientPrefilter;
           if (livePrefilter) {
             this.ambientFilteringIds.add(ev.message_id);
+            const senderId = !isAllowedExternalBot ? senderIdString(ev) : "";
+            const senderKey = senderId ? `${ev.chat_id}:${senderId}` : "";
+            const ambientText = senderKey ? extractText(ev).trim() : "";
+            const pendingEntry: PendingAmbientEntry | undefined = senderKey
+              ? { messageId: ev.message_id, text: ambientText, arrivedAt: wsAt, superseded: false }
+              : undefined;
+            if (senderKey && pendingEntry) {
+              this.pendingAmbientBySender.set(senderKey, pendingEntry);
+              this.recentAmbientBySender.set(senderKey, {
+                messageId: ev.message_id,
+                text: ambientText,
+                arrivedAt: wsAt,
+                dispatched: false,
+              });
+            }
             void livePrefilter(ev)
               .then(
                 (decision) => decision,
@@ -1537,7 +1645,15 @@ export class ChannelClient {
               )
               .then((decision) => {
                 this.ambientFilteringIds.delete(ev.message_id);
+                if (senderKey && this.pendingAmbientBySender.get(senderKey) === pendingEntry) {
+                  this.pendingAmbientBySender.delete(senderKey);
+                }
                 if (this.closed) return;
+                if (pendingEntry?.superseded) {
+                  this.seenMessageIds.add(ev.message_id);
+                  log(`dropped ambient message_id=${ev.message_id} (superseded by explicit @)`);
+                  return;
+                }
                 if (decision.action !== "deliver") {
                   this.seenMessageIds.add(ev.message_id);
                   return;
@@ -1549,6 +1665,14 @@ export class ChannelClient {
                   typeof decision.mergedText === "string" && decision.mergedText.trim().length > 0
                     ? { ...ev, content: applyMergedPrefilterText(ev.content, decision.mergedText) }
                     : ev;
+                if (senderKey) {
+                  this.recentAmbientBySender.set(senderKey, {
+                    messageId: deliveredEv.message_id,
+                    text: extractText(deliveredEv).trim() || ambientText,
+                    arrivedAt: Date.now(),
+                    dispatched: true,
+                  });
+                }
                 this.inFlightMessageIds.add(deliveredEv.message_id);
                 this.noteInFlightMeta(deliveredEv);
                 this.noteDispatchAttempt(deliveredEv.message_id);
@@ -1575,14 +1699,14 @@ export class ChannelClient {
       // in-flight so gap-fill won't also deliver it while the turn runs. It is
       // promoted to seen only on terminal SUCCESS (handler.markHandled), so a
       // failed turn stays re-dispatchable.
-      if (this.seenMessageIds.has(ev.message_id) || this.inFlightMessageIds.has(ev.message_id)) {
+      if (this.seenMessageIds.has(outboundEv.message_id) || this.inFlightMessageIds.has(outboundEv.message_id)) {
         return;
       }
-      this.inFlightMessageIds.add(ev.message_id);
-      this.noteInFlightMeta(ev);
-      this.noteDispatchAttempt(ev.message_id);
-      log(`dispatching (channel-sdk): message_id=${ev.message_id} thread=${ev.thread_id ?? "?"}`);
-      this.queue.push({ ...ev, ws_at: wsAt });
+      this.inFlightMessageIds.add(outboundEv.message_id);
+      this.noteInFlightMeta(outboundEv);
+      this.noteDispatchAttempt(outboundEv.message_id);
+      log(`dispatching (channel-sdk): message_id=${outboundEv.message_id} thread=${outboundEv.thread_id ?? "?"}`);
+      this.queue.push({ ...outboundEv, ws_at: wsAt });
     });
     // Card-button click → synthesize a normal turn onto the SAME inbound queue.
     channel.on("cardAction", (evt) => {

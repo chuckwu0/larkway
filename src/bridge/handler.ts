@@ -602,6 +602,27 @@ function isSilentLobbyAnswerText(text: string): boolean {
   return /^(?:\[SILENT\]|SILENT|NO_REPLY|SUPPRESS_REPLY|已静默(?:[（(：:，,。.！!\s]|$))/i.test(trimmed);
 }
 
+type AmbientCommandAction = "off" | "on" | "status";
+
+function parseAmbientCommand(
+  event: import("../lark/transport.js").LarkMessageEvent,
+): AmbientCommandAction | null {
+  if (event.larkway_trigger_type != null) return null;
+  const text = parseMessage(event).text.trim();
+  const m = /^\/ambient(?:\s+(off|on|status))?$/i.exec(text);
+  if (!m) return null;
+  return ((m[1] ?? "status").toLowerCase() as AmbientCommandAction);
+}
+
+async function isSummaryFileStillPlaceholder(sessionDir: string): Promise<boolean> {
+  try {
+    const content = await fs.readFile(path.join(sessionDir, "summary.md"), "utf8");
+    return content.length <= 260 && content.includes("Bridge creates this placeholder only");
+  } catch {
+    return true;
+  }
+}
+
 export class BridgeHandler {
   private readonly deps: BridgeHandlerDeps;
   private closed = false;
@@ -1111,6 +1132,24 @@ export class BridgeHandler {
         this.handleStopCommand(key, event, pendingByKey);
         continue;
       }
+      // Out-of-band `/ambient [off|on|status]` personal ambient opt-out control
+      // (0 token, instant reply, never interrupts running turns).
+      const ambientCmd = parseAmbientCommand(event);
+      if (ambientCmd !== null) {
+        const task = this.handleAmbientCommandOutOfBand({
+          event,
+          sessionKey,
+          action: ambientCmd,
+        })
+          .catch((err: unknown) => {
+            console.error("[bridge.handler] /ambient handling failed:", err);
+          })
+          .finally(() => {
+            this.inFlightTurns.delete(task);
+          });
+        this.inFlightTurns.add(task);
+        continue;
+      }
       // Leading bridge slash commands (`/effort`, and Antigravity `/swarm` & `/goal`):
       //   - Bare `/effort`, bare `/swarm`/`/goal`, invalid levels, conflicts,
       //     or unsupported backends are answered out-of-band (0 token, instant
@@ -1383,6 +1422,86 @@ export class BridgeHandler {
       });
     } catch (err) {
       console.warn("[bridge.handler] /effort reply failed:", err);
+    }
+  }
+
+  private async handleAmbientCommandOutOfBand(opts: {
+    event: import("../lark/transport.js").LarkMessageEvent;
+    sessionKey: string;
+    action: AmbientCommandAction;
+  }): Promise<void> {
+    const { event, sessionKey, action } = opts;
+    this.deps.client.acknowledgeMessage(event.message_id);
+    const parsedMsg = parseMessage(event);
+    const senderOpenId = parsedMsg.senderOpenId;
+    const prefilterUrl = this.deps.botConfig?.group_lobby?.prefilter_url;
+    const replyInThread =
+      !isGroupLobbySessionKey(sessionKey) &&
+      event.chat_type !== "p2p" &&
+      !(typeof event.root_id === "string" && event.root_id);
+
+    if (!prefilterUrl) {
+      await this.sendEffortReply(
+        event,
+        sessionKey,
+        "当前机器人未启用群主区免 @ 门卫服务，无需配置个人免主动打扰。",
+        { replyInThread, ok: false },
+      );
+      return;
+    }
+    const optOutUrl = prefilterUrl.replace(/\/prefilter\/?$/, "/opt-out");
+    if (optOutUrl === prefilterUrl || !senderOpenId) {
+      await this.sendEffortReply(
+        event,
+        sessionKey,
+        "暂无法定位个人免打扰接口或用户身份，请联系管理员核查配置。",
+        { replyInThread, ok: false },
+      );
+      return;
+    }
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
+    timer.unref?.();
+    try {
+      let text: string;
+      let ok = true;
+      if (action === "status") {
+        const res = await fetch(optOutUrl, { method: "GET", signal: ctrl.signal });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = (await res.json()) as { opt_out_users?: Record<string, unknown> };
+        const optedOut = Boolean(data?.opt_out_users && senderOpenId in data.opt_out_users);
+        text = optedOut
+          ? "🔇 你当前已开启「个人免主动打扰」：在升级群里不 @ 我时，我不会自动回复你的消息；显式 @ 我仍随时响应。\n发送 `@我 /ambient on` 可恢复免 @ 自动协助。"
+          : "🔔 你当前处于「默认主动协助」状态：在升级群里遇到明确求助或呼名时我会自动响应。\n如果你偏好仅手动 @ 触发，发送 `@我 /ambient off` 即可一键开启个人免打扰（仅对你生效）。";
+      } else {
+        const optOut = action === "off";
+        const res = await fetch(optOutUrl, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            user_id: senderOpenId,
+            opt_out: optOut,
+            reason: "user_slash_ambient_command",
+          }),
+          signal: ctrl.signal,
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        text = optOut
+          ? "✅ 已为你开启「个人免主动打扰」：之后在升级群里不 @ 我时，我不会自动插话回复你的消息；显式 @ 我仍正常随时响应。\n想恢复随时发 `@我 /ambient on`。"
+          : "✅ 已为你恢复「群内主动协助」：在升级群里呼名或明确求助时我会自动跟进。\n随时可发 `@我 /ambient off` 再次关闭。";
+      }
+      await this.sendEffortReply(event, sessionKey, text, { replyInThread, ok });
+    } catch (err) {
+      console.warn("[bridge.handler] /ambient request failed:", err);
+      await this.sendEffortReply(
+        event,
+        sessionKey,
+        "⚠️ 个人免打扰设置同步失败，请稍后重试或联系管理员核查 prefilter 服务。",
+        { replyInThread, ok: false },
+      );
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -2016,11 +2135,13 @@ export class BridgeHandler {
       (this.deps.botConfig?.bot_open_id
         ? parsed.raw.mentions.some((m) => m?.id?.open_id === this.deps.botConfig?.bot_open_id)
         : parsed.raw.mentions.length > 0);
+    const isSilentTriage =
+      parsed.raw.larkway_silent_triage === true && !messageId.startsWith("om_");
     // Explicit @bot in a group lobby pops the 1-floor streaming placeholder
-    // card immediately at t=0; unmentioned ambient messages defer all visual
-    // presence (no Typing reaction flicker, no placeholder card) until the
-    // agent actively runs an external research tool or commits real speech.
-    const deferLobbySurface = isLobbySession && !explicitlyMentionedBot;
+    // card immediately at t=0; unmentioned ambient messages and silent-triage
+    // wakes defer all visual presence (no Typing reaction flicker, no
+    // placeholder card) until the agent commits real speech.
+    const deferLobbySurface = (isLobbySession && !explicitlyMentionedBot) || isSilentTriage;
 
     // WP-0: the ⏳ reaction add / removal on the pre-runner path, timed for the
     // perf sample (the error-path removal further down is not pre-runner).
@@ -2106,8 +2227,11 @@ export class BridgeHandler {
     //     the summary instead of resuming a huge stale context. Topic (group)
     //     sessions deliberately have NO idle trigger: resuming a days-old
     //     topic with full context is a feature, not a bug.
-    const reseedTurnsLimit =
-      this.deps.botConfig?.sessionReseedTurns ?? DEFAULT_SESSION_RESEED_TURNS;
+    const reseedTurnsLimit = isLobbySession
+      ? (this.deps.botConfig?.group_lobby?.reseed_turns ??
+        this.deps.botConfig?.sessionReseedTurns ??
+        DEFAULT_SESSION_RESEED_TURNS)
+      : (this.deps.botConfig?.sessionReseedTurns ?? DEFAULT_SESSION_RESEED_TURNS);
     const reseedCharsLimit =
       this.deps.botConfig?.sessionReseedChars ?? DEFAULT_SESSION_RESEED_CHARS;
     const stickyIdleMs = this.deps.botConfig?.p2pStickyIdleMs ?? DEFAULT_P2P_STICKY_IDLE_MS;
@@ -3157,7 +3281,7 @@ export class BridgeHandler {
       const emitCombinedProgress = (): void => {
         const parts = [latestTaskCardProgress, latestSwarmProgress].filter((p) => p.length > 0);
         if (parts.length === 0) return;
-        if (deferLobbySurface) void commitLobbySurface();
+        if (deferLobbySurface && !isSilentTriage) void commitLobbySurface();
         surface.handle({ type: "progress_snapshot", text: parts.join("\n\n"), raw: null });
       };
       taskCardProgress?.start((text) => {
@@ -3390,6 +3514,16 @@ export class BridgeHandler {
           taskHandleCandidates.length > 0 &&
           taskHandleCandidatesChanged;
 
+        const lobbySummaryNudge =
+          isLobbySession &&
+          isAgentWorkspace &&
+          !forceFreshSession &&
+          !isSilentTriage &&
+          Boolean(currentExisting?.sessionId) &&
+          (currentExisting?.turnCount ?? 0) >= 8 &&
+          ((currentExisting?.turnCount ?? 0) % 15 === 0 ||
+            (await isSummaryFileStillPlaceholder(worktreePath)));
+
         const promptRenderStartedAt = Date.now();
         const renderedPrompt = await renderPrompt({
           parsed,
@@ -3402,6 +3536,8 @@ export class BridgeHandler {
           // parsed.threadId deliberately keeps the real message id, so every
           // lark-cli command template in the prompt stays valid.
           stickySessionKey: stickySession ? threadId : undefined,
+          explicitlyMentionedBot,
+          lobbySummaryNudge,
           queuedFollowups,
           conventions: {
             worktreePath,
@@ -4076,7 +4212,7 @@ export class BridgeHandler {
             }
             if (
               !(
-                deferLobbySurface &&
+                (isLobbySession || isSilentTriage) &&
                 (ev.type === "answer_delta" || ev.type === "answer_snapshot") &&
                 isSilentLobbyAnswerText(ev.text)
               )
@@ -4102,6 +4238,7 @@ export class BridgeHandler {
               // internal "已静默..." notes as Feishu cards!
               if (
                 deferLobbySurface &&
+                !isSilentTriage &&
                 ev.type === "answer_delta" &&
                 !isSilentLobbyAnswerText(trustedAnswerText + ev.text)
               ) {
@@ -5037,10 +5174,76 @@ export class BridgeHandler {
               this.deps.client.enqueueSyntheticEvent,
           );
           let effectiveSanitizedBody = sanitizedCardBody;
+          // Hard mechanical guard: when a user explicitly `@`-mentioned this bot
+          // in a lobby chat (`!deferLobbySurface`, placeholder card already live),
+          // NEVER render a raw `[SILENT]` / `NO_REPLY` internal control marker
+          // onto the visible card.
+          if (
+            isLobbySession &&
+            !deferLobbySurface &&
+            success &&
+            !hasTopicDispatches &&
+            isSilentLobbyAnswerText(effectiveSanitizedBody)
+          ) {
+            console.warn(
+              `[bridge.handler] blocked leaked silent marker on explicit @ lobby turn: message_id=${messageId}`,
+            );
+            effectiveSanitizedBody = "收到，请补充一句需要我具体核查或处理的事项，我马上跟进。";
+          }
+
+          // Silent-first background triage (`larkway_silent_triage: true`):
+          //   - If the agent concluded no action/risk (`suppress_reply` or silent
+          //     marker and no topic_dispatches), emit ZERO Feishu messages.
+          //   - If actionable risk/verdict was found, publish ONE clean top-level
+          //     post into `parsed.chatId` first (capturing its real `om_*` id so
+          //     any `topic_dispatches` with `anchor_message_id: "self"` opens a
+          //     specialist topic directly underneath the alert post).
+          const isSilentTriageSuppressed =
+            isSilentTriage &&
+            success &&
+            !hasTopicDispatches &&
+            (reportedState?.suppress_reply === true || isSilentLobbyAnswerText(effectiveSanitizedBody));
+          let silentTriagePostedMessageId: string | undefined;
+          if (isSilentTriage && !isSilentTriageSuppressed && this.deps.postClient) {
+            const declaredMentions = reportedState?.response_surface?.post?.mentions ?? [];
+            const triageMentions = declaredMentions
+              .map((mention) => ({
+                mention,
+                policy: evaluateResponseSurfaceMentionPolicy(prototypeConfig, mention.user_id),
+              }))
+              .filter(({ policy }) => policy.allowed)
+              .map(({ mention }) => ({
+                userId: mention.user_id,
+                ...(mention.label ? { label: mention.label } : {}),
+              }));
+            const postBody = isSilentLobbyAnswerText(effectiveSanitizedBody)
+              ? "发现需跟进异常，已开启专项话题排查。"
+              : effectiveSanitizedBody;
+            try {
+              const sent = await this.deps.postClient.createPost(
+                parsed.chatId,
+                buildPostContent({ text: postBody, mentions: triageMentions, links: [] }),
+                {
+                  idempotencyKey: safeIdempotencyKey(
+                    `silent-triage:${this.deps.botConfig?.id ?? "default"}:${settleMessageId}`,
+                  ),
+                },
+              );
+              silentTriagePostedMessageId = sent.messageId;
+              await recordEvent({
+                status: "running",
+                appendPath: "静默研判已上报",
+                reason: `后台研判确认需群主区通报，已发顶层消息 ${sent.messageId}。`,
+              });
+            } catch (err) {
+              console.warn("[bridge.handler] silent_triage top-level post failed:", err);
+            }
+          }
+
           const dispatchedTopicLinkLines: string[] = [];
           if (hasTopicDispatches && declaredTopicDispatches && this.deps.client.enqueueSyntheticEvent) {
             const matchesTriggerAnchor = (anchorId: string): boolean =>
-              anchorId === replyAnchorId || anchorId === messageId;
+              anchorId === "self" || anchorId === replyAnchorId || anchorId === messageId;
             if (isSilentLobbyAnswerText(effectiveSanitizedBody)) {
               const allNewOnThisMessage = declaredTopicDispatches.every((d) =>
                 matchesTriggerAnchor(d.anchor_message_id),
@@ -5052,7 +5255,13 @@ export class BridgeHandler {
             const dispatchesNewThreadOnTrigger = declaredTopicDispatches.some((d) =>
               matchesTriggerAnchor(d.anchor_message_id),
             );
-            if (deferLobbySurface && dispatchesNewThreadOnTrigger && !cardKitProgress && !card) {
+            if (
+              deferLobbySurface &&
+              !isSilentTriage &&
+              dispatchesNewThreadOnTrigger &&
+              !cardKitProgress &&
+              !card
+            ) {
               // Commit the lobby's main-chat reply card BEFORE enqueueing any
               // topic_dispatch anchored on this message. Once a worker replies
               // with reply_in_thread=true on the same anchor, Feishu forcibly
@@ -5066,15 +5275,25 @@ export class BridgeHandler {
                 ? 2500
                 : 0;
             for (const [idx, dispatch] of declaredTopicDispatches.entries()) {
+              const resolvedAnchorId =
+                dispatch.anchor_message_id === "self"
+                  ? (silentTriagePostedMessageId ?? (replyAnchorId.startsWith("om_") ? replyAnchorId : undefined))
+                  : dispatch.anchor_message_id;
+              if (!resolvedAnchorId || !resolvedAnchorId.startsWith("om_")) {
+                console.warn(
+                  `[bridge.handler] skipping topic_dispatch with unresolved anchor=${dispatch.anchor_message_id}`,
+                );
+                continue;
+              }
               const syntheticEventId = `synthetic-topic-dispatch-${messageId}-${idx}-${Date.now()}`;
               let dispatchTopicLink = this.deps.sessionStore.get(
-                dispatch.anchor_message_id,
+                resolvedAnchorId,
                 botId,
               )?.topicLink;
               let fallbackMessageLink: string | undefined;
               if (!dispatchTopicLink && this.deps.messageLookup) {
                 const preInfo = await this.deps.messageLookup
-                  .get(dispatch.anchor_message_id, { refresh: true })
+                  .get(resolvedAnchorId, { refresh: true })
                   .catch(() => undefined);
                 const preOmt = realTopicThreadId(preInfo?.threadId);
                 if (preOmt) {
@@ -5099,11 +5318,11 @@ export class BridgeHandler {
               }
               this.deps.client.enqueueSyntheticEvent({
                 message_id: syntheticEventId,
-                reply_anchor_message_id: dispatch.anchor_message_id,
+                reply_anchor_message_id: resolvedAnchorId,
                 chat_id: parsed.chatId,
                 chat_type: "group",
-                thread_id: dispatch.anchor_message_id,
-                root_id: dispatch.anchor_message_id,
+                thread_id: resolvedAnchorId,
+                root_id: resolvedAnchorId,
                 larkway_trigger_type: "topic_dispatch",
                 sender_id: senderOpenId,
                 content: JSON.stringify({ text: dispatch.prompt }),
@@ -5112,7 +5331,7 @@ export class BridgeHandler {
               await recordEvent({
                 status: "running",
                 appendPath: "专项话题派发",
-                reason: `已派发专项话题 anchor=${dispatch.anchor_message_id}`,
+                reason: `已派发专项话题 anchor=${resolvedAnchorId}`,
               });
               if (!dispatchTopicLink && linkReadyPromise) {
                 dispatchTopicLink = await linkReadyPromise;
@@ -5202,6 +5421,24 @@ export class BridgeHandler {
           // WP-8: the final card no longer waits for the task-signal chain
           // started above; both run concurrently and are joined below.
           const finalizeCard = async (): Promise<void> => {
+            if (isSilentTriage) {
+              await removeProcessingReactionPreRunner();
+              if (isSilentTriageSuppressed) {
+                await recordEvent({
+                  status: "running",
+                  appendPath: "静默研判无风险",
+                  reason: "后台静默研判确认无需打扰群主区，0 消息结束本轮。",
+                });
+              } else if (!silentTriagePostedMessageId) {
+                await recordEvent({
+                  status: "running",
+                  appendPath: "静默研判无顶层通道",
+                  reason: "后台静默研判完成，但未配置顶层 postClient 或发送失败，跳过回复卡。",
+                });
+              }
+              turnPerf.markFinalizeEnd(undefined);
+              return;
+            }
             if (reportedState?.react_emoji) {
               await this.deps.client.addMessageReaction?.(messageId, reportedState.react_emoji);
             }

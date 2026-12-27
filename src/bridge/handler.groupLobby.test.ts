@@ -1549,4 +1549,397 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
     await runPromise;
     await handler.whenAllTurnsSettled();
   });
+
+  it("injects mentioned_bot=yes on explicit @bot+@colleague lobby turns and never leaks raw [SILENT] onto a visible card", async () => {
+    const runnerKey = `test-lobby-explicit-silent-guard-${Date.now()}`;
+    const workspacePath = join(rootDir, "ws_exp_silent");
+    const sessionsDir = join(workspacePath, "sessions");
+    const reposDir = join(workspacePath, "repos");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+
+    const seenPrompts: string[] = [];
+    registerRunner(runnerKey, () => ({
+      run(opts: RunOptions) {
+        seenPrompts.push(opts.prompt);
+        const events = (async function* (): AsyncGenerator<AgentStreamEvent> {
+          yield { type: "system_init", sessionId: "sess_exp_silent", raw: {} };
+          // Simulate a misbehaving model that still emits [SILENT] despite explicit @bot
+          yield { type: "answer_snapshot", text: "[SILENT]", raw: {} };
+          yield { type: "result", stopReason: "SUCCESS", raw: {} };
+        })();
+        return {
+          events,
+          done: Promise.resolve({ exitCode: 0, interrupted: false, sessionId: "sess_exp_silent" }),
+          kill: () => {},
+        };
+      },
+    }));
+
+    const ev: LarkMessageEvent = {
+      message_id: "om_multi_mention",
+      chat_id: "oc_multi",
+      chat_type: "group",
+      sender_id: "ou_alice",
+      content: JSON.stringify({ text: "@_user_1 @_user_2 please review MR !123" }),
+      mentions: [
+        { key: "@_user_1", id: { open_id: "ou_bot" }, name: "TeamAgent" },
+        { key: "@_user_2", id: { open_id: "ou_bob" }, name: "Bob" },
+      ],
+      create_time: String(Date.now()),
+    };
+    const { client, queue } = makeQueueClient([ev]);
+    const { cardRenderer, finalized } = makeTrackingCards();
+    const store = await SessionStore.load(join(rootDir, "sessions_exp_silent.json"));
+
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      sessionStore: store,
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: join(rootDir, "wt_exp_silent"),
+        agentWorkspacePath: workspacePath,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3100,
+        readOnly: false,
+      },
+      botConfig: {
+        id: "team-agent",
+        name: "TeamAgent",
+        bot_open_id: "ou_bot",
+        backend: "antigravity",
+        runnerKey,
+        runtime: "agent_workspace",
+        model: "gemini-4-neon",
+        effort: "high",
+        group_lobby: {
+          chats: ["oc_multi"],
+          model: "gemini-4-neon",
+          effort: "medium",
+          ambient: true,
+        },
+      },
+    });
+
+    setTimeout(() => queue.close(), 80);
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+
+    expect(seenPrompts).toHaveLength(1);
+    expect(seenPrompts[0]).toContain("mentioned_bot:    yes");
+    expect(seenPrompts[0]).toContain("mentioned_others: Bob (ou_bob)");
+    expect(finalized).toHaveLength(1);
+    expect(finalized[0]!.finalText).not.toContain("[SILENT]");
+    expect(finalized[0]!.finalText).toContain("收到");
+  });
+
+  it("supports silent_triage wakes: 0 Feishu messages on false-positive, 1 top-level post + remapped self topic on real risk", async () => {
+    const runnerKey = `test-silent-triage-${Date.now()}`;
+    const workspacePath = join(rootDir, "ws_triage");
+    const sessionsDir = join(workspacePath, "sessions");
+    const reposDir = join(workspacePath, "repos");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+
+    let callIdx = 0;
+    const seenTopics: Array<{ threadId?: string; prompt: string }> = [];
+    let queueRef: AsyncQueue<LarkMessageEvent> | undefined;
+
+    registerRunner(runnerKey, () => ({
+      run(opts: RunOptions) {
+        if (opts.threadId !== "lobby-oc_ops") {
+          seenTopics.push({ threadId: opts.threadId, prompt: opts.prompt });
+          const events = (async function* (): AsyncGenerator<AgentStreamEvent> {
+            yield { type: "system_init", sessionId: "sess_topic_triage", raw: {} };
+            yield { type: "answer_snapshot", text: "Deep investigation started.", raw: {} };
+            yield { type: "result", stopReason: "SUCCESS", raw: {} };
+          })();
+          setTimeout(() => queueRef?.close(), 30);
+          return {
+            events,
+            done: Promise.resolve({ exitCode: 0, interrupted: false, sessionId: "sess_topic_triage" }),
+            kill: () => {},
+          };
+        }
+        callIdx += 1;
+        const turnNo = callIdx;
+        const events = (async function* (): AsyncGenerator<AgentStreamEvent> {
+          yield { type: "system_init", sessionId: "sess_lobby_triage", raw: {} };
+          const stateDir = join(sessionsDir, "lobby-oc_ops", ".larkway");
+          await mkdir(stateDir, { recursive: true });
+          if (turnNo === 1) {
+            // False positive -> completely silent, 0 Feishu calls!
+            await writeFile(
+              join(stateDir, "state.json"),
+              JSON.stringify({
+                status: "ready",
+                suppress_reply: true,
+                updated_at: new Date().toISOString(),
+              }),
+              "utf8",
+            );
+            yield { type: "answer_snapshot", text: "[SILENT]", raw: {} };
+          } else {
+            // Real risk -> post top-level alert & dispatch specialist topic on "self"!
+            await writeFile(
+              join(stateDir, "state.json"),
+              JSON.stringify({
+                status: "ready",
+                response_surface: {
+                  post: { mentions: [{ user_id: "ou_oncall", label: "OnCall" }] },
+                },
+                topic_dispatches: [
+                  { anchor_message_id: "self", prompt: "Inspect confirmed auth bypass on /api/v1/export" },
+                ],
+                updated_at: new Date().toISOString(),
+              }),
+              "utf8",
+            );
+            yield {
+              type: "answer_snapshot",
+              text: "🚨 Confirmed auth bypass on /api/v1/export; opening a dedicated topic to patch.",
+              raw: {},
+            };
+          }
+          yield { type: "result", stopReason: "SUCCESS", raw: {} };
+        })();
+        return {
+          events,
+          done: Promise.resolve({ exitCode: 0, interrupted: false, sessionId: "sess_lobby_triage" }),
+          kill: () => {},
+        };
+      },
+    }));
+
+    const wakeFalsePos: LarkMessageEvent = {
+      message_id: "synthetic-wake-fp-1",
+      chat_id: "oc_ops",
+      chat_type: "group",
+      larkway_trigger_type: "schedule",
+      larkway_silent_triage: true,
+      sender_id: "larkway-scheduler",
+      content: JSON.stringify({ text: "Check anomaly #1 (likely scanner noise)" }),
+      create_time: String(Date.now()),
+    };
+    const wakeRealRisk: LarkMessageEvent = {
+      message_id: "synthetic-wake-real-2",
+      chat_id: "oc_ops",
+      chat_type: "group",
+      larkway_trigger_type: "schedule",
+      larkway_silent_triage: true,
+      sender_id: "larkway-scheduler",
+      content: JSON.stringify({ text: "Check anomaly #2 (/api/v1/export 200)" }),
+      create_time: String(Date.now() + 10),
+    };
+
+    const { client, queue } = makeQueueClient([wakeFalsePos, wakeRealRisk]);
+    queueRef = queue;
+    const { cardRenderer, starts } = makeTrackingCards();
+    const topLevelPosts: Array<{ chatId: string; content: string }> = [];
+    const postClient = {
+      createPost: async (chatId: string, content: string) => {
+        topLevelPosts.push({ chatId, content });
+        return { messageId: "om_triage_alert_99" };
+      },
+      createPostReply: async () => ({ messageId: "om_reply_unused" }),
+      updatePost: async () => ({ messageId: "om_upd_unused" }),
+    };
+    const store = await SessionStore.load(join(rootDir, "sessions_triage.json"));
+
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      postClient,
+      sessionStore: store,
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: join(rootDir, "wt_triage"),
+        agentWorkspacePath: workspacePath,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3100,
+        readOnly: false,
+      },
+      botConfig: {
+        id: "ops-agent",
+        name: "OpsAgent",
+        bot_open_id: "ou_bot",
+        backend: "antigravity",
+        runnerKey,
+        runtime: "agent_workspace",
+        model: "gemini-4-neon",
+        effort: "high",
+        response_surface_prototype: {
+          enabled: true,
+          allowed_chats: [],
+          allowed_threads: [],
+          kill_switch: false,
+          post_outbound_enabled: true,
+          cardkit_streaming_enabled: false,
+          allow_agent_mentions: true,
+          denied_mention_open_ids: [],
+          allowed_mention_open_ids: [],
+        },
+        group_lobby: {
+          chats: ["oc_ops"],
+          model: "gemini-4-neon",
+          effort: "medium",
+          ambient: true,
+        },
+      },
+    });
+
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+
+    // Wake 1 (false positive) produced ZERO posts and ZERO cards;
+    // Wake 2 (real risk) posted ONE top-level alert post with @ou_oncall and opened topic on its real om_* id!
+    expect(topLevelPosts).toHaveLength(1);
+    expect(topLevelPosts[0]!.chatId).toBe("oc_ops");
+    expect(topLevelPosts[0]!.content).toContain("Confirmed auth bypass");
+    expect(topLevelPosts[0]!.content).toContain("ou_oncall");
+    expect(seenTopics).toHaveLength(1);
+    expect(seenTopics[0]!.threadId).toBe("om_triage_alert_99");
+    expect(starts).toEqual([
+      { anchorId: "om_triage_alert_99", replyInThread: true, threadId: "om_triage_alert_99" },
+    ]);
+  });
+
+  it("handles /ambient off|status|on out-of-band without invoking the model", async () => {
+    const { createServer } = await import("node:http");
+    const optOuts = new Map<string, boolean>();
+    const srv = createServer((req, res) => {
+      if (req.url === "/opt-out" && req.method === "GET") {
+        const obj: Record<string, { reason: string }> = {};
+        for (const [k, v] of optOuts.entries()) {
+          if (v) obj[k] = { reason: "test" };
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, opt_out_users: obj }));
+        return;
+      }
+      if (req.url === "/opt-out" && req.method === "POST") {
+        let body = "";
+        req.on("data", (c) => {
+          body += String(c);
+        });
+        req.on("end", () => {
+          const parsed = JSON.parse(body) as { user_id: string; opt_out: boolean };
+          optOuts.set(parsed.user_id, Boolean(parsed.opt_out));
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, user_id: parsed.user_id, opt_out: Boolean(parsed.opt_out) }));
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+    const addr = srv.address() as { port: number };
+
+    try {
+      const runnerKey = `test-ambient-cmd-${Date.now()}`;
+      let runnerCalls = 0;
+      registerRunner(runnerKey, () => ({
+        run() {
+          runnerCalls += 1;
+          throw new Error("should not run model on /ambient command");
+        },
+      }));
+
+      const evs: LarkMessageEvent[] = [
+        {
+          message_id: "om_amb_off",
+          chat_id: "oc_team",
+          chat_type: "group",
+          sender_id: "ou_carol",
+          content: JSON.stringify({ text: "@_user_1 /ambient off" }),
+          mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "TeamAgent" }],
+          create_time: String(Date.now()),
+        },
+        {
+          message_id: "om_amb_status",
+          chat_id: "oc_team",
+          chat_type: "group",
+          sender_id: "ou_carol",
+          content: JSON.stringify({ text: "@_user_1 /ambient" }),
+          mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "TeamAgent" }],
+          create_time: String(Date.now() + 10),
+        },
+        {
+          message_id: "om_amb_on",
+          chat_id: "oc_team",
+          chat_type: "group",
+          sender_id: "ou_carol",
+          content: JSON.stringify({ text: "@_user_1 /ambient on" }),
+          mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "TeamAgent" }],
+          create_time: String(Date.now() + 20),
+        },
+      ];
+      const { client, queue } = makeQueueClient(evs);
+      const { cardRenderer } = makeTrackingCards();
+      const postReplies: string[] = [];
+      const postClient = {
+        createPost: async () => ({ messageId: "om_unused" }),
+        createPostReply: async (_anchor: string, content: string) => {
+          postReplies.push(content);
+          return { messageId: `om_rep_${postReplies.length}` };
+        },
+        updatePost: async () => ({ messageId: "om_upd_unused" }),
+      };
+      const store = await SessionStore.load(join(rootDir, "sessions_amb.json"));
+      const handler = new BridgeHandler({
+        client,
+        cardRenderer,
+        postClient,
+        sessionStore: store,
+        conventions: {
+          runtime: "agent_workspace",
+          worktreesDir: join(rootDir, "wt_amb"),
+          agentWorkspacePath: join(rootDir, "ws_amb"),
+          workspaceSessionsDir: join(rootDir, "ws_amb", "sessions"),
+          workspaceReposPath: join(rootDir, "ws_amb", "repos"),
+          devHostname: "localhost",
+          portRangeStart: 3000,
+          portRangeEnd: 3100,
+          readOnly: false,
+        },
+        botConfig: {
+          id: "team-agent",
+          name: "TeamAgent",
+          bot_open_id: "ou_bot",
+          backend: "antigravity",
+          runnerKey,
+          runtime: "agent_workspace",
+          model: "gemini-4-neon",
+          effort: "high",
+          group_lobby: {
+            chats: ["oc_team"],
+            model: "gemini-4-neon",
+            effort: "medium",
+            ambient: true,
+            prefilter_url: `http://127.0.0.1:${addr.port}/prefilter`,
+          },
+        },
+      });
+      setTimeout(() => queue.close(), 120);
+      await handler.run();
+      await handler.whenAllTurnsSettled();
+
+      expect(runnerCalls).toBe(0);
+      expect(postReplies).toHaveLength(3);
+      expect(postReplies[0]).toContain("个人免主动打扰");
+      expect(postReplies[1]).toContain("已开启");
+      expect(postReplies[2]).toContain("恢复");
+      expect(optOuts.get("ou_carol")).toBe(false);
+    } finally {
+      srv.close();
+    }
+  });
 });

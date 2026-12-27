@@ -288,7 +288,7 @@ export const StateFileSchema = z.object({
   topic_dispatches: z
     .array(
       z.object({
-        anchor_message_id: z.string().trim().regex(/^om_[A-Za-z0-9_-]+$/),
+        anchor_message_id: z.string().trim().regex(/^(?:self|om_[A-Za-z0-9_-]+)$/),
         prompt: z.string().trim().min(1).max(20_000),
       }),
     )

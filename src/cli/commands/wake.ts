@@ -31,7 +31,7 @@ import type { CliContext } from "../types.js";
 const USAGE = `larkway wake — 给 bot 挂一次性闹钟(哑闹钟;到点 bridge 本地唤醒该 bot,docs/schedule.md)
 
 用法:
-  larkway wake <botId> --at <时间> --prompt "<唤醒指令>" [--note "<标签>"] [--chat <oc_...>] [--anchor <om_...>] [--display-text "<对外摘要>"] [--expire-after <分钟>]
+  larkway wake <botId> --at <时间> --prompt "<唤醒指令>" [--note "<标签>"] [--chat <oc_...>] [--anchor <om_...>] [--display-text "<对外摘要>"] [--silent-triage] [--expire-after <分钟>]
   larkway wake <botId> --list
 
 参数:
@@ -41,6 +41,7 @@ const USAGE = `larkway wake — 给 bot 挂一次性闹钟(哑闹钟;到点 brid
   --chat          目标群 chat_id;缺省用 bot yaml 的 schedule_chat_id
   --anchor        复用群里已发出的真实飞书消息 ID(om_...)作为唤醒锚点,不再额外发闹钟镜像贴
   --display-text  发闹钟镜像贴时对外展示的简短摘要(替代完整 --prompt,避免把内部提示词刷进群)
+  --silent-triage 静默预研判模式:不预先发闹钟贴;若 agent 判为无需打扰则 0 发消息,确认真风险再发一条精简主群结论
   --expire-after  错过触发点超过 N 分钟则作废不补发(缺省:恢复后照发,由被唤醒的 agent 自己核实时效)
   --list          列出该 bot 未触发的闹钟`;
 
@@ -52,12 +53,13 @@ interface ParsedArgs {
   chat?: string;
   anchor?: string;
   displayText?: string;
+  silentTriage: boolean;
   expireAfter?: number;
   list: boolean;
 }
 
 function parseArgs(args: string[]): ParsedArgs {
-  const out: ParsedArgs = { list: false };
+  const out: ParsedArgs = { list: false, silentTriage: false };
   for (let i = 0; i < args.length; i++) {
     const tok = args[i]!;
     switch (tok) {
@@ -78,6 +80,9 @@ function parseArgs(args: string[]): ParsedArgs {
         break;
       case "--display-text":
         out.displayText = args[++i];
+        break;
+      case "--silent-triage":
+        out.silentTriage = true;
         break;
       case "--expire-after": {
         const v = Number(args[++i]);
@@ -214,6 +219,7 @@ export async function run(ctx: CliContext, args: string[]): Promise<number> {
     ...(parsed.chat ? { chat_id: parsed.chat } : {}),
     ...(parsed.anchor ? { anchor_message_id: parsed.anchor } : {}),
     ...(parsed.displayText ? { display_text: parsed.displayText } : {}),
+    ...(parsed.silentTriage ? { silent_triage: true } : {}),
     ...(parsed.expireAfter !== undefined ? { expire_after: parsed.expireAfter } : {}),
     created_at: new Date().toISOString(),
   };

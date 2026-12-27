@@ -563,6 +563,13 @@ export const BotConfigSchema = z.object({
       allowed_bot_senders: z.array(z.string().min(1)).optional(),
       prefilter_url: z.string().url().optional(),
       prefilter_timeout_ms: z.number().int().min(50).max(20_000).optional(),
+      /**
+       * Optional turn-count reseed threshold scoped specifically to sticky
+       * `lobby-<chat_id>` sessions (0 disables; defaults to `sessionReseedTurns`).
+       * Keeps long-lived group lobby conversations fast without disturbing
+       * deep multi-turn topic sessions or lowering `group_lobby.effort`.
+       */
+      reseed_turns: z.number().int().nonnegative().optional(),
     })
     .strict()
     .optional(),

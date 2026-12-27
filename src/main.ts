@@ -335,6 +335,7 @@ async function runV2Mode({
       action: "deliver" | "drop";
       mergedText?: string;
     }>;
+    onAmbientSuperseded?: import("./lark/transport.js").LarkClientOptions["onAmbientSuperseded"];
   } {
     const lobbyChatList = cfg.group_lobby?.chats ?? [];
     const allowedChatIds =
@@ -379,11 +380,36 @@ async function runV2Mode({
             }
           }
         : undefined;
+    const supersedeUrl =
+      ambientChatIds && prefilterUrl
+        ? prefilterUrl.replace(/\/prefilter\/?$/, "/supersede")
+        : undefined;
+    const onAmbientSuperseded =
+      supersedeUrl && supersedeUrl !== prefilterUrl
+        ? (info: { chatId: string; senderId: string; messageId: string }) => {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 1500);
+            timer.unref?.();
+            void fetch(supersedeUrl, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                chat_id: info.chatId,
+                sender_id: info.senderId,
+                message_id: info.messageId,
+              }),
+              signal: ctrl.signal,
+            })
+              .catch(() => undefined)
+              .finally(() => clearTimeout(timer));
+          }
+        : undefined;
     return {
       allowedChatIds,
       ...(ambientChatIds ? { ambientChatIds } : {}),
       ...(ambientAllowedBotSenders ? { ambientAllowedBotSenders } : {}),
       ...(ambientPrefilter ? { ambientPrefilter } : {}),
+      ...(onAmbientSuperseded ? { onAmbientSuperseded } : {}),
     };
   }
 
@@ -1267,7 +1293,7 @@ async function runV2Mode({
         bot.id,
       ),
       log: (line) => console.log(`[schedule] ${line}`),
-      fire: async ({ prompt, note, chatId, source, id, occurrence, anchorMessageId, displayText }) => {
+      fire: async ({ prompt, note, chatId, source, id, occurrence, anchorMessageId, displayText, silentTriage }) => {
         const validAnchor =
           typeof anchorMessageId === "string" && /^om_[A-Za-z0-9_-]+$/.test(anchorMessageId)
             ? anchorMessageId
@@ -1284,6 +1310,27 @@ async function runV2Mode({
               chat_id: chatId,
               chat_type: "group",
               larkway_trigger_type: "schedule",
+              sender_id: SCHEDULE_SENDER_ID,
+              content: JSON.stringify({ text: prompt }),
+              create_time: String(Date.now()),
+            },
+            "schedule",
+          );
+        }
+        if (silentTriage) {
+          // Silent-first background triage: skip posting any upfront `⏰` mirror
+          // message into the group chat. The agent runs quietly; if it concludes
+          // no action is needed (`suppress_reply: true` / `[SILENT]`), zero
+          // Feishu messages are sent. If real action/risk is confirmed, handler.ts
+          // publishes one concise top-level post (and optional topic_dispatch).
+          const syntheticWakeId = `synthetic-wake-${safeIdempotencyKey(`schedule:${bot.id}:${id}:${occurrence}`)}`;
+          return client.ingestLocalEvent(
+            {
+              message_id: syntheticWakeId,
+              chat_id: chatId,
+              chat_type: "group",
+              larkway_trigger_type: "schedule",
+              larkway_silent_triage: true,
               sender_id: SCHEDULE_SENDER_ID,
               content: JSON.stringify({ text: prompt }),
               create_time: String(Date.now()),

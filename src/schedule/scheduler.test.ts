@@ -394,4 +394,34 @@ describe("BotScheduler config hot-reload", () => {
     expect(fired).toHaveLength(1);
     expect(fired[0]!.chatId).toBe("oc_new_default");
   });
+
+  it("forwards silent_triage flag from one-shot wake JSON to fire()", async () => {
+    const fired: FireRequest[] = [];
+    const scheduler = new BotScheduler({
+      botId: "test-bot",
+      botDir,
+      schedules: [],
+      defaultChatId: "oc_ops",
+      now: () => new Date("2026-07-17T00:01:00Z"),
+      log: () => undefined,
+      fire: async (req) => {
+        fired.push(req);
+        return true;
+      },
+    });
+    const wakesDir = path.join(botDir, "wakes");
+    await mkdir(wakesDir, { recursive: true });
+    await writeFile(
+      path.join(wakesDir, "wake-silent.json"),
+      JSON.stringify({
+        at: "2026-07-17T00:00:00Z",
+        prompt: "triage anomaly quietly",
+        silent_triage: true,
+      }),
+      "utf8",
+    );
+    await scheduler.tickOnce();
+    expect(fired).toHaveLength(1);
+    expect(fired[0]!.silentTriage).toBe(true);
+  });
 });

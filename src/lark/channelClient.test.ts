@@ -4474,4 +4474,156 @@ describe("ChannelClient — gap-fill window + paging (BL-55)", () => {
       vi.resetModules();
     }
   });
+
+  it("supersedes in-flight ambient messages, inherits prior text on bare @ follow-up, and dedupes near-duplicate @ resends", async () => {
+    const listeners = new Map<string, Array<(p: unknown) => void>>();
+    const fake = {
+      connect: vi.fn(async () => {}),
+      disconnect: vi.fn(async () => {}),
+      on(evt: string, fn: (p: unknown) => void) {
+        const list = listeners.get(evt) ?? [];
+        list.push(fn);
+        listeners.set(evt, list);
+      },
+      emit(evt: string, payload: unknown) {
+        for (const fn of listeners.get(evt) ?? []) fn(payload);
+      },
+    };
+    vi.resetModules();
+    vi.doMock("@larksuiteoapi/node-sdk", () => ({
+      DefaultCache,
+      createLarkChannel: () => fake,
+    }));
+    try {
+      const { ChannelClient } = await import("./channelClient.js");
+      let resolvePendingPrefilter: ((d: { action: "deliver" | "drop" }) => void) | undefined;
+      const supersededEvents: Array<{ chatId: string; senderId: string; messageId: string }> = [];
+      const client = new ChannelClient({
+        allowedChatIds: new Set(),
+        ambientChatIds: new Set(["oc_lobby"]),
+        ambientPrefilter: async (ev) => {
+          if (ev.message_id === "om_amb_slow") {
+            return new Promise((resolve) => {
+              resolvePendingPrefilter = resolve;
+            });
+          }
+          return { action: "deliver" };
+        },
+        onAmbientSuperseded: (info) => {
+          supersededEvents.push(info);
+        },
+        botOpenId: "ou_bot",
+        appId: "cli_x",
+        appSecret: "secret",
+        connectGraceMs: 0,
+        channelStaleMs: 0,
+        openChatDiscoveryMs: 0,
+      });
+
+      const received: Array<{ id: string; content: string }> = [];
+      const pump = (async () => {
+        for await (const ev of client.events()) {
+          received.push({ id: ev.message_id, content: ev.content });
+        }
+      })();
+      for (let i = 0; i < 50 && !listeners.has("message"); i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      // Scenario 1: User sends unmentioned text, fears no reply while prefilter is in-flight,
+      // and sends bare `@bot` -> prefilter ambient is superseded & bare `@bot` inherits text!
+      fake.emit("message", {
+        messageId: "om_amb_slow",
+        chatId: "oc_lobby",
+        chatType: "group",
+        senderId: "ou_alice",
+        mentionedBot: false,
+        content: "disable clickhouse completely",
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      fake.emit("message", {
+        messageId: "om_bare_at_alice",
+        chatId: "oc_lobby",
+        chatType: "group",
+        senderId: "ou_alice",
+        mentionedBot: true,
+        content: "@_user_1",
+        raw: {
+          message: {
+            message_id: "om_bare_at_alice",
+            chat_id: "oc_lobby",
+            chat_type: "group",
+            content: JSON.stringify({ text: "@_user_1" }),
+            mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "Bot" }],
+          },
+          sender: { sender_type: "user", sender_id: { open_id: "ou_alice" } },
+        },
+      });
+      resolvePendingPrefilter?.({ action: "deliver" });
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Scenario 2: User sends ambient question that already passed prefilter & dispatched,
+      // then sends bare `@bot` and near-duplicate `@bot <same question>` within 15s -> both deduped!
+      fake.emit("message", {
+        messageId: "om_amb_fast_bob",
+        chatId: "oc_lobby",
+        chatType: "group",
+        senderId: "ou_bob",
+        mentionedBot: false,
+        content: "which nginx 403 paths are safe to reopen now",
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      fake.emit("message", {
+        messageId: "om_bob_bare_at",
+        chatId: "oc_lobby",
+        chatType: "group",
+        senderId: "ou_bob",
+        mentionedBot: true,
+        content: "@_user_1",
+        raw: {
+          message: {
+            message_id: "om_bob_bare_at",
+            chat_id: "oc_lobby",
+            chat_type: "group",
+            content: JSON.stringify({ text: "@_user_1" }),
+            mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "Bot" }],
+          },
+          sender: { sender_type: "user", sender_id: { open_id: "ou_bob" } },
+        },
+      });
+      fake.emit("message", {
+        messageId: "om_bob_dup_resend",
+        chatId: "oc_lobby",
+        chatType: "group",
+        senderId: "ou_bob",
+        mentionedBot: true,
+        content: "@_user_1 which nginx 403 paths are safe to reopen now",
+        raw: {
+          message: {
+            message_id: "om_bob_dup_resend",
+            chat_id: "oc_lobby",
+            chat_type: "group",
+            content: JSON.stringify({ text: "@_user_1 which nginx 403 paths are safe to reopen now" }),
+            mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "Bot" }],
+          },
+          sender: { sender_type: "user", sender_id: { open_id: "ou_bob" } },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 25));
+
+      await client.close();
+      await pump;
+
+      expect(supersededEvents).toEqual([
+        { chatId: "oc_lobby", senderId: "ou_alice", messageId: "om_amb_slow" },
+      ]);
+      // Alice gets exactly 1 turn (om_bare_at_alice inheriting "disable clickhouse completely"),
+      // Bob gets exactly 1 turn (om_amb_fast_bob); bare @ and duplicate resend are deduped!
+      expect(received.map((r) => r.id)).toEqual(["om_bare_at_alice", "om_amb_fast_bob"]);
+      expect(received[0]!.content).toContain("disable clickhouse completely");
+    } finally {
+      vi.doUnmock("@larksuiteoapi/node-sdk");
+      vi.resetModules();
+    }
+  });
 });

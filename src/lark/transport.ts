@@ -67,6 +67,12 @@ export interface LarkMessageEvent {
    */
   reply_anchor_message_id?: string;
   /**
+   * When true on a locally synthesized schedule wake, the bridge runs the turn
+   * silently with zero upfront Feishu post/card and only emits a top-level
+   * message if the agent produces a non-silent actionable verdict.
+   */
+  larkway_silent_triage?: boolean;
+  /**
    * WP-0 perf: epoch ms at which the live WS channel handed this message to
    * larkway (after the node-sdk's own inbound debounce). Set only by
    * ChannelClient's live `message` callback — absent on gap-fill replays and
@@ -165,6 +171,12 @@ export interface LarkClientOptions {
    * (`drop`) on timeout/error so an outage never causes unprompted group spam.
    */
   ambientPrefilter?: (ev: LarkMessageEvent) => Promise<AmbientPrefilterResult>;
+  /**
+   * Optional best-effort hook invoked when an explicit `@bot` message arrives
+   * from a sender who has an unmentioned ambient message still waiting in
+   * `ambientPrefilter` (lets the sidecar cancel its debounce burst immediately).
+   */
+  onAmbientSuperseded?: (info: { chatId: string; senderId: string; messageId: string }) => void;
   botOpenId: string;
   /** Defaults to 'lark-cli' */
   larkCliPath?: string;
