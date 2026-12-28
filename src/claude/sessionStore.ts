@@ -40,6 +40,15 @@ const TOUCH_DEBOUNCE_MS = 1_000;
 // Types
 // ---------------------------------------------------------------------------
 
+export type SessionLifecycle = "processing" | "suspended" | "active" | "closed";
+
+const SESSION_LIFECYCLES: readonly string[] = [
+  "processing",
+  "suspended",
+  "active",
+  "closed",
+];
+
 /**
  * V2 SessionRecord.
  *
@@ -121,6 +130,18 @@ export interface SessionRecord {
   feishuThreadId?: string;
   /** Direct clickable Feishu AppLink (`https://applink.feishu.cn/client/thread/open?...`) to open this topic. */
   topicLink?: string;
+  /** Optional short semantic topic title declared by the agent in `.larkway/state.json`. */
+  title?: string;
+  /** Explicit 4-state session lifecycle (`processing` | `suspended` | `active` | `closed`). */
+  lifecycle?: SessionLifecycle;
+  /** When `lifecycle === "suspended"`, optional open_id (`ou_...`) or human role awaited. */
+  waitingOn?: string;
+  /** When `lifecycle === "suspended"`, concise one-line summary of the decision/input needed. */
+  blockingReason?: string;
+  /** Latest compact progress/step summary for proactive group pinned status board display. */
+  progressSummary?: string;
+  /** Dedup fingerprint for proactive-group main-chat `suspended` reminder posts. */
+  lastEscalatedFingerprint?: string;
   /**
    * BL-38 (poison-session self-heal): count of CONSECUTIVE turns on this thread
    * that ended by the idle watchdog (a confirmed hang). Incremented on each
@@ -209,6 +230,12 @@ interface StoredRecord {
   feishuThreadId?: string;
   /** Direct clickable Feishu AppLink (`https://applink.feishu.cn/client/thread/open?...`) to open this topic. */
   topicLink?: string;
+  title?: string;
+  lifecycle?: SessionLifecycle;
+  waitingOn?: string;
+  blockingReason?: string;
+  progressSummary?: string;
+  lastEscalatedFingerprint?: string;
   consecutiveStuckCount?: number;
   turnCount?: number;
   harvestedAt?: number;
@@ -504,6 +531,14 @@ export class SessionStore {
       ...(record.chatType !== undefined ? { chatType: record.chatType } : {}),
       ...(record.feishuThreadId !== undefined ? { feishuThreadId: record.feishuThreadId } : {}),
       ...(record.topicLink !== undefined ? { topicLink: record.topicLink } : {}),
+      ...(record.title !== undefined ? { title: record.title } : {}),
+      ...(record.lifecycle !== undefined ? { lifecycle: record.lifecycle } : {}),
+      ...(record.waitingOn !== undefined ? { waitingOn: record.waitingOn } : {}),
+      ...(record.blockingReason !== undefined ? { blockingReason: record.blockingReason } : {}),
+      ...(record.progressSummary !== undefined ? { progressSummary: record.progressSummary } : {}),
+      ...(record.lastEscalatedFingerprint !== undefined
+        ? { lastEscalatedFingerprint: record.lastEscalatedFingerprint }
+        : {}),
       // BL-38: only persist when > 0 — a 0/undefined counter is a clean thread,
       // so passing consecutiveStuckCount: 0 naturally clears the field on reset.
       ...(record.consecutiveStuckCount ? { consecutiveStuckCount: record.consecutiveStuckCount } : {}),
@@ -723,6 +758,14 @@ function isStoredRecord(value: unknown): value is StoredRecord {
     (v["chatType"] === undefined || typeof v["chatType"] === "string") &&
     (v["feishuThreadId"] === undefined || typeof v["feishuThreadId"] === "string") &&
     (v["topicLink"] === undefined || typeof v["topicLink"] === "string") &&
+    (v["title"] === undefined || typeof v["title"] === "string") &&
+    (v["lifecycle"] === undefined ||
+      (typeof v["lifecycle"] === "string" && SESSION_LIFECYCLES.includes(v["lifecycle"]))) &&
+    (v["waitingOn"] === undefined || typeof v["waitingOn"] === "string") &&
+    (v["blockingReason"] === undefined || typeof v["blockingReason"] === "string") &&
+    (v["progressSummary"] === undefined || typeof v["progressSummary"] === "string") &&
+    (v["lastEscalatedFingerprint"] === undefined ||
+      typeof v["lastEscalatedFingerprint"] === "string") &&
     (v["turnCount"] === undefined || typeof v["turnCount"] === "number") &&
     (v["harvestedAt"] === undefined || typeof v["harvestedAt"] === "number") &&
     (v["approxChars"] === undefined || typeof v["approxChars"] === "number") &&

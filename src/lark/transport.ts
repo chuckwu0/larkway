@@ -189,6 +189,33 @@ export interface LarkClientOptions {
     text: string;
     reason?: string;
   }) => Promise<void> | void;
+  /**
+   * Optional implicit-feedback hook invoked when `ambientPrefilter` returns
+   * `action: "drop"` for an unmentioned message in a proactive group.
+   */
+  onAmbientDropped?: (info: {
+    event: LarkMessageEvent;
+    text: string;
+    reason?: string;
+  }) => void;
+  /**
+   * Optional implicit-feedback hook invoked when an explicit `@bot` message
+   * arrives in an ambient-enabled proactive group main chat (for 60s FN matching).
+   */
+  onExplicitBotMention?: (info: {
+    event: LarkMessageEvent;
+    text: string;
+  }) => void;
+  /**
+   * Optional reaction event hook (`im.message.reaction.created_v1` / `deleted_v1`),
+   * used for implicit negative-reaction FP calibration on proactive replies.
+   */
+  onMessageReaction?: (info: {
+    messageId: string;
+    operatorOpenId: string;
+    emojiType: string;
+    action: "added" | "removed";
+  }) => void;
   botOpenId: string;
   /** Defaults to 'lark-cli' */
   larkCliPath?: string;

@@ -214,7 +214,7 @@ function renderStateContract(input: RenderPromptInput, full: boolean): string[] 
     "主卡展示当前进展与交付结论。进展写card_progress:{message_id:主卡触发message_id,text:摘要}，仅实质变化时更新。普通commentary不展示，不提供过程历史。",
     "需要单独回复运行中追加输入时，可用lark-cli的bot身份发新普通消息回复该message_id。主动重要补充、需要@人时也可发普通消息；带 --reply-in-thread 和稳定 --idempotency-key，真实@用at标签，且仅限回复当前话题自身的 thread_id/message_id（严禁跨楼回复话题外的其他群主区 om_ 消息以免劈出空话题）；不把这些答复重复写进主卡。发送不确定先核对，不换键盲发。",
     `纯文字回答不用写 state.json。需要结构化卡片时可写 ${target}。`,
-    "state.json: {status:\"ready\"|\"in_progress\"|\"failed\", last_message?:正文, error?:错误, updated_at?:当前ISO时间};原子替换,显式时间勿沿用旧值。status 描述任务结果,单次工具错误不等于任务失败。",
+    "state.json: {status:\"ready\"|\"in_progress\"|\"failed\", lifecycle?:\"processing\"|\"suspended\"|\"active\"|\"closed\", title?:短标题, waiting_on?:open_id或角色, blocking_reason?:卡点, last_message?:正文, error?:错误, updated_at?:当前ISO时间};原子替换,显式时间勿沿用旧值。需人确认/补充时设 lifecycle:\"suspended\";status 描述任务结果,单次工具错误不等于任务失败。",
     "可选字段: choices:[{label,value}](最多5个,单选按钮,value逐字回传;多项信息可直接文字提问),choice_prompt;content_blocks:[{type:\"markdown\",content}|{type:\"image\",img_key,alt?}](最多12块/4图,非空时覆盖正文,img_key须已上传)。",
     (input.peers?.length ?? 0) > 0
       ? "可选交互: response_surface:{post:{mentions:[{user_id}]}} 仅视觉@;handoffs:[{to,text}](最多3条,to为peer名,text自包含)由bridge发真实post并直递本地peer。"

@@ -23,7 +23,7 @@ import path from "node:path";
 import type { InboundClient } from "../lark/transport.js";
 import { larkEpochMs } from "../lark/transport.js";
 import { sanitizeOperatorMarkdown, type CardRenderer } from "../lark/card.js";
-import type { SessionStore } from "../claude/sessionStore.js";
+import type { SessionLifecycle, SessionStore } from "../claude/sessionStore.js";
 import {
   deriveSessionKey,
   isGroupLobbySessionKey,
@@ -135,6 +135,16 @@ import type { RuntimeEventPatch } from "./eventLog.js";
 import { decisionVersion } from "../lark/decisionVersion.js";
 import { InputDeliveryStore, renderSteeringInput, type InputDeliveryRecord } from "./inputDelivery.js";
 import { TaskCardProgress } from "./taskCardProgress.js";
+import {
+  extractPlanStepsFromToolUse,
+  formatPlanStepsChecklist,
+  summarizePlanStepsForBoard,
+} from "./planSteps.js";
+import {
+  deriveTopicDisplayTitle,
+  type AnnouncementBoardManager,
+} from "./announcementBoard.js";
+import type { AmbientFeedbackTracker } from "./ambientFeedback.js";
 import { COMMUNICATION_CONTRACT_VERSION } from "../agent/communication.js";
 import { safeIdempotencyKey } from "../lark/outboundPostClient.js";
 import { TurnPerfRecorder, type PerfSample } from "./perfLog.js";
@@ -147,6 +157,7 @@ import type {
   TaskHandleLifecyclePatch,
 } from "../tasklist/types.js";
 import {
+  DEFAULT_RESPONSE_SURFACE_PROTOTYPE,
   evaluateResponseSurfaceMentionPolicy,
   isResponseSurfaceCardKitAvailable,
   type ResponseSurfacePrototypeConfig,
@@ -438,6 +449,18 @@ export interface BridgeHandlerDeps {
    * bubble alongside the answer card; every failure degrades silently.
    */
   cotClient?: OutboundCotClient;
+  /**
+   * Optional proactive-group Feishu Native Group Announcement Live Status Board
+   * (`group_lobby.status_board`), aggregating `suspended` / `processing` /
+   * patrol heartbeat / recent `closed` topics per `group_lobby` chat inline
+   * inside Feishu's `📢 群公告` panel.
+   */
+  statusBoard?: AnnouncementBoardManager;
+  /**
+   * Optional implicit quality feedback tracker (`ambient-feedback.jsonl`) for
+   * proactive (`group_lobby`) groups.
+   */
+  ambientFeedback?: AmbientFeedbackTracker;
   /**
    * V2: L2 Agent Memory content (职能定义) — loaded from the bot's memory_file by
    * botLoader. Injected into the prompt as a `<agent-memory>` role preamble.
@@ -949,6 +972,8 @@ export class BridgeHandler {
     while (this.inFlightTurns.size > 0) {
       await Promise.all([...this.inFlightTurns]);
     }
+    await this.deps.statusBoard?.drainAll();
+    await this.deps.ambientFeedback?.flush();
   }
 
   private runtimeWarnings(): RuntimeRequirement[] {
@@ -1344,6 +1369,11 @@ export class BridgeHandler {
     ) {
       const lobbyKey = `lobby-${event.chat_id}`;
       if (lobbyKey !== key) candidates.push(lobbyKey);
+      this.deps.ambientFeedback?.recordStop({
+        chatId: event.chat_id,
+        operatorId: parseMessage(event).senderOpenId,
+        at: Date.now(),
+      });
     }
     let droppedCount = 0;
     for (const candidate of candidates) {
@@ -1822,6 +1852,7 @@ export class BridgeHandler {
         else this.deps.client.markUnhandled?.(id, { replay: !agentRunCompleted });
       }
     };
+    let settledThreadId: string | undefined;
     try {
     // Step 1: parse
     const parsed = parseMessage(event);
@@ -1914,6 +1945,7 @@ export class BridgeHandler {
     // (`threadId = messageId`), so an in-topic `/stop` arrives with
     // `root_id = messageId` (run()'s key = messageId, not the quoted root).
     stopKey = queueKey ? (mainChatQuote && !taskCardAnchorId ? threadId : queueKey) : undefined;
+    settledThreadId = threadId;
     // Inline leading commands (`/effort <level>`, `/swarm`, `/goal`, or combos
     // in either order): runs AFTER task-card rekeying so thread locks bind to
     // the final canonical `threadId`. Strips command prefixes from `parsed.text`
@@ -3290,15 +3322,31 @@ export class BridgeHandler {
         return lobbySurfaceCommitPromise;
       };
       let latestTaskCardProgress = "";
+      let latestPlanProgress = "";
       let latestSwarmProgress = "";
       const emitCombinedProgress = (): void => {
-        const parts = [latestTaskCardProgress, latestSwarmProgress].filter((p) => p.length > 0);
+        const includeToolPlan =
+          latestPlanProgress.length > 0 &&
+          (taskCardProgress?.latestPlanSteps.length ?? 0) === 0;
+        const parts = [
+          latestTaskCardProgress,
+          ...(includeToolPlan ? [latestPlanProgress] : []),
+          latestSwarmProgress,
+        ].filter((p) => p.length > 0);
         if (parts.length === 0) return;
         if (deferLobbySurface && !isSilentTriage) void commitLobbySurface();
         surface.handle({ type: "progress_snapshot", text: parts.join("\n\n"), raw: null });
       };
       taskCardProgress?.start((text) => {
         latestTaskCardProgress = text.trim();
+        if (!isLobbySession && parsed.raw.chat_type === "group") {
+          const boardSummary = taskCardProgress?.latestBoardSummary.trim();
+          if (boardSummary) {
+            this.deps.statusBoard?.updateTopicProgress(threadId, {
+              progressSummary: boardSummary,
+            });
+          }
+        }
         emitCombinedProgress();
       });
       if (!deferLobbySurface) {
@@ -3324,6 +3372,32 @@ export class BridgeHandler {
         (resolvedFeishuTopicId
           ? buildTopicDeepLink(parsed.chatId, resolvedFeishuTopicId)
           : undefined);
+      if (
+        isLobbySession &&
+        !explicitlyMentionedBot &&
+        !isSilentTriage &&
+        Boolean(this.deps.botConfig?.group_lobby?.chats?.includes(parsed.chatId))
+      ) {
+        this.deps.ambientFeedback?.noteProactiveTurnStarted({
+          chatId: parsed.chatId,
+          triggerMessageId: messageId,
+          triggerSenderId: senderOpenId,
+          text: parsed.text,
+        });
+      }
+      if (!isLobbySession && parsed.raw.chat_type === "group") {
+        this.deps.statusBoard?.noteTopicProcessing({
+          chatId: parsed.chatId,
+          threadId,
+          title: deriveTopicDisplayTitle({
+            declaredTitle: existing?.title,
+            rootText: existing?.rootText,
+            fallbackText: parsed.text,
+            threadId,
+          }),
+          ...(resolvedTopicLink ? { topicLink: resolvedTopicLink } : {}),
+        });
+      }
       let attempt = 0;
       // WP-10: a /stop that came while a stale-session retry waited for the
       // lane — the retry's runner is stopped as soon as it starts.
@@ -3441,7 +3515,12 @@ export class BridgeHandler {
         // (`topicDispatchLinkWaiters`), keeping the WP-10 model-first pre-runner
         // path completely unblocked (zero serial round trips before `run()`).
         let topicLinkProbePromise: Promise<void> | undefined;
-        if (!isLobbySession && parsed.raw.chat_type === "group" && this.topicDispatchLinkWaiters.has(settleMessageId)) {
+        if (
+          !isLobbySession &&
+          parsed.raw.chat_type === "group" &&
+          (this.topicDispatchLinkWaiters.has(settleMessageId) ||
+            this.deps.statusBoard?.isEnabledForChat(parsed.chatId) === true)
+        ) {
           topicLinkProbePromise = (async () => {
             if (!resolvedTopicLink && replyInThread && this.deps.messageLookup) {
               if (surfaceReady) await surfaceReady;
@@ -3452,6 +3531,11 @@ export class BridgeHandler {
                 resolvedTopicLink = buildTopicDeepLink(parsed.chatId, omt);
               } else if (refreshed?.messageLink) {
                 resolvedTopicLink = refreshed.messageLink;
+              }
+              if (resolvedTopicLink) {
+                this.deps.statusBoard?.updateTopicProgress(threadId, {
+                  topicLink: resolvedTopicLink,
+                });
               }
             }
             const pendingWaiter = this.topicDispatchLinkWaiters.get(settleMessageId);
@@ -4234,6 +4318,16 @@ export class BridgeHandler {
               toolsInFlight += 1;
               toolUseTotalCount += 1;
               lastToolName = ev.toolName;
+              const extractedSteps = extractPlanStepsFromToolUse(ev.toolName, ev.toolInput);
+              if (extractedSteps) {
+                latestPlanProgress = formatPlanStepsChecklist(extractedSteps);
+                if (!isLobbySession && parsed.raw.chat_type === "group") {
+                  this.deps.statusBoard?.updateTopicProgress(threadId, {
+                    progressSummary: summarizePlanStepsForBoard(extractedSteps),
+                  });
+                }
+                emitCombinedProgress();
+              }
             } else if (ev.type === "tool_result") {
               toolsInFlight = Math.max(0, toolsInFlight - 1);
               if (toolsInFlight === 0) lastToolName = undefined;
@@ -4471,13 +4565,38 @@ export class BridgeHandler {
           // before the 任务卡黑洞 check and the lifecycle writeback, which read
           // the claim it records. Never rejects (both hooks swallow).
           const declaredTaskHandle = reportedState?.task_handle;
+          const declaredLifecycle = reportedState?.lifecycle;
+          const inferredSuspendedFromReason =
+            declaredLifecycle === undefined &&
+            reportedState?.status === "ready" &&
+            typeof reportedState.blocking_reason === "string" &&
+            reportedState.blocking_reason.trim().length > 0;
+          const isDeclaredSuspended =
+            !stoppedByUser &&
+            !result.interrupted &&
+            reportedState?.status !== "failed" &&
+            (declaredLifecycle === "suspended" || inferredSuspendedFromReason);
+          // Track A (non-proactive group): when a topic finishes in `suspended`
+          // with a `blocking_reason` and already has a bound Feishu Task, route
+          // `blocking_reason` to the task's followers via blocked comment
+          // (without touching the group main chat or pinning anything).
+          const effectiveTaskBlockedSignal =
+            declaredTaskHandle?.blocked ??
+            (!isLobbyConfiguredChat &&
+            !isLobbySession &&
+            isDeclaredSuspended &&
+            reportedState?.blocking_reason &&
+            this.deps.taskHandleClaimedLookup?.(threadId) === true
+              ? reportedState.blocking_reason
+              : undefined);
           const runTaskSignals = async (): Promise<void> => {
             let bridgeCreatedTaskGuid: string | undefined;
             const taskSignalsStartedAt = Date.now();
             let taskSignalHookCalled = false;
             if (
-              declaredTaskHandle &&
-              (declaredTaskHandle.create || declaredTaskHandle.due || declaredTaskHandle.blocked) &&
+              (declaredTaskHandle?.create ||
+                declaredTaskHandle?.due ||
+                effectiveTaskBlockedSignal) &&
               this.deps.taskHandleDeclare &&
               botId
             ) {
@@ -4488,7 +4607,7 @@ export class BridgeHandler {
                 // lookup; unresolvable → chat-link fallback (explicit, never
                 // silent). Lookup cost is only paid on turns that declare create.
                 let topicLink: string | undefined;
-                if (declaredTaskHandle.create) {
+                if (declaredTaskHandle?.create) {
                   const direct = realTopicThreadId(parsed.raw.thread_id);
                   if (direct) {
                     topicLink = buildTopicDeepLink(parsed.chatId, direct);
@@ -4507,11 +4626,11 @@ export class BridgeHandler {
                   threadId,
                   chatId: parsed.chatId,
                   senderOpenId: parsed.senderOpenId || undefined,
-                  create: declaredTaskHandle.create,
-                  declaredGuid: declaredTaskHandle.guid,
-                  due: declaredTaskHandle.due,
-                  dueReason: declaredTaskHandle.due_reason,
-                  blocked: declaredTaskHandle.blocked,
+                  create: declaredTaskHandle?.create,
+                  declaredGuid: declaredTaskHandle?.guid,
+                  due: declaredTaskHandle?.due,
+                  dueReason: declaredTaskHandle?.due_reason,
+                  blocked: effectiveTaskBlockedSignal,
                   topicLink,
                   chatLink: `https://applink.feishu.cn/client/chat/open?openChatId=${parsed.chatId}`,
                 });
@@ -4896,6 +5015,135 @@ export class BridgeHandler {
             }
           }
           const now = Date.now();
+          const isGroupTopicTurn = !isLobbySession && parsed.raw.chat_type === "group";
+          const effectiveTopicTitle =
+            reportedState?.title ?? currentExisting?.title;
+          const workStillRunningEarly =
+            success &&
+            !failureReason &&
+            reportedStatus !== "ready" &&
+            ((result.backgroundTasksPending ?? 0) > 0 || reportedStatus === "in_progress");
+          let nextLifecycle: SessionLifecycle | undefined = currentExisting?.lifecycle;
+          if (success && !stoppedByUser) {
+            if (isDeclaredSuspended) {
+              nextLifecycle = "suspended";
+            } else if (declaredLifecycle) {
+              nextLifecycle = declaredLifecycle;
+            } else if (reportedState?.task_handle?.done === true) {
+              nextLifecycle = "closed";
+            } else if (workStillRunningEarly) {
+              nextLifecycle = "processing";
+            } else if (
+              currentExisting?.lifecycle === "suspended" ||
+              currentExisting?.lifecycle === "processing"
+            ) {
+              nextLifecycle = isGroupTopicTurn ? "closed" : "active";
+            }
+          }
+          const nextWaitingOn =
+            nextLifecycle === "suspended"
+              ? (reportedState?.waiting_on ?? currentExisting?.waitingOn)
+              : undefined;
+          const nextBlockingReason =
+            nextLifecycle === "suspended"
+              ? (reportedState?.blocking_reason ?? currentExisting?.blockingReason)
+              : undefined;
+          const nextProgressSummary =
+            nextLifecycle === "processing"
+              ? (taskCardProgress?.latestBoardSummary.trim() ||
+                  currentExisting?.progressSummary)
+              : undefined;
+          let nextEscalatedFingerprint =
+            nextLifecycle === "suspended"
+              ? currentExisting?.lastEscalatedFingerprint
+              : undefined;
+          // Track B (proactive Mission Pod group): when a specialist topic
+          // settles into `suspended`, emit ONE standardized main-chat reminder
+          // post with real `@` mention (when `waiting_on` is a permitted `ou_`)
+          // and a direct clickable `omt_*` topic deep link, deduplicated by
+          // blocker fingerprint.
+          if (
+            isGroupTopicTurn &&
+            isLobbyConfiguredChat &&
+            nextLifecycle === "suspended" &&
+            isDeclaredSuspended &&
+            this.deps.postClient
+          ) {
+            const displayTitle = deriveTopicDisplayTitle({
+              declaredTitle: effectiveTopicTitle,
+              rootText: currentExisting?.rootText ?? parsed.text,
+              fallbackText: parsed.text,
+              threadId,
+            });
+            const rawReason =
+              nextBlockingReason ||
+              (reportedState?.last_message ?? trustedAnswerText)
+                .replace(/\s+/g, " ")
+                .trim()
+                .slice(0, 140) ||
+              "需要人工确认后继续推进";
+            const fingerprint = `${nextWaitingOn ?? ""}|${rawReason}|${displayTitle}`;
+            if (fingerprint !== currentExisting?.lastEscalatedFingerprint) {
+              const isValidOpenId =
+                typeof nextWaitingOn === "string" &&
+                /^ou_[A-Za-z0-9_-]{8,}$/.test(nextWaitingOn.trim());
+              const mentionAllowed =
+                isValidOpenId &&
+                evaluateResponseSurfaceMentionPolicy(
+                  prototypeConfig ?? DEFAULT_RESPONSE_SURFACE_PROTOTYPE,
+                  nextWaitingOn!.trim(),
+                ).allowed;
+              const postMentions = mentionAllowed
+                ? [{ userId: nextWaitingOn!.trim() }]
+                : [];
+              const rolePrefix =
+                !isValidOpenId && nextWaitingOn?.trim()
+                  ? `@${nextWaitingOn.trim()} `
+                  : "";
+              const reminderText =
+                `⏸ 专项话题等待确认：${displayTitle}\n` +
+                `${rolePrefix}${sanitizeOperatorMarkdown(rawReason)}`;
+              const reminderLinks = resolvedTopicLink
+                ? [{ text: "👉 点击直达专项话题拍板", href: resolvedTopicLink }]
+                : [];
+              try {
+                await this.deps.postClient.createPost(
+                  parsed.chatId,
+                  buildPostContent({
+                    text: reminderText,
+                    mentions: postMentions,
+                    links: reminderLinks,
+                  }),
+                  {
+                    idempotencyKey: safeIdempotencyKey(
+                      `suspended-escalate:${botId ?? "default"}:${threadId}:${settleMessageId}`,
+                    ),
+                  },
+                );
+                nextEscalatedFingerprint = fingerprint;
+                await recordEvent({
+                  status: "running",
+                  appendPath: "主动群阻塞提醒",
+                  reason: "专项话题进入 suspended，已向群主区发送待确认提醒。",
+                });
+              } catch (err) {
+                console.warn(
+                  "[bridge.handler] proactive suspended main-chat reminder failed:",
+                  err,
+                );
+              }
+            }
+          }
+          const sessionLifecycleFields = {
+            ...(effectiveTopicTitle !== undefined ? { title: effectiveTopicTitle } : {}),
+            ...(nextLifecycle !== undefined ? { lifecycle: nextLifecycle } : {}),
+            ...(nextWaitingOn !== undefined ? { waitingOn: nextWaitingOn } : {}),
+            ...(nextBlockingReason !== undefined ? { blockingReason: nextBlockingReason } : {}),
+            ...(nextProgressSummary !== undefined ? { progressSummary: nextProgressSummary } : {}),
+            ...(nextEscalatedFingerprint !== undefined
+              ? { lastEscalatedFingerprint: nextEscalatedFingerprint }
+              : {}),
+          };
 
           if (stuckResetTriggered) {
             // BL-38 × 批H H1: this thread has ended by the idle watchdog on
@@ -4957,17 +5205,18 @@ export class BridgeHandler {
               approxChars: turnToolResultChars + trustedAnswerText.length,
               ...(resolvedFeishuTopicId ? { feishuThreadId: resolvedFeishuTopicId } : {}),
               ...(resolvedTopicLink ? { topicLink: resolvedTopicLink } : {}),
+              ...sessionLifecycleFields,
+              ...(parsed.chatId ? { chatId: parsed.chatId } : {}),
+              // 2026-07-17 p2p message-loss fix: persist the chat's type
+              // alongside chatId so ChannelClient.seedTrackedChats can
+              // mark a p2p chat gap-fillable across restarts (p2p is
+              // invisible to bot chat-list discovery).
+              ...(typeof parsed.raw.chat_type === "string" && parsed.raw.chat_type
+                ? { chatType: parsed.raw.chat_type }
+                : {}),
               ...(isTopLevel || parsed.raw.larkway_trigger_type === "topic_dispatch"
                 ? {
                     rootText: parsed.text.slice(0, 200),
-                    chatId: parsed.chatId,
-                    // 2026-07-17 p2p message-loss fix: persist the chat's type
-                    // alongside chatId so ChannelClient.seedTrackedChats can
-                    // mark a p2p chat gap-fillable across restarts (p2p is
-                    // invisible to bot chat-list discovery).
-                    ...(typeof parsed.raw.chat_type === "string" && parsed.raw.chat_type
-                      ? { chatType: parsed.raw.chat_type }
-                      : {}),
                   }
                 : {}),
             });
@@ -4983,14 +5232,19 @@ export class BridgeHandler {
               lastActiveTs: now,
               senderOpenId,
               rootText: currentExisting.rootText,
-              chatId: currentExisting.chatId,
-              chatType: currentExisting.chatType,
+              chatId: currentExisting.chatId ?? (parsed.chatId || undefined),
+              chatType:
+                currentExisting.chatType ??
+                (typeof parsed.raw.chat_type === "string" && parsed.raw.chat_type
+                  ? parsed.raw.chat_type
+                  : undefined),
               ...(resolvedFeishuTopicId ?? currentExisting.feishuThreadId
                 ? { feishuThreadId: resolvedFeishuTopicId ?? currentExisting.feishuThreadId }
                 : {}),
               ...(resolvedTopicLink ?? currentExisting.topicLink
                 ? { topicLink: resolvedTopicLink ?? currentExisting.topicLink }
                 : {}),
+              ...sessionLifecycleFields,
               // Resume gate stamp: the turn that just completed ran under the
               // CURRENT workspace path, so the (possibly new) sessionId belongs
               // to it — re-stamp rather than preserve.
@@ -5037,6 +5291,9 @@ export class BridgeHandler {
               lastActiveTs: forceFreshSession ? currentExisting.lastActiveTs : now,
               consecutiveStuckCount: nextStuckCount,
             });
+          }
+          if (isGroupTopicTurn) {
+            this.deps.statusBoard?.settleTopicTurn(parsed.chatId, threadId);
           }
 
           // Step 4f: finalize card.
@@ -5454,7 +5711,12 @@ export class BridgeHandler {
             !failureReason &&
             reportedStatus !== "ready" &&
             ((result.backgroundTasksPending ?? 0) > 0 || reportedStatus === "in_progress");
-          const neutralTitle = workStillRunning ? "⏳ 进行中" : undefined;
+          const neutralTitle =
+            nextLifecycle === "suspended" && success && !failureReason
+              ? "⏸ 等待确认"
+              : workStillRunning
+                ? "⏳ 进行中"
+                : undefined;
 
           await fs.mkdir(path.join(worktreePath, ".larkway"), { recursive: true });
           await fs.writeFile(path.join(worktreePath, ".larkway", "decision.json"), JSON.stringify({
@@ -5485,6 +5747,13 @@ export class BridgeHandler {
           const finalizeCard = async (): Promise<void> => {
             if (isSilentTriage) {
               await removeProcessingReactionPreRunner();
+              if (isLobbyConfiguredChat) {
+                void this.deps.statusBoard?.notePatrolHeartbeat({
+                  chatId: parsed.chatId,
+                  silentSuppressed: isSilentTriageSuppressed,
+                  ...(isSilentTriageSuppressed ? {} : { summary: effectiveSanitizedBody }),
+                });
+              }
               if (isSilentTriageSuppressed) {
                 await recordEvent({
                   status: "running",
@@ -5513,6 +5782,9 @@ export class BridgeHandler {
               !card
             ) {
               await removeProcessingReactionPreRunner();
+              if (isLobbySession && isLobbyConfiguredChat && !explicitlyMentionedBot) {
+                this.deps.ambientFeedback?.clearSilentProactiveTurn(parsed.chatId, messageId);
+              }
               await recordEvent({
                 status: "running",
                 appendPath: reportedState?.react_emoji ? "表情轻反馈" : "静默旁听",
@@ -5525,6 +5797,18 @@ export class BridgeHandler {
             }
             if (deferLobbySurface && !cardKitProgress && !card) {
               await commitLobbySurface();
+            }
+            if (isLobbySession && isLobbyConfiguredChat && !explicitlyMentionedBot && !isSilentTriage) {
+              const replyMessageId = cardKitProgress?.messageId ?? card?.messageId;
+              if (replyMessageId) {
+                this.deps.ambientFeedback?.noteProactiveReplyDelivered({
+                  chatId: parsed.chatId,
+                  triggerMessageId: messageId,
+                  replyMessageId,
+                  triggerSenderId: senderOpenId,
+                  text: parsed.text,
+                });
+              }
             }
             if (cardKitProgress) {
               const declaredMentions = reportedState?.response_surface?.post?.mentions ?? [];
@@ -6248,6 +6532,9 @@ export class BridgeHandler {
       // here — releasing the message as UNHANDLED instead of stranding it
       // in-flight forever. Idempotent: only the FIRST settle() wins.
       settle(false);
+      if (settledThreadId) {
+        this.deps.statusBoard?.settleTopicTurn(event.chat_id, settledThreadId);
+      }
       // WP-8: handleOne never resolves ahead of its task-signal chain (the
       // success and error paths already joined it; this covers any other exit).
       if (taskSignalsSettled) await taskSignalsSettled;

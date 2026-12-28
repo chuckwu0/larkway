@@ -90,11 +90,13 @@ Codex 使用原生 `final_answer` 通道：已知 final phase 的消息直接流
 
 | 字段 | 协议 |
 |---|---|
-| `status` | `ready`、`in_progress`、`failed`；由 Agent 描述任务结果 |
+| `status` | `ready`、`in_progress`、`failed`；由 Agent 描述任务结果（若写入 `suspended` / `waiting_human` / `waiting_for_input`，bridge 兼容归一为 `status: "ready"` 并自动记 `lifecycle: "suspended"`） |
+| `lifecycle` / `title` | 可选会话生命周期（`processing`、`suspended`、`active`、`closed`）与短语义标题（最多 120 字符）；`suspended` 表示本轮已收尾但正等待人工确认/补充输入，卡片头默认标 `⏸ 等待确认` |
+| `waiting_on` / `blocking_reason` | `lifecycle: "suspended"` 时可选声明待响应对象（`ou_...` 或角色说明）与一句话阻塞原因；在启用 `group_lobby` 的群中同步高亮至该群原生群公告状态面板并按需发一条带真实 `omt_` 深链的顶层提醒，在普通群中不发群主区消息（仅在已关联 `task_handle` 且未另写 `blocked` 时机械同步阻塞评论） |
 | `last_message` / `error` | 可选正文覆盖 / 错误说明；业务链接直接写在正文里 |
 | `choices` / `choice_prompt` | 最多 5 个 `{label,value}` 单选按钮，点击后 `value` 逐字回传；多项信息可以文字提问 |
 | `content_blocks` | 有序 markdown/image 块，最多 12 块、其中最多 4 图；非空时为主正文，图片 `img_key` 由 Agent 取得 |
-| `card_progress` | 可选 `{message_id,text}`，当前主卡的简短进展，文本最多 2,000 字符；不改变业务状态 |
+| `card_progress` | 可选 `{message_id,text,plan_steps?}`，当前主卡的简短进展（文本最多 2,000 字符，可选最多 6 条 `{title,status}` 步骤清单）；运行中临时展示，`finalize` 时自动隐藏，不改变业务状态 |
 | `response_surface.post.mentions` | `{user_id}` 数组，仅用于视觉 @ |
 | `handoffs` | 最多 3 个 `{to,text}`；bridge 发带真实 at 标签的 post 并直递本地 peer，`text` 自包含 |
 | `suppress_reply` / `react_emoji` | 群主区常驻会话（`lobby-<chat_id>`）可选：静默结束本轮不创建卡片，或仅给触发消息添加表情回应 |

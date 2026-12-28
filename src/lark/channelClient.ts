@@ -45,6 +45,11 @@ import {
   realTopicThreadId,
   type MessageLookupClient,
 } from "./messageLookupClient.js";
+import {
+  ChannelAnnouncementBoardClient,
+  type OutboundAnnouncementBoardClient,
+  type OutboundAnnouncementLarkChannel,
+} from "./channelAnnouncementClient.js";
 import { extractText, isStopCommand } from "./message.js";
 import type { OutboundCardClient } from "./outboundCardClient.js";
 import type { OutboundPostClient } from "./outboundPostClient.js";
@@ -503,6 +508,15 @@ interface LarkChannel extends OutboundLarkChannel {
   botIdentity?: { openId?: string; name?: string } | null;
   on(event: "message", handler: (msg: ChannelNormalizedMessage) => void): void;
   on(event: "cardAction", handler: (evt: ChannelCardAction) => void): void;
+  on(
+    event: "reaction",
+    handler: (evt: {
+      messageId: string;
+      operator?: { openId?: string };
+      emojiType: string;
+      action: "added" | "removed";
+    }) => void,
+  ): void;
   on(event: "reconnecting" | "reconnected", handler: () => void): void;
   on(event: "error", handler: (err: { code?: string; message?: string }) => void): void;
   connect(): Promise<void>;
@@ -1162,6 +1176,8 @@ export class ChannelClient {
   private cotClient: ChannelCotClient | null = null;
   /** Lazily built single-message lookup client (v4 任务派单 root-type probe). */
   private messageLookupClient: ChannelMessageLookupClient | null = null;
+  /** Lazily built Feishu Native Group Announcement status board client (`group_lobby.status_board`). */
+  private announcementBoardClient: ChannelAnnouncementBoardClient | null = null;
 
   constructor(opts: LarkClientOptions) {
     if (!opts.appId || !opts.appSecret) {
@@ -1302,6 +1318,9 @@ export class ChannelClient {
     ambientPrefilter?: LarkClientOptions["ambientPrefilter"];
     onAmbientSuperseded?: LarkClientOptions["onAmbientSuperseded"];
     onAmbientAbsorbed?: LarkClientOptions["onAmbientAbsorbed"];
+    onAmbientDropped?: LarkClientOptions["onAmbientDropped"];
+    onExplicitBotMention?: LarkClientOptions["onExplicitBotMention"];
+    onMessageReaction?: LarkClientOptions["onMessageReaction"];
   }): void {
     this.opts.allowedChatIds = patch.allowedChatIds;
     this.opts.ambientChatIds = patch.ambientChatIds;
@@ -1309,6 +1328,9 @@ export class ChannelClient {
     this.opts.ambientPrefilter = patch.ambientPrefilter;
     this.opts.onAmbientSuperseded = patch.onAmbientSuperseded;
     this.opts.onAmbientAbsorbed = patch.onAmbientAbsorbed;
+    this.opts.onAmbientDropped = patch.onAmbientDropped;
+    this.opts.onExplicitBotMention = patch.onExplicitBotMention;
+    this.opts.onMessageReaction = patch.onMessageReaction;
     const hasAmbient = (patch.ambientChatIds?.size ?? 0) > 0;
     const groupAllowlist =
       patch.allowedChatIds.size > 0
@@ -1476,6 +1498,14 @@ export class ChannelClient {
           if (liveAmbientChats!.has(ev.chat_id) && realTopicThreadId(ev.thread_id) === undefined) {
             const senderId = senderIdString(ev);
             if (senderId) {
+              try {
+                this.opts.onExplicitBotMention?.({
+                  event: ev,
+                  text: extractText(ev).trim(),
+                });
+              } catch {
+                /* best-effort implicit FN feedback hook */
+              }
               const senderKey = `${ev.chat_id}:${senderId}`;
               const pending = this.pendingAmbientBySender.get(senderKey);
               if (pending && wsAt - pending.arrivedAt <= AMBIENT_FOLLOWUP_WINDOW_MS) {
@@ -1692,6 +1722,17 @@ export class ChannelClient {
                 }
                 if (decision.action !== "deliver") {
                   this.seenMessageIds.add(ev.message_id);
+                  if (senderId && this.opts.onAmbientDropped) {
+                    try {
+                      this.opts.onAmbientDropped({
+                        event: ev,
+                        text: ambientText || extractText(ev).trim(),
+                        reason: "reason" in decision ? decision.reason : undefined,
+                      });
+                    } catch {
+                      /* best-effort implicit FN feedback hook */
+                    }
+                  }
                   return;
                 }
                 if (this.seenMessageIds.has(ev.message_id) || this.inFlightMessageIds.has(ev.message_id)) {
@@ -1748,6 +1789,21 @@ export class ChannelClient {
     channel.on("cardAction", (evt) => {
       if (this.closed) return;
       this.handleCardAction(evt, log);
+    });
+    channel.on("reaction", (evt) => {
+      if (this.closed || !this.opts.onMessageReaction) return;
+      const operatorOpenId = evt?.operator?.openId ?? "";
+      if (!evt?.messageId || !evt?.emojiType || !operatorOpenId) return;
+      try {
+        this.opts.onMessageReaction({
+          messageId: evt.messageId,
+          operatorOpenId,
+          emojiType: evt.emojiType,
+          action: evt.action === "removed" ? "removed" : "added",
+        });
+      } catch {
+        /* best-effort reaction feedback hook */
+      }
     });
     // Stability signals — the whole point of the swap. Never exit the process.
     channel.on("reconnecting", () => {
@@ -1974,6 +2030,20 @@ export class ChannelClient {
       });
     }
     return this.postClient;
+  }
+
+  /**
+   * Return an OutboundAnnouncementBoardClient bound to this client's channel handle
+   * (`group_lobby.status_board` per-group native `docx` Group Announcement live board).
+   */
+  outboundAnnouncementBoardClient(): OutboundAnnouncementBoardClient {
+    if (!this.announcementBoardClient) {
+      this.announcementBoardClient = new ChannelAnnouncementBoardClient({
+        resolveChannel: () =>
+          this.channel as unknown as OutboundAnnouncementLarkChannel | null,
+      });
+    }
+    return this.announcementBoardClient;
   }
 
   /**

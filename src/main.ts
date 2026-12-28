@@ -11,6 +11,8 @@ import { silentSdkLogger, compactErrorText } from "./lark/sdkLogger.js";
 import { SessionStore } from "./claude/sessionStore.js";
 import { BridgeHandler } from "./bridge/handler.js";
 import { appendContextInboxEntry, resolveLobbyContextInboxPath } from "./bridge/contextInbox.js";
+import { AnnouncementBoardManager, resolveStatusBoardPolicy } from "./bridge/announcementBoard.js";
+import { AmbientFeedbackTracker } from "./bridge/ambientFeedback.js";
 import { LocalHandoffRegistry } from "./bridge/localHandoff.js";
 import { upsertRuntimeEvent } from "./bridge/eventLog.js";
 import { appendPerfSample } from "./bridge/perfLog.js";
@@ -311,6 +313,8 @@ async function runV2Mode({
     stallDetector: StallDetector | undefined;
     /** Dumb-alarm-clock scheduler (docs/schedule.md) — always constructed; a bot with no cron entries and an empty wakes/ dir ticks as a no-op. */
     scheduler: BotScheduler;
+    /** Proactive-group native Group Announcement Agent Info Dashboard (`group_lobby.status_board`). */
+    statusBoard: AnnouncementBoardManager;
     /** Liveness heartbeat interval (status.json). Armed after wiring; unref()-ed. */
     statusTimer: ReturnType<typeof setInterval> | null;
     /**
@@ -331,6 +335,7 @@ async function runV2Mode({
     absorbDeps?: {
       workspaceSessionsDir?: string;
       addReaction?: (messageId: string, emojiType: string) => Promise<void>;
+      ambientFeedback?: AmbientFeedbackTracker;
     },
   ): {
     allowedChatIds: Set<string>;
@@ -339,6 +344,9 @@ async function runV2Mode({
     ambientPrefilter?: import("./lark/transport.js").LarkClientOptions["ambientPrefilter"];
     onAmbientSuperseded?: import("./lark/transport.js").LarkClientOptions["onAmbientSuperseded"];
     onAmbientAbsorbed?: import("./lark/transport.js").LarkClientOptions["onAmbientAbsorbed"];
+    onAmbientDropped?: import("./lark/transport.js").LarkClientOptions["onAmbientDropped"];
+    onExplicitBotMention?: import("./lark/transport.js").LarkClientOptions["onExplicitBotMention"];
+    onMessageReaction?: import("./lark/transport.js").LarkClientOptions["onMessageReaction"];
   } {
     const lobbyChatList = cfg.group_lobby?.chats ?? [];
     const allowedChatIds =
@@ -450,6 +458,65 @@ async function runV2Mode({
             }
           }
         : undefined;
+    const feedbackEnabled =
+      Boolean(ambientChatIds) &&
+      cfg.group_lobby?.feedback_log !== false &&
+      Boolean(absorbDeps?.ambientFeedback);
+    const extractSenderOpenId = (ev: import("./lark/transport.js").LarkMessageEvent): string => {
+      const rawSender = ev.sender_id;
+      if (typeof rawSender === "string") return rawSender;
+      if (rawSender && typeof rawSender === "object" && typeof rawSender["open_id"] === "string") {
+        return String(rawSender["open_id"]);
+      }
+      return "";
+    };
+    const onAmbientDropped = feedbackEnabled
+      ? (info: {
+          event: import("./lark/transport.js").LarkMessageEvent;
+          text: string;
+          reason?: string;
+        }) => {
+          const senderId = extractSenderOpenId(info.event);
+          if (!senderId) return;
+          absorbDeps!.ambientFeedback!.recordDrop({
+            chatId: info.event.chat_id,
+            senderId,
+            messageId: info.event.message_id,
+            text: info.text,
+            reason: info.reason,
+          });
+        }
+      : undefined;
+    const onExplicitBotMention = feedbackEnabled
+      ? (info: {
+          event: import("./lark/transport.js").LarkMessageEvent;
+          text: string;
+        }) => {
+          const senderId = extractSenderOpenId(info.event);
+          if (!senderId) return;
+          absorbDeps!.ambientFeedback!.recordExplicitMention({
+            chatId: info.event.chat_id,
+            senderId,
+            messageId: info.event.message_id,
+            text: info.text,
+          });
+        }
+      : undefined;
+    const onMessageReaction = feedbackEnabled
+      ? (info: {
+          messageId: string;
+          operatorOpenId: string;
+          emojiType: string;
+          action: "added" | "removed";
+        }) => {
+          absorbDeps!.ambientFeedback!.recordReaction({
+            messageId: info.messageId,
+            operatorId: info.operatorOpenId,
+            emojiType: info.emojiType,
+            action: info.action,
+          });
+        }
+      : undefined;
     return {
       allowedChatIds,
       ...(ambientChatIds ? { ambientChatIds } : {}),
@@ -457,6 +524,9 @@ async function runV2Mode({
       ...(ambientPrefilter ? { ambientPrefilter } : {}),
       ...(onAmbientSuperseded ? { onAmbientSuperseded } : {}),
       ...(onAmbientAbsorbed ? { onAmbientAbsorbed } : {}),
+      ...(onAmbientDropped ? { onAmbientDropped } : {}),
+      ...(onExplicitBotMention ? { onExplicitBotMention } : {}),
+      ...(onMessageReaction ? { onMessageReaction } : {}),
     };
   }
 
@@ -631,12 +701,18 @@ async function runV2Mode({
 
     // Inbound transport — Channel SDK only. In-process WS (robust reconnect,
     // no 1006/3003 self-kill, no subscribe subprocess). Needs raw appId+appSecret.
+    const ambientFeedback = new AmbientFeedbackTracker({
+      botId: bot.id,
+      botOpenId: bot.bot_open_id,
+      filePath: path.join(botDir, "ambient-feedback.jsonl"),
+    });
     let clientRef: ChannelClient | undefined;
     const absorbDeps = {
       workspaceSessionsDir,
       addReaction: async (messageId: string, emojiType: string) => {
         await clientRef?.addMessageReaction(messageId, emojiType);
       },
+      ambientFeedback,
     };
     const initialInboundGate = buildChannelInboundGate(
       bot.id,
@@ -762,6 +838,29 @@ async function runV2Mode({
       bot.cot !== "off" && bot.cotSurface === "bubble"
         ? client.outboundCotClient()
         : undefined;
+    const lobbyStorageRoot = workspaceSessionsDir ?? worktreesDir;
+    const peerDisplayNames = bot.peers
+      .map((pid) => healthyBots.find((b) => b.id === pid)?.name)
+      .filter((n): n is string => Boolean(n));
+    const statusBoard = new AnnouncementBoardManager({
+      botId: bot.id,
+      botName: bot.name,
+      botDescription: bot.description,
+      peerNames: peerDisplayNames,
+      sessionStore,
+      client: client.outboundAnnouncementBoardClient(),
+      resolveLobbyDir: (chatId) => path.join(lobbyStorageRoot, `lobby-${chatId}`),
+      getChatPolicy: (chatId) =>
+        resolveStatusBoardPolicy(
+          bot.group_lobby?.status_board,
+          Boolean(bot.group_lobby?.chats?.includes(chatId)),
+        ),
+      isAmbientEnabled: () => bot.group_lobby?.ambient !== false,
+      getChatSchedules: (chatId) =>
+        (bot.schedules ?? []).filter(
+          (s) => (s.chat_id ?? bot.schedule_chat_id) === chatId,
+        ),
+    });
 
     // Task-handle (docs/task-handle.md v2: team-shared single tasklist).
     // No `enabled` flag gates this — the real gate is whether a LIVE guid
@@ -1279,6 +1378,8 @@ async function runV2Mode({
       cardKitClient,
       cotClient,
       postClient,
+      statusBoard,
+      ambientFeedback,
       inspectIdleProcess: inspectActiveChildProcess,
       // v4 任务派单 root-type probe (docs/task-handle.md §15.4) — lazy channel
       // resolution, best-effort by the client's own contract, no config gate
@@ -1454,7 +1555,7 @@ async function runV2Mode({
     const inst: BotInstance = {
       bot, client, sessionStore, cardRenderer, handler, housekeeping,
       taskCommentPoller, stallDetector, scheduler, codexPool, claudePool, piPool,
-      statusTimer: null, avatar: undefined, refreshRuntimeConfig,
+      statusBoard, statusTimer: null, avatar: undefined, refreshRuntimeConfig,
     };
     instances.push(inst);
 
@@ -1742,11 +1843,15 @@ async function runV2Mode({
     });
   }
 
-  // ── Arm liveness heartbeats (status.json) ────────────────────────────────
+  // ── Arm liveness heartbeats & initial proactive Agent Info Dashboards ─────
   // After boot reconcile (channels connected), start each bot's status.json
-  // heartbeat. First write is immediate so the Web 管理面 reflects the bot at boot.
+  // heartbeat and schedule an initial sync of each proactive group's native
+  // `📢 群公告` Agent Info Dashboard (skipped with zero writes if unchanged).
   for (const inst of instances) {
     startStatusHeartbeat(inst);
+    for (const chatId of inst.bot.group_lobby?.chats ?? []) {
+      inst.statusBoard.scheduleRefresh(chatId);
+    }
   }
 
   // ── Arm zero-restart bots/*.yaml watcher (inbound allowlists + runtime knobs)

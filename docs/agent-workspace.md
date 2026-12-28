@@ -135,7 +135,12 @@ workspace: /abs/path/to/project
   常驻会话 `sessions/lobby-<chat_id>/`，与单聊 `sessions/p2p-<chat_id>/` 使用
   同一套 `transcript.md`、`summary.md`、`.larkway/state.json` 与 GC 豁免规则，
   不新增额外目录；通过 `topic_dispatches` 开启或续接的专项任务仍落地为标准
-  `sessions/om_<root_id>/` 话题会话。
+  `sessions/om_<root_id>/` 话题会话。启用原生群公告「驻场 Agent 信息看板」
+  （`group_lobby.status_board`，汇总 Agent 职责与本群 `summary.md` 约定、任务进展表、
+  关联 `schedules` 定时任务与后台巡检表）时，该群公告同步元数据及可选后台巡检健康
+  快照分别保存在 `sessions/lobby-<chat_id>/.larkway/announcement-board.json` 与
+  `patrol-health.json`；主动预筛隐式漏接/误接校准样本追加记录在运行目录
+  `<bot-id>/ambient-feedback.jsonl`。
 
 `memory/preferences.md` 只放这个 Agent 的长期偏好,项目工程知识仍放项目内。
 组织知识库的原料、提炼和审计规则统一见知识库文档,不在本目录契约里再维护一套

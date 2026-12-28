@@ -95,36 +95,133 @@ const ContentBlocksSchema = z
     }
   });
 
-export const StateFileSchema = z.object({
+const SUSPENDED_STATUS_SYNONYMS = new Set([
+  "suspended",
+  "waiting_human",
+  "waiting_for_input",
+  "waiting",
+]);
+
+function normalizeSessionLifecycle(
+  v: unknown,
+): "processing" | "suspended" | "active" | "closed" | undefined {
+  if (typeof v !== "string") return undefined;
+  const norm = v.trim().toLowerCase();
+  if (
+    norm === "processing" ||
+    norm === "in_progress" ||
+    norm === "running" ||
+    norm === "working"
+  ) {
+    return "processing";
+  }
+  if (
+    norm === "suspended" ||
+    norm === "waiting_human" ||
+    norm === "waiting_for_input" ||
+    norm === "waiting" ||
+    norm === "blocked" ||
+    norm === "paused"
+  ) {
+    return "suspended";
+  }
+  if (
+    norm === "closed" ||
+    norm === "done" ||
+    norm === "completed" ||
+    norm === "complete" ||
+    norm === "resolved"
+  ) {
+    return "closed";
+  }
+  if (norm === "active" || norm === "ready" || norm === "idle") {
+    return "active";
+  }
+  return undefined;
+}
+
+function injectInferredLifecycle(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+  const rec = raw as Record<string, unknown>;
+  if (rec["lifecycle"] === undefined && typeof rec["status"] === "string") {
+    if (SUSPENDED_STATUS_SYNONYMS.has(rec["status"].trim().toLowerCase())) {
+      return { ...rec, lifecycle: "suspended" };
+    }
+  }
+  return raw;
+}
+
+const optionalLifecycleField = z
+  .preprocess(
+    (v) => normalizeSessionLifecycle(v),
+    z.enum(["processing", "suspended", "active", "closed"]).optional(),
+  )
+  .catch(undefined);
+
+const optionalShortTitleField = z
+  .preprocess(
+    (v) => (typeof v === "string" && v.trim() === "" ? undefined : v),
+    z.string().trim().max(120).optional(),
+  )
+  .catch(undefined);
+
+const optionalWaitingOnField = z
+  .preprocess(
+    (v) => (typeof v === "string" && v.trim() === "" ? undefined : v),
+    z.string().trim().max(120).optional(),
+  )
+  .catch(undefined);
+
+const optionalBlockingReasonField = z
+  .preprocess(
+    (v) => (typeof v === "string" && v.trim() === "" ? undefined : v),
+    z.string().trim().max(500).optional(),
+  )
+  .catch(undefined);
+
+const statusField = z.preprocess((v) => {
+  if (typeof v !== "string") return v;
+  const norm = v.trim().toLowerCase();
+  if (norm === "in_progress" || norm === "running" || norm === "working") {
+    return "in_progress";
+  }
+  if (
+    norm === "ready" ||
+    norm === "done" ||
+    norm === "completed" ||
+    norm === "complete" ||
+    norm === "idle" ||
+    norm === "suspended" ||
+    norm === "waiting_human" ||
+    norm === "waiting_for_input" ||
+    norm === "waiting" ||
+    norm === "ok" ||
+    norm === "success"
+  ) {
+    return "ready";
+  }
+  if (norm === "failed" || norm === "fail" || norm === "error") {
+    return "failed";
+  }
+  return v;
+}, z.enum(["in_progress", "ready", "failed"]));
+
+const BaseStateFileSchema = z.object({
   // Thin channel: the bridge only validates `status`. Normalize common agent
-  // status synonyms ("done"/"completed"/"idle"/"waiting_human" -> "ready",
+  // status synonyms ("done"/"completed"/"idle"/"waiting_human"/"suspended" -> "ready",
   // "running"/"working" -> "in_progress", "error"/"fail" -> "failed") so minor
   // vocabulary drift never discards the entire state.json (topic_dispatches /
   // choices / content_blocks). Unrecognized values still fail validation.
-  status: z.preprocess((v) => {
-    if (typeof v !== "string") return v;
-    const norm = v.trim().toLowerCase();
-    if (norm === "in_progress" || norm === "running" || norm === "working") {
-      return "in_progress";
-    }
-    if (
-      norm === "ready" ||
-      norm === "done" ||
-      norm === "completed" ||
-      norm === "complete" ||
-      norm === "idle" ||
-      norm === "waiting_human" ||
-      norm === "waiting" ||
-      norm === "ok" ||
-      norm === "success"
-    ) {
-      return "ready";
-    }
-    if (norm === "failed" || norm === "fail" || norm === "error") {
-      return "failed";
-    }
-    return v;
-  }, z.enum(["in_progress", "ready", "failed"])),
+  status: statusField,
+  /**
+   * Optional explicit 4-state session lifecycle (`processing` | `suspended` |
+   * `active` | `closed`) + short semantic `title` and `suspended` metadata.
+   * All soft-failed so an unknown token or overlong field never discards `status`.
+   */
+  lifecycle: optionalLifecycleField,
+  title: optionalShortTitleField,
+  waiting_on: optionalWaitingOnField,
+  blocking_reason: optionalBlockingReasonField,
   // Invalid optional presentation data cannot discard a valid final result.
   card_progress: z.preprocess((value) => {
     const parsed = CardProgressSchema.safeParse(value);
@@ -357,7 +454,12 @@ export const StateFileSchema = z.object({
   updated_at: z.string().optional(),
 });
 
-export type StateFile = z.infer<typeof StateFileSchema>;
+export const StateFileSchema = z.preprocess(
+  injectInferredLifecycle,
+  BaseStateFileSchema,
+);
+
+export type StateFile = z.infer<typeof BaseStateFileSchema>;
 
 /**
  * 止血 salvage schema for field-level degradation (2026-07-02).
@@ -372,14 +474,21 @@ export type StateFile = z.infer<typeof StateFileSchema>;
  * hard-required — without a valid status there is genuinely no usable report and
  * the caller falls through to `null`.
  */
-const SalvageStateSchema = z.object({
-  status: z.enum(["in_progress", "ready", "failed"]),
-  last_message: z.string().optional().catch(undefined),
-  error: z.string().optional().catch(undefined),
-  card_title: z.string().optional().catch(undefined),
-  card_text: z.string().optional().catch(undefined),
-  updated_at: z.string().optional().catch(undefined),
-});
+const SalvageStateSchema = z.preprocess(
+  injectInferredLifecycle,
+  z.object({
+    status: statusField,
+    lifecycle: optionalLifecycleField,
+    title: optionalShortTitleField,
+    waiting_on: optionalWaitingOnField,
+    blocking_reason: optionalBlockingReasonField,
+    last_message: z.string().optional().catch(undefined),
+    error: z.string().optional().catch(undefined),
+    card_title: z.string().optional().catch(undefined),
+    card_text: z.string().optional().catch(undefined),
+    updated_at: z.string().optional().catch(undefined),
+  }),
+);
 
 export interface StateFileReadResult {
   state: StateFile | null;

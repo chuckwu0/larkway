@@ -330,6 +330,18 @@ export function sanitizeOperatorMarkdown(text: string): string {
       out = out.replace(/\*{4}([^*\n]+?)\*{4}/g, "**$1**");
       // 2b. Bold tightly wrapping a single inline code span: **`foo`** -> `foo`
       out = out.replace(/\*\*(`[^`\n]+`)\*\*/g, "$1");
+      // 3. Sanitize leaked raw open_id mention strings outside inline code spans:
+      //    `@Name(ou_xxx)` / `@Name（ou_xxx）` -> `@Name`, and bare `@ou_xxx` -> `@相关成员`.
+      //    Valid Card 2.0 `<at id=ou_xxx></at>` tags and backticked `ou_xxx` stay intact.
+      out = out
+        .split(/(`[^`\n]+`)/g)
+        .map((piece, pIdx) => {
+          if (pIdx % 2 === 1) return piece;
+          return piece
+            .replace(/@([^\s@()（）[\]`<>]+)\s*[(（]ou_[A-Za-z0-9_-]{8,}[)）]/g, "@$1")
+            .replace(/(^|[\s,;:，；：([{（【])@ou_[A-Za-z0-9_-]{8,}/g, "$1@相关成员");
+        })
+        .join("");
       return out;
     })
     .join("");

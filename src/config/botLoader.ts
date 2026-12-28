@@ -577,6 +577,32 @@ export const BotConfigSchema = z.object({
        * absorb with zero reaction.
        */
       absorb_reaction: z.union([z.string().trim().min(1), z.literal(false)]).optional(),
+      /**
+       * Optional per-group Feishu Native Group Announcement Agent Info Dashboard
+       * (`📢 群公告` via `docx.v1.chatAnnouncement`) for `group_lobby.chats`.
+       * Renders a 3-module native inline dashboard (`驻场 Agent 看板` role &
+       * charter Callout card + `任务进展` 4-column Table + `定时任务与巡检`
+       * 4-column Table) with zero external browser jump, zero `@所有人` chat
+       * spam, and non-destructive preservation of human rules above the board.
+       * Defaults to enabled for `group_lobby.chats`; set `false` to disable.
+       */
+      status_board: z
+        .union([
+          z.boolean(),
+          z
+            .object({
+              enabled: z.boolean().optional(),
+              max_closed: z.number().int().min(0).max(20).optional(),
+              role_summary: z.string().trim().min(1).max(240).optional(),
+            })
+            .strict(),
+        ])
+        .optional(),
+      /**
+       * Implicit FN/FP feedback sampling (`<botDir>/ambient-feedback.jsonl`).
+       * Defaults to enabled when `ambient: true`; set `false` to disable.
+       */
+      feedback_log: z.boolean().optional(),
     })
     .strict()
     .optional(),
