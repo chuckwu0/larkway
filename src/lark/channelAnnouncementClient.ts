@@ -99,7 +99,7 @@ export interface OutboundAnnouncementBoardClient {
   replaceManagedAnnouncementBoard(
     chatId: string,
     payload: StructuredAnnouncementBoardPayload,
-    opts?: { sectionMarker?: string },
+    opts?: { sectionMarker?: string; announcementType?: "doc" | "docx" },
   ): Promise<void>;
 }
 
@@ -145,6 +145,33 @@ type BatchUpdateRequestItem =
 
 export interface OutboundAnnouncementLarkChannel {
   rawClient: {
+    im?: {
+      v1?: {
+        chatAnnouncement?: {
+          get(payload: {
+            path: { chat_id: string };
+            params?: { user_id_type?: "open_id" | "user_id" | "union_id" };
+          }): Promise<{
+            code?: number;
+            msg?: string;
+            data?: {
+              content?: string;
+              revision?: string;
+            };
+          }>;
+          patch(payload: {
+            path: { chat_id: string };
+            data: {
+              revision: string;
+              requests?: string[];
+            };
+          }): Promise<{
+            code?: number;
+            msg?: string;
+          }>;
+        };
+      };
+    };
     docx: {
       v1: {
         chatAnnouncement: {
@@ -313,17 +340,31 @@ function isCrossAppOrInvalidMentionError(err: unknown): boolean {
   const { code, text } = extractErrorDetails(err);
   return (
     code === 99992361 ||
+    code === 232024 ||
+    code === 95020 ||
     text.includes("99992361") ||
+    text.includes("232024") ||
     text.includes("open_id cross app") ||
     text.includes("cross app") ||
-    text.includes("invalid user_id")
+    text.includes("invalid user_id") ||
+    text.includes("visibility of the app")
+  );
+}
+
+function isLegacyDocNotSupportedInDocxError(err: unknown): boolean {
+  const { code, text } = extractErrorDetails(err);
+  return (
+    code === 1772006 ||
+    code === 232097 ||
+    text.includes("1772006") ||
+    text.includes("announcement type is not supported")
   );
 }
 
 function isRetryableOrRateLimited(err: unknown): boolean {
   const { status, code, text } = extractErrorDetails(err);
   if (status === 429 || (status !== undefined && status >= 500)) return true;
-  if (code === 99991400) return true;
+  if (code === 99991400 || code === 232019 || code === 95023) return true;
   return (
     text.includes("socket hang up") ||
     text.includes("econnreset") ||
@@ -331,6 +372,9 @@ function isRetryableOrRateLimited(err: unknown): boolean {
     text.includes("econnrefused") ||
     text.includes("connect timeout") ||
     text.includes("99991400") ||
+    text.includes("232019") ||
+    text.includes("95023") ||
+    text.includes("revision too old") ||
     text.includes("too many requests") ||
     text.includes("frequency limit")
   );
@@ -398,6 +442,387 @@ export function computeManagedAnnouncementSplice(
 
 function headerCellText(label: string): DocxInlineElement[] {
   return [{ text_run: { content: label, text_element_style: { bold: true } } }];
+}
+
+// ── Legacy Feishu `doc` 1.0 (`im.v1.chatAnnouncement`) converter & splice ──
+
+interface LegacyDocRgbColor {
+  red: number;
+  green: number;
+  blue: number;
+  alpha: number;
+}
+
+export interface LegacyDocReadBlock {
+  type?: string;
+  location?: { zoneId?: string; startIndex?: number; endIndex?: number };
+  paragraph?: {
+    elements?: Array<{
+      type?: string;
+      textRun?: { text?: string };
+      person?: { openId?: string };
+    }>;
+    location?: { zoneId?: string; startIndex?: number; endIndex?: number };
+  };
+  [key: string]: unknown;
+}
+
+function rgb(red: number, green: number, blue: number): LegacyDocRgbColor {
+  return { red, green, blue, alpha: 1.0 };
+}
+
+function mapDocxTextColorToLegacyRgb(color?: number): LegacyDocRgbColor | undefined {
+  switch (color) {
+    case 1:
+      return rgb(216, 57, 49);
+    case 2:
+      return rgb(222, 120, 2);
+    case 3:
+      return rgb(220, 155, 4);
+    case 4:
+      return rgb(46, 161, 33);
+    case 5:
+      return rgb(36, 91, 219);
+    case 6:
+      return rgb(100, 37, 208);
+    case 7:
+      return rgb(143, 149, 158);
+    default:
+      return undefined;
+  }
+}
+
+function mapDocxInlineBgToLegacyRgb(bg?: number): LegacyDocRgbColor | undefined {
+  switch (bg) {
+    case 1:
+      return rgb(251, 191, 188);
+    case 2:
+      return rgb(254, 212, 164);
+    case 3:
+      return rgb(255, 246, 122);
+    case 4:
+      return rgb(183, 237, 177);
+    case 5:
+      return rgb(186, 206, 253);
+    case 6:
+      return rgb(205, 178, 250);
+    case 7:
+    case 15:
+      return rgb(222, 224, 227);
+    default:
+      return undefined;
+  }
+}
+
+function mapCalloutColorsToLegacyRgb(
+  backgroundColor: number,
+): { bg: LegacyDocRgbColor; border: LegacyDocRgbColor } {
+  switch (backgroundColor) {
+    case 1:
+      return { bg: rgb(254, 241, 241), border: rgb(251, 191, 188) };
+    case 2:
+      return { bg: rgb(255, 245, 235), border: rgb(254, 212, 164) };
+    case 3:
+      return { bg: rgb(254, 255, 240), border: rgb(255, 246, 122) };
+    case 4:
+      return { bg: rgb(240, 251, 239), border: rgb(183, 237, 177) };
+    case 5:
+      return { bg: rgb(240, 244, 255), border: rgb(186, 206, 253) };
+    case 6:
+      return { bg: rgb(246, 241, 254), border: rgb(205, 178, 250) };
+    default:
+      return { bg: rgb(248, 249, 250), border: rgb(222, 224, 227) };
+  }
+}
+
+function splitInlineElementsByNewline(
+  elements: readonly DocxInlineElement[],
+): DocxInlineElement[][] {
+  const lines: DocxInlineElement[][] = [[]];
+  for (const el of elements) {
+    if ("mention_user" in el) {
+      lines[lines.length - 1]!.push(el);
+      continue;
+    }
+    const parts = el.text_run.content.split("\n");
+    for (let i = 0; i < parts.length; i++) {
+      if (i > 0) lines.push([]);
+      const seg = parts[i]!;
+      if (seg.length > 0) {
+        lines[lines.length - 1]!.push({
+          text_run: {
+            content: seg,
+            ...(el.text_run.text_element_style
+              ? { text_element_style: el.text_run.text_element_style }
+              : {}),
+          },
+        });
+      }
+    }
+  }
+  return lines.filter((line) => line.length > 0);
+}
+
+function toLegacyParagraphElements(
+  elements: readonly DocxInlineElement[],
+  downgradeMentions: boolean,
+): Record<string, unknown>[] {
+  const effective = downgradeMentions
+    ? downgradeMentionUsersInElements(elements)
+    : elements;
+  return effective.map((el) => {
+    if ("mention_user" in el) {
+      return {
+        type: "person",
+        person: { openId: el.mention_user.user_id },
+      };
+    }
+    const st = el.text_run.text_element_style;
+    const legacyStyle: Record<string, unknown> = {};
+    if (st?.bold) legacyStyle["bold"] = true;
+    if (st?.inline_code) legacyStyle["codeInline"] = true;
+    const tc = mapDocxTextColorToLegacyRgb(st?.text_color);
+    if (tc) legacyStyle["textColor"] = tc;
+    const bc = mapDocxInlineBgToLegacyRgb(st?.background_color);
+    if (bc) legacyStyle["backColor"] = bc;
+    if (st?.link?.url) legacyStyle["link"] = { url: st.link.url };
+    return {
+      type: "textRun",
+      textRun: {
+        text: el.text_run.content,
+        style: legacyStyle,
+      },
+    };
+  });
+}
+
+function legacyParagraphBlock(
+  elements: readonly DocxInlineElement[],
+  opts?: { headingLevel?: number; quote?: boolean; downgradeMentions?: boolean },
+): Record<string, unknown> {
+  const style: Record<string, unknown> = {};
+  if (opts?.headingLevel !== undefined) style["headingLevel"] = opts.headingLevel;
+  if (opts?.quote) style["quote"] = true;
+  return {
+    type: "paragraph",
+    paragraph: {
+      elements: toLegacyParagraphElements(elements, Boolean(opts?.downgradeMentions)),
+      style,
+    },
+  };
+}
+
+export function convertPayloadToLegacyDocBlocks(
+  payload: StructuredAnnouncementBoardPayload,
+  opts?: { downgradeMentions?: boolean },
+): { blocks: Record<string, unknown>[]; hasMentions: boolean } {
+  const downgrade = Boolean(opts?.downgradeMentions);
+  let hasMentions = false;
+  const checkMentions = (els: readonly DocxInlineElement[]) => {
+    if (els.some((e) => "mention_user" in e)) hasMentions = true;
+  };
+
+  const blocks: Record<string, unknown>[] = [
+    legacyParagraphBlock([{ text_run: { content: payload.headingText } }], {
+      headingLevel: 3,
+      downgradeMentions: downgrade,
+    }),
+  ];
+
+  // Zone 1: Unified rounded neutral Bento Callout card (since legacy `doc` has no `grid` block)
+  checkMentions(payload.heroBento.leftCard.elements);
+  checkMentions(payload.heroBento.rightCard.elements);
+  const leftLines = splitInlineElementsByNewline(payload.heroBento.leftCard.elements);
+  const rightLines = splitInlineElementsByNewline(payload.heroBento.rightCard.elements);
+
+  const topHeaderLine: DocxInlineElement[] = [...(leftLines[0] ?? [])];
+  if (rightLines[0] && rightLines[0].length > 0) {
+    topHeaderLine.push({
+      text_run: { content: "    │    ", text_element_style: { text_color: 7 } },
+    });
+    topHeaderLine.push(...rightLines[0]);
+  }
+  for (const extraRight of rightLines.slice(1)) {
+    topHeaderLine.push({
+      text_run: { content: "   ·   ", text_element_style: { text_color: 7 } },
+    });
+    topHeaderLine.push(...extraRight);
+  }
+
+  const heroBodyBlocks: Record<string, unknown>[] = [
+    legacyParagraphBlock(topHeaderLine, { downgradeMentions: downgrade }),
+  ];
+  if (leftLines.length > 1) {
+    heroBodyBlocks.push({ type: "horizontalLine", horizontalLine: {} });
+    for (const detailLine of leftLines.slice(1)) {
+      heroBodyBlocks.push(
+        legacyParagraphBlock(detailLine, { downgradeMentions: downgrade }),
+      );
+    }
+  }
+  const heroColors = mapCalloutColorsToLegacyRgb(payload.heroBento.leftCard.backgroundColor);
+  blocks.push({
+    type: "callout",
+    callout: {
+      calloutEmojiId: payload.heroBento.leftCard.emojiId || "robot_face",
+      calloutBackgroundColor: heroColors.bg,
+      calloutBorderColor: heroColors.border,
+      body: { blocks: heroBodyBlocks },
+    },
+  });
+
+  // Zone 2: Conditional Spotlight Callouts (0 in calm healthy state)
+  for (const spot of payload.spotlights) {
+    checkMentions(spot.elements);
+    const spotLines = splitInlineElementsByNewline(spot.elements);
+    const spotColors = mapCalloutColorsToLegacyRgb(spot.backgroundColor);
+    blocks.push({
+      type: "callout",
+      callout: {
+        calloutEmojiId: spot.emojiId || "bell",
+        calloutBackgroundColor: spotColors.bg,
+        calloutBorderColor: spotColors.border,
+        body: {
+          blocks: spotLines.map((line) =>
+            legacyParagraphBlock(line, { downgradeMentions: downgrade }),
+          ),
+        },
+      },
+    });
+  }
+
+  // Zone 3: `750px` 3-Column Linear Task Table
+  if (payload.taskSection) {
+    blocks.push(
+      legacyParagraphBlock(
+        [{ text_run: { content: payload.taskSection.sectionTitle } }],
+        { headingLevel: 5, downgradeMentions: downgrade },
+      ),
+    );
+    if (payload.taskSection.rows.length === 0) {
+      if (
+        payload.taskSection.emptyPlaceholder &&
+        payload.taskSection.emptyPlaceholder.length > 0
+      ) {
+        checkMentions(payload.taskSection.emptyPlaceholder);
+        blocks.push(
+          legacyParagraphBlock(payload.taskSection.emptyPlaceholder, {
+            quote: true,
+            downgradeMentions: downgrade,
+          }),
+        );
+      }
+    } else {
+      for (
+        let offset = 0;
+        offset < payload.taskSection.rows.length;
+        offset += MAX_TABLE_DATA_ROWS_PER_CHUNK
+      ) {
+        const chunk = payload.taskSection.rows.slice(
+          offset,
+          offset + MAX_TABLE_DATA_ROWS_PER_CHUNK,
+        );
+        const tableRows: Record<string, unknown>[] = [
+          {
+            rowIndex: 0,
+            tableCells: [0, 1, 2].map((colIdx) => ({
+              columnIndex: colIdx,
+              body: {
+                blocks: [
+                  legacyParagraphBlock(
+                    headerCellText(payload.taskSection!.headers[colIdx as 0 | 1 | 2]),
+                    { downgradeMentions: downgrade },
+                  ),
+                ],
+              },
+            })),
+          },
+        ];
+        for (let r = 0; r < chunk.length; r++) {
+          const row = chunk[r]!;
+          checkMentions(row.col0);
+          checkMentions(row.col1);
+          checkMentions(row.col2);
+          tableRows.push({
+            rowIndex: r + 1,
+            tableCells: [row.col0, row.col1, row.col2].map((cellEls, colIdx) => ({
+              columnIndex: colIdx,
+              body: {
+                blocks: splitInlineElementsByNewline(cellEls).map((line) =>
+                  legacyParagraphBlock(line, { downgradeMentions: downgrade }),
+                ),
+              },
+            })),
+          });
+        }
+        blocks.push({
+          type: "table",
+          table: {
+            rowSize: tableRows.length,
+            columnSize: 3,
+            tableStyle: {
+              tableColumnProperties: payload.taskSection.columnWidths.map((width) => ({
+                width,
+              })),
+            },
+            tableRows,
+          },
+        });
+      }
+    }
+  }
+
+  // Zone 4: Vertical-Rail Telemetry (`quote: true` paragraphs)
+  if (payload.telemetrySection) {
+    checkMentions(payload.telemetrySection.elements);
+    blocks.push(
+      legacyParagraphBlock(
+        [{ text_run: { content: payload.telemetrySection.sectionTitle } }],
+        { headingLevel: 5, downgradeMentions: downgrade },
+      ),
+    );
+    for (const line of splitInlineElementsByNewline(payload.telemetrySection.elements)) {
+      blocks.push(
+        legacyParagraphBlock(line, { quote: true, downgradeMentions: downgrade }),
+      );
+    }
+  }
+
+  return { blocks, hasMentions };
+}
+
+export function computeLegacyDocAnnouncementSplice(
+  existingBlocks: readonly LegacyDocReadBlock[],
+  sectionMarker: string = DEFAULT_MANAGED_SECTION_MARKER,
+): { anchorStartIndex?: number; docEndIndex?: number } {
+  const markers =
+    sectionMarker === DEFAULT_MANAGED_SECTION_MARKER
+      ? LEGACY_MANAGED_SECTION_MARKERS
+      : [sectionMarker];
+  let anchorStartIndex: number | undefined;
+  let docEndIndex: number | undefined;
+
+  for (const blk of existingBlocks) {
+    const t = typeof blk.type === "string" ? blk.type : "";
+    const inner = (t && typeof blk[t] === "object" ? blk[t] : undefined) as
+      | { location?: { startIndex?: number; endIndex?: number } }
+      | undefined;
+    const loc = inner?.location ?? blk.location;
+    if (typeof loc?.endIndex === "number") {
+      docEndIndex = loc.endIndex;
+    }
+    if (anchorStartIndex === undefined && t === "paragraph") {
+      const els = blk.paragraph?.elements ?? [];
+      const plain = els
+        .map((e) => e.textRun?.text ?? (e.person?.openId ? `@${e.person.openId}` : ""))
+        .join("");
+      if (markers.some((m) => plain.includes(m)) && typeof loc?.startIndex === "number") {
+        anchorStartIndex = loc.startIndex;
+      }
+    }
+  }
+
+  return { anchorStartIndex, docEndIndex };
 }
 
 export class ChannelAnnouncementBoardClient implements OutboundAnnouncementBoardClient {
@@ -503,6 +928,141 @@ export class ChannelAnnouncementBoardClient implements OutboundAnnouncementBoard
   }
 
   async replaceManagedAnnouncementBoard(
+    chatId: string,
+    payload: StructuredAnnouncementBoardPayload,
+    opts?: { sectionMarker?: string; announcementType?: "doc" | "docx" },
+  ): Promise<void> {
+    if (opts?.announcementType === "doc") {
+      await this.replaceManagedLegacyDocAnnouncement(chatId, payload, opts);
+      return;
+    }
+    try {
+      await this.replaceManagedDocxAnnouncement(chatId, payload, opts);
+    } catch (err) {
+      if (
+        isLegacyDocNotSupportedInDocxError(err) &&
+        this.channel().rawClient.im?.v1?.chatAnnouncement
+      ) {
+        await this.replaceManagedLegacyDocAnnouncement(chatId, payload, opts);
+        return;
+      }
+      throw err;
+    }
+  }
+
+  private async replaceManagedLegacyDocAnnouncement(
+    chatId: string,
+    payload: StructuredAnnouncementBoardPayload,
+    opts?: { sectionMarker?: string },
+  ): Promise<void> {
+    const imAnn = this.channel().rawClient.im?.v1?.chatAnnouncement;
+    if (!imAnn) {
+      const err = new Error("announcement type is not supported (1772006)");
+      (err as unknown as Record<string, unknown>)["code"] = 1772006;
+      throw err;
+    }
+
+    const attemptPatch = async (downgradeMentions: boolean): Promise<void> => {
+      const currentRes = await imAnn.get({
+        path: { chat_id: chatId },
+        params: { user_id_type: "open_id" },
+      });
+      if (typeof currentRes.code === "number" && currentRes.code !== 0) {
+        const err = new Error(currentRes.msg || `im.chatAnnouncement.get failed (${currentRes.code})`);
+        (err as unknown as Record<string, unknown>)["code"] = currentRes.code;
+        throw err;
+      }
+      const revision = String(currentRes.data?.revision ?? "0");
+      let existingBlocks: LegacyDocReadBlock[] = [];
+      if (currentRes.data?.content) {
+        try {
+          const parsed = JSON.parse(currentRes.data.content) as {
+            body?: { blocks?: LegacyDocReadBlock[] };
+          };
+          if (Array.isArray(parsed?.body?.blocks)) {
+            existingBlocks = parsed.body.blocks;
+          }
+        } catch {
+          existingBlocks = [];
+        }
+      }
+
+      const { anchorStartIndex, docEndIndex } = computeLegacyDocAnnouncementSplice(
+        existingBlocks,
+        opts?.sectionMarker ?? DEFAULT_MANAGED_SECTION_MARKER,
+      );
+      const { blocks } = convertPayloadToLegacyDocBlocks(payload, {
+        downgradeMentions,
+      });
+
+      const requests: string[] = [];
+      if (
+        anchorStartIndex !== undefined &&
+        docEndIndex !== undefined &&
+        docEndIndex > anchorStartIndex
+      ) {
+        requests.push(
+          JSON.stringify({
+            requestType: "DeleteContentRangeRequestType",
+            deleteContentRangeRequest: {
+              deleteRange: {
+                zoneId: "0",
+                startIndex: anchorStartIndex,
+                endIndex: docEndIndex,
+              },
+            },
+          }),
+        );
+        requests.push(
+          JSON.stringify({
+            requestType: "InsertBlocksRequestType",
+            insertBlocksRequest: {
+              payload: JSON.stringify({ blocks }),
+              location: { zoneId: "0", index: anchorStartIndex },
+            },
+          }),
+        );
+      } else {
+        requests.push(
+          JSON.stringify({
+            requestType: "InsertBlocksRequestType",
+            insertBlocksRequest: {
+              payload: JSON.stringify({ blocks }),
+              location: { zoneId: "0", index: 0, endOfZone: true },
+            },
+          }),
+        );
+      }
+
+      const patchRes = await imAnn.patch({
+        path: { chat_id: chatId },
+        data: { revision, requests },
+      });
+      if (typeof patchRes.code === "number" && patchRes.code !== 0) {
+        const err = new Error(patchRes.msg || `im.chatAnnouncement.patch failed (${patchRes.code})`);
+        (err as unknown as Record<string, unknown>)["code"] = patchRes.code;
+        throw err;
+      }
+    };
+
+    const probe = convertPayloadToLegacyDocBlocks(payload, { downgradeMentions: false });
+    try {
+      await withRetry(() => attemptPatch(false), {
+        maxAttempts: this.maxAttempts,
+        baseDelayMs: this.baseDelayMs,
+      });
+    } catch (err) {
+      if (!probe.hasMentions || !isCrossAppOrInvalidMentionError(err)) {
+        throw err;
+      }
+      await withRetry(() => attemptPatch(true), {
+        maxAttempts: this.maxAttempts,
+        baseDelayMs: this.baseDelayMs,
+      });
+    }
+  }
+
+  private async replaceManagedDocxAnnouncement(
     chatId: string,
     payload: StructuredAnnouncementBoardPayload,
     opts?: { sectionMarker?: string },

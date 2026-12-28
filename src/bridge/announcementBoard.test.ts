@@ -5,7 +5,9 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { SessionStore } from "../claude/sessionStore.js";
 import {
   ChannelAnnouncementBoardClient,
+  computeLegacyDocAnnouncementSplice,
   computeManagedAnnouncementSplice,
+  convertPayloadToLegacyDocBlocks,
   type DocxBlock,
   type OutboundAnnouncementBoardClient,
   type OutboundAnnouncementLarkChannel,
@@ -14,6 +16,7 @@ import {
 import {
   AnnouncementBoardManager,
   buildStatusBoardPayload,
+  deriveTopicDisplayTitle,
   extractGroupCharterExcerpt,
   formatCronCadence,
   resolveStatusBoardPolicy,
@@ -469,16 +472,17 @@ describe("AnnouncementBoardManager & ChannelAnnouncementBoardClient — Bento + 
     expect(rootBlocks[1]?.block_id).toBe("blk_human_1");
   });
 
-  it("backs off gracefully on legacy 'doc' group announcements and missing 99991672 scopes without throwing", async () => {
+  it("automatically renders legacy 'doc' group announcements via im.v1.chatAnnouncement while backing off on missing 99991672 scopes", async () => {
     const store = await SessionStore.load(join(rootDir, "sessions.json"));
     let nowMs = 1_000_000;
     let metaCalls = 0;
+    const replacedCalls: Array<{ chatId: string; announcementType?: "doc" | "docx" }> = [];
 
     const client: OutboundAnnouncementBoardClient = {
       getAnnouncementMeta: async (chatId) => {
         metaCalls += 1;
         if (chatId === "oc_legacy_doc") {
-          return { announcementType: "doc", revisionId: 1 };
+          return { announcementType: "doc", revisionId: 0 };
         }
         const err = new Error("Access denied");
         (err as unknown as Record<string, unknown>)["response"] = {
@@ -490,7 +494,9 @@ describe("AnnouncementBoardManager & ChannelAnnouncementBoardClient — Bento + 
         };
         throw err;
       },
-      replaceManagedAnnouncementBoard: async () => {},
+      replaceManagedAnnouncementBoard: async (chatId, _payload, opts) => {
+        replacedCalls.push({ chatId, announcementType: opts?.announcementType });
+      },
     };
 
     const board = new AnnouncementBoardManager({
@@ -504,8 +510,8 @@ describe("AnnouncementBoardManager & ChannelAnnouncementBoardClient — Bento + 
     });
 
     await board.notePatrolHeartbeat({ chatId: "oc_legacy_doc", silentSuppressed: true });
-    await board.notePatrolHeartbeat({ chatId: "oc_legacy_doc", silentSuppressed: true });
     expect(metaCalls).toBe(1);
+    expect(replacedCalls).toEqual([{ chatId: "oc_legacy_doc", announcementType: "doc" }]);
 
     await board.notePatrolHeartbeat({ chatId: "oc_missing_scope", silentSuppressed: true });
     await board.notePatrolHeartbeat({ chatId: "oc_missing_scope", silentSuppressed: true });
@@ -514,5 +520,152 @@ describe("AnnouncementBoardManager & ChannelAnnouncementBoardClient — Bento + 
     nowMs += 11 * 60_000;
     await board.notePatrolHeartbeat({ chatId: "oc_missing_scope", silentSuppressed: true });
     expect(metaCalls).toBe(3);
+  });
+
+  it("splices legacy 'doc' 1.0 announcements atomically, preserves human header blocks, and sanitizes lobby prompt open_ids", async () => {
+    expect(
+      deriveTopicDisplayTitle({
+        rootText:
+          "开发者甲（ou_000000000000000000000001）在群主区 @Agent 请求：「帮我排查网关 502 超时配置」",
+        threadId: "om_topic_clean",
+      }),
+    ).toBe("开发者甲：帮我排查网关 502 超时配置");
+    expect(
+      deriveTopicDisplayTitle({
+        rootText: "背景摘要：owner（ou_000000000000000000000002）核对定时巡检日志目录",
+        threadId: "om_topic_clean2",
+      }),
+    ).toBe("owner核对定时巡检日志目录");
+
+    const existingBlocks = [
+      {
+        type: "paragraph",
+        paragraph: {
+          elements: [{ type: "textRun", textRun: { text: "本群人工置顶公告" } }],
+          location: { zoneId: "0", startIndex: 1, endIndex: 9 },
+        },
+      },
+      {
+        type: "paragraph",
+        paragraph: {
+          elements: [{ type: "textRun", textRun: { text: "驻场 Agent 看板" } }],
+          location: { zoneId: "0", startIndex: 10, endIndex: 21 },
+        },
+      },
+      {
+        type: "callout",
+        callout: {
+          location: { zoneId: "0", startIndex: 22, endIndex: 23 },
+        },
+      },
+      {
+        type: "paragraph",
+        paragraph: {
+          elements: [],
+          location: { zoneId: "0", startIndex: 24, endIndex: 24 },
+        },
+      },
+    ];
+    expect(computeLegacyDocAnnouncementSplice(existingBlocks)).toEqual({
+      anchorStartIndex: 10,
+      docEndIndex: 24,
+    });
+
+    const built = buildStatusBoardPayload({
+      agent: {
+        botName: "PodAgent",
+        roleDescription: "负责代码审查与巡检",
+        groupCharterExcerpt: "对线保持静默 · 高危操作先确认",
+      },
+      suspended: [],
+      processing: [],
+      closed: [
+        {
+          threadId: "om_1",
+          title: "网关超时排查",
+          lifecycle: "closed",
+          topicLink: "https://applink.feishu.cn/client/thread/open?open_thread_id=omt_1",
+          updatedAtMs: 1_700_000_000_000,
+        },
+      ],
+      schedules: [
+        {
+          name: "安全日志巡检",
+          cadence: "每 10 分钟",
+          status: "active",
+          detail: "运行正常",
+        },
+      ],
+    });
+    const converted = convertPayloadToLegacyDocBlocks(built.payload);
+    expect(converted.blocks.map((b) => b["type"])).toEqual([
+      "paragraph",
+      "callout",
+      "paragraph",
+      "table",
+      "paragraph",
+      "paragraph",
+    ]);
+
+    const patchPayloads: Array<{ revision: string; requests?: string[] }> = [];
+    const fakeChannel: OutboundAnnouncementLarkChannel = {
+      rawClient: {
+        im: {
+          v1: {
+            chatAnnouncement: {
+              get: async () => ({
+                code: 0,
+                data: {
+                  revision: "7",
+                  content: JSON.stringify({ body: { blocks: existingBlocks } }),
+                },
+              }),
+              patch: async ({ data }) => {
+                patchPayloads.push(data);
+                return { code: 0 };
+              },
+            },
+          },
+        },
+        docx: {
+          v1: {
+            chatAnnouncement: {
+              get: async () => ({ code: 0, data: { announcement_type: "doc", revision_id: 7 } }),
+            },
+            chatAnnouncementBlock: {
+              list: async () => ({ code: 0, data: { items: [] } }),
+              batchUpdate: async () => ({ code: 0 }),
+            },
+            chatAnnouncementBlockChildren: {
+              get: async () => ({ code: 0, data: { items: [] } }),
+              batchDelete: async () => ({ code: 0 }),
+              create: async () => ({ code: 0, data: { children: [] } }),
+            },
+          },
+        },
+      },
+    };
+    const client = new ChannelAnnouncementBoardClient({
+      resolveChannel: () => fakeChannel,
+      baseDelayMs: 1,
+      interWriteDelayMs: 0,
+    });
+    await client.replaceManagedAnnouncementBoard("oc_legacy_doc", built.payload, {
+      announcementType: "doc",
+    });
+    expect(patchPayloads).toHaveLength(1);
+    expect(patchPayloads[0]?.revision).toBe("7");
+    expect(patchPayloads[0]?.requests).toHaveLength(2);
+    const delReq = JSON.parse(patchPayloads[0]!.requests![0]!);
+    const insReq = JSON.parse(patchPayloads[0]!.requests![1]!);
+    expect(delReq.deleteContentRangeRequest.deleteRange).toEqual({
+      zoneId: "0",
+      startIndex: 10,
+      endIndex: 24,
+    });
+    expect(insReq.insertBlocksRequest.location).toEqual({
+      zoneId: "0",
+      index: 10,
+    });
   });
 });

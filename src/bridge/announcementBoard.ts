@@ -100,6 +100,7 @@ export interface PersistedAnnouncementBoardState {
   version: 1;
   chatId: string;
   announcementDocxVerified?: boolean;
+  announcementType?: "doc" | "docx";
   lastSyncedAtMs?: number;
   lastPatrolAtMs?: number;
   silentFilteredCount?: number;
@@ -192,6 +193,20 @@ function cleanSingleLine(raw: string | undefined, maxChars: number): string {
   return stripped.length > maxChars ? `${stripped.slice(0, maxChars - 1)}…` : stripped;
 }
 
+function sanitizeTopicPromptNoise(raw: string | undefined): string {
+  if (!raw) return "";
+  let s = raw
+    .replace(/[（(]\s*ou_[0-9a-zA-Z]+\s*[）)]/g, "")
+    .replace(/\bou_[0-9a-f]{16,}\b/gi, "")
+    .replace(/^(?:背景摘要|任务背景|上下文摘要)\s*[:：]\s*/u, "");
+  s = s.replace(
+    /^([^\s，,：:]{1,16})在群主区(?:\s*@[^\s，,：:]+)?\s*(?:请求|提出|反馈|询问|回复|发出|并引用合并转发)?\s*[:：]?\s*/u,
+    "$1：",
+  );
+  s = s.replace(/^[「“"]([^」”"]+)[」”"]$/u, "$1").replace(/[「」]/g, "");
+  return s;
+}
+
 export function deriveTopicDisplayTitle(opts: {
   declaredTitle?: string;
   rootText?: string;
@@ -199,9 +214,9 @@ export function deriveTopicDisplayTitle(opts: {
   threadId: string;
 }): string {
   const candidate =
-    cleanSingleLine(opts.declaredTitle, 56) ||
-    cleanSingleLine(opts.rootText, 48) ||
-    cleanSingleLine(opts.fallbackText, 48);
+    cleanSingleLine(sanitizeTopicPromptNoise(opts.declaredTitle), 56) ||
+    cleanSingleLine(sanitizeTopicPromptNoise(opts.rootText), 48) ||
+    cleanSingleLine(sanitizeTopicPromptNoise(opts.fallbackText), 48);
   if (candidate) return candidate;
   return `专项话题 ${opts.threadId.slice(-6)}`;
 }
@@ -346,9 +361,13 @@ export function isLegacyDocAnnouncementError(err: unknown): boolean {
 export function isAnnouncementEditPermissionError(err: unknown): boolean {
   const lower = flattenErrorText(err).toLowerCase();
   return (
+    lower.includes("232002") ||
     lower.includes("232014") ||
     lower.includes("1770031") ||
     lower.includes("1772002") ||
+    lower.includes("91403") ||
+    lower.includes("95008") ||
+    lower.includes("only chat owner or admin") ||
     lower.includes("permission denied") ||
     lower.includes("no permission") ||
     lower.includes("not have the permissions")
@@ -1192,18 +1211,15 @@ export class AnnouncementBoardManager {
       return;
     }
 
-    if (!state.announcementDocxVerified) {
+    let resolvedType: "doc" | "docx" | undefined =
+      state.announcementType ?? (state.announcementDocxVerified ? "docx" : undefined);
+
+    if (!resolvedType) {
       try {
         const meta = await this.#deps.client.getAnnouncementMeta(chatId);
-        if (meta.announcementType === "doc") {
-          this.#backoffUntil.set(chatId, now + LEGACY_DOC_BACKOFF_MS);
-          console.warn(
-            `[chat.statusBoard] chat ${chatId} uses legacy "doc" group announcement; ` +
-              `open/upgrade the group announcement to docx in Feishu client to activate the live status board (backing off 30m)`,
-          );
-          return;
-        }
-        state.announcementDocxVerified = true;
+        resolvedType = meta.announcementType === "doc" ? "doc" : "docx";
+        state.announcementType = resolvedType;
+        state.announcementDocxVerified = resolvedType === "docx";
         await this.#writeState(chatId, state);
       } catch (err) {
         if (this.#handleEnvironmentBackoff(chatId, err, now)) return;
@@ -1238,13 +1254,16 @@ export class AnnouncementBoardManager {
     }
 
     try {
-      await this.#deps.client.replaceManagedAnnouncementBoard(chatId, payload);
+      await this.#deps.client.replaceManagedAnnouncementBoard(chatId, payload, {
+        announcementType: resolvedType,
+      });
       state.lastSyncedAtMs = now;
       state.lastContentSignature = contentSignature;
       await this.#writeState(chatId, state);
     } catch (err) {
       if (isLegacyDocAnnouncementError(err)) {
         state.announcementDocxVerified = false;
+        state.announcementType = undefined;
         await this.#writeState(chatId, state);
       }
       if (this.#handleEnvironmentBackoff(chatId, err, now)) return;
