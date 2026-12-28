@@ -119,7 +119,8 @@
 | v0.3.112 | v0.3.112 | patch / 已发布 | prevent folded lobby cards on topic_dispatch, sanitize host-local file:// links and malformed bold in cards, support anchor_message_id/display_text for one-shot wakes, allow bare in-thread /stop with lobby isolation, guard synthetic reaction calls, and normalize agent state status aliases |
 | v0.3.113 | v0.3.113 | patch / 已发布 | guard explicit-@ [SILENT] leaks, dedupe ambient-@ collisions, add silent_triage wakes, /ambient opt-out, and lobby reseed/summary nudges |
 | v0.3.114 | v0.3.114 | patch / 已发布 | group_lobby silent context absorption (prefilter action=absorb -> context-inbox.md + subtle reaction), auto-injection on lobby/silent-triage turns, and Mission Charter inheritance into fresh om_* topics |
-| v0.3.115 | v0.3.115 | 当前 patch / 已发布 | native Feishu Group Announcement Agent Info Dashboard (Bento+Linear), 4-state session lifecycle, in-flight plan checklist & ambient FN/FP feedback |
+| v0.3.115 | v0.3.115 | patch / 已发布 | native Feishu Group Announcement Agent Info Dashboard (Bento+Linear), 4-state session lifecycle, in-flight plan checklist & ambient FN/FP feedback |
+| v0.3.116 | v0.3.116 | 当前 patch / 已发布 | status-board: automatic legacy doc (im.v1) group announcement rendering for pre-docx chats & topic title open_id sanitization |
 
 ## 使用原则
 
@@ -246,4 +247,5 @@ v0.3.112      = prevent folded lobby cards on topic_dispatch, sanitize host-loca
 v0.3.113      = guard explicit-@ [SILENT] leaks, dedupe ambient-@ collisions, add silent_triage wakes, /ambient opt-out, and lobby reseed/summary nudges
 v0.3.114      = group_lobby silent context absorption (prefilter action=absorb -> context-inbox.md + subtle reaction), auto-injection on lobby/silent-triage turns, and Mission Charter inheritance into fresh om_* topics
 v0.3.115      = native Feishu Group Announcement Agent Info Dashboard (Bento+Linear), 4-state session lifecycle, in-flight plan checklist & ambient FN/FP feedback
+v0.3.116      = status-board: automatic legacy doc (im.v1) group announcement rendering for pre-docx chats & topic title open_id sanitization
 ```
