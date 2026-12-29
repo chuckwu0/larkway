@@ -120,7 +120,8 @@
 | v0.3.113 | v0.3.113 | patch / 已发布 | guard explicit-@ [SILENT] leaks, dedupe ambient-@ collisions, add silent_triage wakes, /ambient opt-out, and lobby reseed/summary nudges |
 | v0.3.114 | v0.3.114 | patch / 已发布 | group_lobby silent context absorption (prefilter action=absorb -> context-inbox.md + subtle reaction), auto-injection on lobby/silent-triage turns, and Mission Charter inheritance into fresh om_* topics |
 | v0.3.115 | v0.3.115 | patch / 已发布 | native Feishu Group Announcement Agent Info Dashboard (Bento+Linear), 4-state session lifecycle, in-flight plan checklist & ambient FN/FP feedback |
-| v0.3.116 | v0.3.116 | 当前 patch / 已发布 | status-board: automatic legacy doc (im.v1) group announcement rendering for pre-docx chats & topic title open_id sanitization |
+| v0.3.116 | v0.3.116 | patch / 已发布 | status-board: automatic legacy doc (im.v1) group announcement rendering for pre-docx chats & topic title open_id sanitization |
+| v0.3.117 | v0.3.117 | 当前 patch / 已发布 | group announcement usage cheat sheet, 1-tap suspended card approval, quote/merge-forward unpack, /charter, and long-report Cloud Doc publishing |
 
 ## 使用原则
 
@@ -248,4 +249,5 @@ v0.3.113      = guard explicit-@ [SILENT] leaks, dedupe ambient-@ collisions, ad
 v0.3.114      = group_lobby silent context absorption (prefilter action=absorb -> context-inbox.md + subtle reaction), auto-injection on lobby/silent-triage turns, and Mission Charter inheritance into fresh om_* topics
 v0.3.115      = native Feishu Group Announcement Agent Info Dashboard (Bento+Linear), 4-state session lifecycle, in-flight plan checklist & ambient FN/FP feedback
 v0.3.116      = status-board: automatic legacy doc (im.v1) group announcement rendering for pre-docx chats & topic title open_id sanitization
+v0.3.117      = group announcement usage cheat sheet, 1-tap suspended card approval, quote/merge-forward unpack, /charter, and long-report Cloud Doc publishing
 ```
