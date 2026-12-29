@@ -169,6 +169,7 @@ workspace: /absolute/path/to/existing-workspace
 - **Codex 运行时预检** —— `larkway doctor` 在启动前验证 Codex 状态目录可写
 - **系统服务常驻** —— `larkway start` 自动注册为 launchd（macOS）/ systemd（Linux）/ 任务计划程序（Windows）服务，重启自启、崩溃自动拉起；`larkway stop` 停止并禁用自启
 - **话题↔飞书任务句柄** —— 把话题转成飞书任务，agent 自动认领并自己维护整个生命周期（完成/失败重开/停滞唤醒/协作断链检测/过期催更）——详见下方
+- **群聊主动接活与原生群公告看板** —— 面向 `<10` 人项目作战小群（`group_lobby`），打通群主区低噪收口、三态静默吸收（`drop` / `absorb` / `deliver`）、专项话题下沉施工与飞书内置 `📢 群公告`「驻场 Agent 信息看板」（自动兼容 `docx` 与老群 `doc`）——详见下方
 
 ---
 
@@ -191,6 +192,18 @@ larkway tasklist-init --adopt "<清单名>" --team <bot1,bot2,…>
 `larkway doctor` 的常规检查里会包含每个 bot 的话题↔任务句柄配置状态（是否配置、
 scope 是否健康）。完整设计、配置项、平台事实排查记录见：
 [docs/task-handle.md](docs/task-handle.md)。
+
+---
+
+## 群聊主动接活与原生群公告看板（可选功能）
+
+普通几十人大群建议保持默认的纯被动 `@` 模式；对于围绕明确目标组建的 `<10` 人项目作战小群，可以在 bot YAML 中配置 `group_lobby`，把 **群聊天、主动接活与驻场看板** 串成留在飞书客户端内的完整闭环：
+
+- **群聊天分层**：群主区保持 5–8 行简短结论，重活通过 `topic_dispatches` 自动下沉至独立飞书话题并回写 `omt_*` 页内直达链接；话题支持 `processing / suspended / active / closed` 四态与收尾自动隐藏的临时步骤进度。
+- **三态主动接活**：配合本地预筛服务区分「忽略闲聊（`drop`）」「零模型静默吸收群外背景进 `context-inbox.md` 并点 `Get` 轻表情（`absorb`）」与「主动承接执行（`deliver`）」，新话题与 `silent_triage` 静默巡检自动继承单群 `summary.md` 目标契约。
+- **原生 `📢 群公告` 驻场看板**：自动兼容飞书新版 `docx` 与历史老群 `doc` 群公告（保留顶部人工群规、0 群消息刷屏），集中展示驻场 Agent 职责与群约、`待拍板 / 进行中 / 已完成` 话题进展表及定时巡检状态。
+
+权限要求、四区看板结构与完整 YAML 配置见：[docs/group-lobby.md](docs/group-lobby.md)。
 
 ---
 

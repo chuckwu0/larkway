@@ -39,6 +39,7 @@ Key files:
 |---|---|
 | `src/agent/runner.ts` | `AgentRunner` interface + `registerRunner` / `createRunner` |
 | `src/bridge/handler.ts` | Core per-message dispatch loop |
+| `src/bridge/announcementBoard.ts` | Proactive `group_lobby` native Feishu Group Announcement Agent Info Dashboard (`docx` + legacy `doc`) |
 | `src/lark/card.ts` | Card rendering + throttled Feishu PATCH |
 | `src/claude/runner.ts` | Reference runner implementation |
 | `src/codex/runner.ts` | Codex app-server lifecycle and protocol adapter |
@@ -47,7 +48,8 @@ Key files:
 | `src/config/botLoader.ts` | Loads `bots/*.yaml` into typed `BotConfig` |
 
 Current behavior and boundaries: [native runtime alignment](docs/native-runtime.md),
-[workspace ownership](docs/agent-workspace.md), and
+[workspace ownership](docs/agent-workspace.md),
+[proactive group lobby & announcement board](docs/group-lobby.md), and
 [runtime validation](docs/runtime-validation.md). Check these before adding
 prompt instructions, changing session lifetime, or claiming performance parity.
 
