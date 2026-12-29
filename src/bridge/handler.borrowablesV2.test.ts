@@ -1,0 +1,581 @@
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { registerRunner, type AgentRunner, type AgentStreamEvent } from "../agent/runner.js";
+import { SessionStore } from "../claude/sessionStore.js";
+import { CardRenderer } from "../lark/card.js";
+import { buildCardKitFinalCard } from "../lark/cardkitSurface.js";
+import { synthesizeCardActionEvent } from "../lark/channelClient.js";
+import {
+  ChannelDeliverableDocClient,
+  convertMarkdownToDeliverableDocxBlocks,
+} from "../lark/channelDeliverableDocClient.js";
+import {
+  decodeSingleMessageBody,
+  formatUnpackedMessageContext,
+  type MessageInfo,
+} from "../lark/messageLookupClient.js";
+import type { OutboundPostClient } from "../lark/outboundPostClient.js";
+import type { InboundClient, LarkMessageEvent } from "../lark/transport.js";
+import { buildStatusBoardPayload } from "./announcementBoard.js";
+import { BridgeHandler } from "./handler.js";
+
+describe("v0.3.117 Borrowables — Quick-Usage Board, 1-Tap Approval, Quote/MergeForward Unpack, /charter & Cloud Doc Delivery", () => {
+  let rootDir: string;
+
+  beforeEach(async () => {
+    rootDir = await mkdtemp(join(tmpdir(), "larkway-borrowables-v2-"));
+  });
+
+  afterEach(async () => {
+    await rm(rootDir, { recursive: true, force: true });
+  });
+
+  it("1. renders quick-command & usage cheat sheet in Group Announcement payload (adapting to supportsAgyCommands)", () => {
+    const agyBoard = buildStatusBoardPayload({
+      agent: {
+        botName: "PodLead",
+        roleDescription: "代码排查与修复",
+        supportsAgyCommands: true,
+      },
+      suspended: [],
+      processing: [],
+      closed: [],
+    });
+    expect(agyBoard.payload.usageSection?.sectionTitle).toBe("快捷指令与用法");
+    const agyText = JSON.stringify(agyBoard.payload.usageSection?.elements);
+    expect(agyText).toContain("@PodLead /charter");
+    expect(agyText).toContain("@PodLead /ambient off|on");
+    expect(agyText).toContain("@PodLead /effort low|medium|high");
+    expect(agyText).toContain("/swarm");
+    expect(agyText).toContain("/goal");
+    expect(agyText).toContain("/stop");
+
+    const stdBoard = buildStatusBoardPayload({
+      agent: {
+        botName: "CodeBot",
+        supportsAgyCommands: false,
+      },
+      suspended: [],
+      processing: [],
+      closed: [],
+    });
+    const stdText = JSON.stringify(stdBoard.payload.usageSection?.elements);
+    expect(stdText).toContain("@CodeBot /charter");
+    expect(stdText).not.toContain("/swarm");
+  });
+
+  it("2. renders orange ⏸ 等待确认 CardKit header, embeds restart-safe larkway_thread_id in choice callbacks, and blocks double-click re-execution", async () => {
+    const card = buildCardKitFinalCard({
+      headerTitle: "⏸ 等待确认",
+      headerTemplate: "orange",
+      threadId: "om_suspended_root_1",
+      finalText: "发现高频异常请求，请选择处置方式：",
+      choices: [
+        { label: "批准按 60 req/min 封禁", value: "批准立即按 60 req/min 下发限流" },
+        { label: "仅加入观察名单", value: "暂不封禁，仅加入观察名单" },
+      ],
+    });
+
+    expect(card["header"]).toEqual({
+      title: { tag: "plain_text", content: "⏸ 等待确认" },
+      template: "orange",
+    });
+
+    // Simulate bridge restart: in-memory `cardThreads` is empty, yet `larkway_thread_id` recovers routing!
+    const cardRaw = JSON.stringify(card);
+    expect(cardRaw).toContain("om_suspended_root_1");
+    const versionMatch = /"larkway_decision_version":"([0-9a-f]+)"/.exec(cardRaw);
+    expect(versionMatch?.[1]).toBeTruthy();
+
+    const recovered = synthesizeCardActionEvent(
+      {
+        messageId: "om_card_after_restart",
+        chatId: "oc_group_1",
+        operator: { openId: "ou_approver_1" },
+        action: {
+          tag: "button",
+          value: {
+            larkway_choice: "批准立即按 60 req/min 下发限流",
+            larkway_decision_version: versionMatch![1]!,
+            larkway_thread_id: "om_suspended_root_1",
+          },
+        },
+      },
+      new Map(), // empty after restart!
+    );
+    expect(recovered).not.toBeNull();
+    expect(recovered?.thread_id).toBe("om_suspended_root_1");
+    expect(recovered?.larkway_trigger_type).toBe("card_action");
+
+    // Verify atomic single-click consumption in BridgeHandler prevents double-click re-firing
+    const workspaceDir = join(rootDir, "ws");
+    const sessionsDir = join(workspaceDir, "sessions");
+    const reposDir = join(workspaceDir, "repos");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+    const store = await SessionStore.load(join(rootDir, "sessions.json"));
+
+    let turnCount = 0;
+    const runnerKey = `test-1tap-${Date.now()}`;
+    const runner: AgentRunner = {
+      run: () => {
+        turnCount += 1;
+        const turnNo = turnCount;
+        const sessionDir = join(sessionsDir, "om_topic_start");
+        return {
+          events: (async function* (): AsyncGenerator<AgentStreamEvent> {
+            yield { type: "system_init", sessionId: "sess-1", raw: {} };
+            await mkdir(join(sessionDir, ".larkway"), { recursive: true });
+            if (turnNo === 1) {
+              await writeFile(
+                join(sessionDir, ".larkway", "state.json"),
+                JSON.stringify({
+                  status: "in_progress",
+                  lifecycle: "suspended",
+                  waiting_on: "ou_approver_1",
+                  blocking_reason: "确认限流阈值",
+                  choices: [{ label: "批准", value: "确认批准执行" }],
+                  last_message: "请点击下方按钮拍板：",
+                  updated_at: new Date().toISOString(),
+                }),
+                "utf8",
+              );
+              yield { type: "answer_snapshot", text: "请点击下方按钮拍板：", raw: {} };
+              yield { type: "result", stopReason: "SUCCESS", raw: {} };
+            } else {
+              await writeFile(
+                join(sessionDir, ".larkway", "state.json"),
+                JSON.stringify({
+                  status: "ready",
+                  lifecycle: "closed",
+                  last_message: "已按拍板执行完毕。",
+                  updated_at: new Date().toISOString(),
+                }),
+                "utf8",
+              );
+              yield { type: "answer_snapshot", text: "已按拍板执行完毕。", raw: {} };
+              yield { type: "result", stopReason: "SUCCESS", raw: {} };
+            }
+          })(),
+          done: Promise.resolve({ exitCode: 0, interrupted: false, sessionId: "sess-1" }),
+          kill: () => {},
+        };
+      },
+    };
+    registerRunner(runnerKey, () => runner);
+
+    const cardThreads = new Map<string, string>();
+    const finalizedPayloads: Array<Record<string, unknown>> = [];
+    const sentReplies: string[] = [];
+    let cardSeq = 1;
+
+    const cardRenderer = new CardRenderer({
+      patchIntervalMs: 50,
+      botName: "PodBot",
+      outbound: {
+        createCard: async (_replyTo, _cardJson, createOpts) => {
+          const mid = `om_card_${cardSeq++}`;
+          cardThreads.set(mid, createOpts?.threadId ?? _replyTo);
+          return { messageId: mid };
+        },
+        patchCard: async (_mid, cardJson) => {
+          finalizedPayloads.push(JSON.parse(cardJson) as Record<string, unknown>);
+        },
+      },
+    });
+
+    const eventQueue: LarkMessageEvent[] = [];
+    let resolveNext: ((v: IteratorResult<LarkMessageEvent>) => void) | null = null;
+    const pushEvent = (e: LarkMessageEvent) => {
+      if (resolveNext) {
+        const r = resolveNext;
+        resolveNext = null;
+        r({ value: e, done: false });
+      } else {
+        eventQueue.push(e);
+      }
+    };
+    const closeQueue = () => {
+      if (resolveNext) {
+        const r = resolveNext;
+        resolveNext = null;
+        r({ value: undefined as unknown as LarkMessageEvent, done: true });
+      }
+    };
+
+    const client: InboundClient = {
+      events: () => ({
+        [Symbol.asyncIterator]() {
+          return {
+            next: () => {
+              if (eventQueue.length > 0) {
+                return Promise.resolve({ value: eventQueue.shift()!, done: false });
+              }
+              return new Promise((res) => {
+                resolveNext = res;
+              });
+            },
+          };
+        },
+      }),
+      acknowledgeMessage: () => {},
+      markHandled: () => {},
+      close: async () => closeQueue(),
+    };
+
+    const postClient: OutboundPostClient = {
+      createPost: async (_cid, content) => {
+        sentReplies.push(content);
+        return { messageId: "om_post_1" };
+      },
+      createPostReply: async (_mid, content) => {
+        sentReplies.push(content);
+        return { messageId: "om_post_reply_1" };
+      },
+      updatePost: async (id) => ({ messageId: id }),
+    };
+
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      postClient,
+      sessionStore: store,
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: sessionsDir,
+        agentWorkspacePath: workspaceDir,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3010,
+      },
+      botConfig: {
+        id: "bot-1tap",
+        name: "PodBot",
+        backend: "codex",
+        runnerKey,
+        runtime: "agent_workspace",
+      } as never,
+    });
+
+    const runPromise = handler.run();
+    pushEvent({
+      message_id: "om_topic_start",
+      chat_id: "oc_group_1",
+      chat_type: "group",
+      sender_id: "ou_requester",
+      content: JSON.stringify({ text: "@_user_1 检查限流" }),
+      mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "PodBot" }],
+      create_time: "1700000000000",
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    await handler.whenAllTurnsSettled();
+    expect(turnCount).toBe(1);
+
+    const lastCardStr = JSON.stringify(finalizedPayloads[finalizedPayloads.length - 1]);
+    const dv = /"larkway_decision_version":"([0-9a-f]+)"/.exec(lastCardStr)?.[1];
+    expect(dv).toBeTruthy();
+
+    // Emit TWO identical button clicks back-to-back (simulating double-tap)
+    const click1 = synthesizeCardActionEvent(
+      {
+        messageId: "om_card_1",
+        chatId: "oc_group_1",
+        operator: { openId: "ou_approver_1" },
+        action: {
+          tag: "button",
+          value: {
+            larkway_choice: "确认批准执行",
+            larkway_decision_version: dv,
+            larkway_thread_id: "om_topic_start",
+          },
+        },
+      },
+      new Map(),
+    )!;
+    pushEvent(click1);
+    pushEvent({ ...click1 });
+
+    await new Promise((r) => setTimeout(r, 100));
+    await handler.whenAllTurnsSettled();
+    handler.close();
+    closeQueue();
+    await runPromise;
+
+    // Only ONE continuation turn ran; the duplicate click was rejected with an expired/consumed receipt!
+    expect(turnCount).toBe(2);
+    expect(sentReplies.some((t) => t.includes("已处理或已失效"))).toBe(true);
+  });
+
+  it("3. decodes quoted messages (text/post/card) and merge_forward sub-messages into bounded prompt excerpts", () => {
+    expect(
+      decodeSingleMessageBody(
+        "post",
+        JSON.stringify({
+          zh_cn: {
+            title: "网关 502 告警",
+            content: [
+              [
+                { tag: "text", text: "上游超时率升至 18% " },
+                { tag: "a", text: "查看监控", href: "https://example.com/metrics" },
+                { tag: "img", image_key: "img_v3_001" },
+              ],
+            ],
+          },
+        }),
+      ),
+    ).toContain("网关 502 告警\n上游超时率升至 18% 查看监控 (https://example.com/metrics)[图片 image_key=img_v3_001]");
+
+    const mergedInfo: MessageInfo = {
+      msgType: "merge_forward",
+      content: "Merged and Forwarded Message",
+      subMessages: [
+        {
+          messageId: "om_sub_1",
+          senderId: "ou_user_a",
+          msgType: "text",
+          content: JSON.stringify({ text: "客户反馈安卓 6.3 登录转圈" }),
+        },
+        {
+          messageId: "om_sub_2",
+          senderId: "ou_user_b",
+          msgType: "image",
+          content: JSON.stringify({ image_key: "img_v3_login_err" }),
+        },
+      ],
+    };
+    const unpacked = formatUnpackedMessageContext(mergedInfo);
+    expect(unpacked).toContain("[1] ou_user_a (om_sub_1): 客户反馈安卓 6.3 登录转圈");
+    expect(unpacked).toContain("[2] ou_user_b (om_sub_2): [图片 image_key=img_v3_login_err]");
+  });
+
+  it("4. handles zero-token /charter out-of-band, injects unpacked quoted context on Turn 1, and auto-publishes long deliverables to Feishu Cloud Docs", async () => {
+    const workspaceDir = join(rootDir, "ws2");
+    const sessionsDir = join(workspaceDir, "sessions");
+    const reposDir = join(workspaceDir, "repos");
+    const lobbyDir = join(sessionsDir, "lobby-oc_pod_2");
+    await mkdir(join(lobbyDir, ".larkway"), { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+    await writeFile(
+      join(lobbyDir, "summary.md"),
+      "# 本群目标契约\n- 严禁未经审批直接发生产\n- 内部压测白名单 198.51.100.8\n",
+      "utf8",
+    );
+    await writeFile(
+      join(lobbyDir, "context-inbox.md"),
+      "- [12-29 14:00] ou_member (msg:om_ctx_1): 今晚 20:00-22:00 封网窗口只提 MR\n",
+      "utf8",
+    );
+
+    const store = await SessionStore.load(join(rootDir, "sessions2.json"));
+    const capturedPrompts: string[] = [];
+    const runnerKey = `test-doc-charter-${Date.now()}`;
+    const longReport =
+      "# 网关超时深度复盘报告\n\n## 一、核心结论\n\n根因已定位为连接池耗尽，修复补丁已通过回归验证。\n\n" +
+      "```ts\nconst maxSockets = 256;\n```\n\n" +
+      "## 二、详细调用链取证\n\n" +
+      Array.from({ length: 120 }, (_, i) => `- 取证条目 ${i + 1}：上游连接耗时与重试分布正常。`).join("\n");
+
+    const runner: AgentRunner = {
+      run: (opts) => {
+        capturedPrompts.push(opts.prompt);
+        return {
+          events: (async function* (): AsyncGenerator<AgentStreamEvent> {
+            yield { type: "system_init", sessionId: "sess-doc-1", raw: {} };
+            yield { type: "answer_snapshot", text: longReport, raw: {} };
+            yield { type: "result", stopReason: "SUCCESS", raw: {} };
+          })(),
+          done: Promise.resolve({ exitCode: 0, interrupted: false, sessionId: "sess-doc-1" }),
+          kill: () => {},
+        };
+      },
+    };
+    registerRunner(runnerKey, () => runner);
+
+    const finalizedCards: string[] = [];
+    const slashReplies: string[] = [];
+    const apiRequests: Array<{ method: string; url: string; data?: unknown }> = [];
+
+    const deliverableDocClient = new ChannelDeliverableDocClient({
+      resolveChannel: () => ({
+        rawClient: {
+          request: async <T>(req: { method: string; url: string; data?: unknown }): Promise<T> => {
+            apiRequests.push(req);
+            if (req.url === "/open-apis/docx/v1/documents") {
+              return {
+                code: 0,
+                data: { document: { document_id: "DocxTokenExample123" } },
+              } as T;
+            }
+            return { code: 0, data: {} } as T;
+          },
+        },
+      }),
+    });
+
+    const blocks = convertMarkdownToDeliverableDocxBlocks(longReport);
+    expect(blocks.some((b) => b.block_type === 3)).toBe(true); // H1
+    expect(blocks.some((b) => b.block_type === 14)).toBe(true); // Code block
+
+    const cardRenderer = new CardRenderer({
+      patchIntervalMs: 50,
+      botName: "PodBot",
+      outbound: {
+        createCard: async () => ({ messageId: "om_card_out_1" }),
+        patchCard: async (_mid, cardJson) => {
+          finalizedCards.push(cardJson);
+        },
+      },
+    });
+
+    const eventQueue: LarkMessageEvent[] = [];
+    let resolveNext: ((v: IteratorResult<LarkMessageEvent>) => void) | null = null;
+    const pushEvent = (e: LarkMessageEvent) => {
+      if (resolveNext) {
+        const r = resolveNext;
+        resolveNext = null;
+        r({ value: e, done: false });
+      } else {
+        eventQueue.push(e);
+      }
+    };
+    const closeQueue = () => {
+      if (resolveNext) {
+        const r = resolveNext;
+        resolveNext = null;
+        r({ value: undefined as unknown as LarkMessageEvent, done: true });
+      }
+    };
+
+    const client: InboundClient = {
+      events: () => ({
+        [Symbol.asyncIterator]() {
+          return {
+            next: () => {
+              if (eventQueue.length > 0) {
+                return Promise.resolve({ value: eventQueue.shift()!, done: false });
+              }
+              return new Promise((res) => {
+                resolveNext = res;
+              });
+            },
+          };
+        },
+      }),
+      acknowledgeMessage: () => {},
+      markHandled: () => {},
+      close: async () => closeQueue(),
+    };
+
+    const postClient: OutboundPostClient = {
+      createPost: async (_cid, content) => {
+        slashReplies.push(content);
+        return { messageId: "om_slash_post_1" };
+      },
+      createPostReply: async (_mid, content) => {
+        slashReplies.push(content);
+        return { messageId: "om_slash_reply_1" };
+      },
+      updatePost: async (id) => ({ messageId: id }),
+    };
+
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      postClient,
+      sessionStore: store,
+      deliverableDocClient,
+      deliverableDocThresholdChars: 1_500,
+      messageLookup: {
+        get: async (mid) => {
+          if (mid === "om_quoted_err_1") {
+            return {
+              msgType: "text",
+              senderId: "ou_teammate",
+              content: JSON.stringify({ text: "ERROR: ETIMEDOUT connecting to upstream pool" }),
+            };
+          }
+          return undefined;
+        },
+      },
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: sessionsDir,
+        agentWorkspacePath: workspaceDir,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3010,
+      },
+      botConfig: {
+        id: "bot-pod2",
+        name: "PodBot",
+        backend: "codex",
+        runnerKey,
+        runtime: "agent_workspace",
+        group_lobby: {
+          chats: ["oc_pod_2"],
+          ambient: true,
+        },
+      } as never,
+    });
+
+    const runPromise = handler.run();
+
+    // A) Zero-token `/charter` executes instantly with 0 runner turns!
+    pushEvent({
+      message_id: "om_charter_cmd",
+      chat_id: "oc_pod_2",
+      chat_type: "group",
+      sender_id: "ou_user_1",
+      content: JSON.stringify({ text: "@_user_1 /charter" }),
+      mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "PodBot" }],
+      create_time: "1700000001000",
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    expect(capturedPrompts).toHaveLength(0);
+    expect(slashReplies).toHaveLength(1);
+    expect(slashReplies[0]).toContain("严禁未经审批直接发生产");
+    expect(slashReplies[0]).toContain("今晚 20:00-22:00 封网窗口只提 MR");
+
+    // B) Quote-reply in a topic unpacks `om_quoted_err_1` into `<referenced-messages>` AND auto-publishes the long report to Feishu Cloud Doc!
+    pushEvent({
+      message_id: "om_quote_ask",
+      root_id: "om_topic_root_9",
+      thread_id: "omt_topic_9",
+      parent_id: "om_quoted_err_1",
+      chat_id: "oc_pod_2",
+      chat_type: "group",
+      sender_id: "ou_user_1",
+      content: JSON.stringify({ text: "@_user_1 帮出份完整复盘" }),
+      mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "PodBot" }],
+      create_time: "1700000002000",
+    });
+    await new Promise((r) => setTimeout(r, 100));
+    await handler.whenAllTurnsSettled();
+    handler.close();
+    closeQueue();
+    await runPromise;
+
+    expect(capturedPrompts).toHaveLength(1);
+    expect(capturedPrompts[0]).toContain("<referenced-messages>");
+    expect(capturedPrompts[0]).toContain("ERROR: ETIMEDOUT connecting to upstream pool");
+
+    // Deliverable Cloud Doc created + openchat permission granted + summary card linked!
+    expect(apiRequests.some((r) => r.url === "/open-apis/docx/v1/documents")).toBe(true);
+    expect(
+      apiRequests.some(
+        (r) =>
+          r.url.includes("/open-apis/drive/v1/permissions/DocxTokenExample123/members") &&
+          JSON.stringify(r.data).includes('"member_type":"openchat"'),
+      ),
+    ).toBe(true);
+    const finalCardText = finalizedCards[finalizedCards.length - 1] ?? "";
+    expect(finalCardText).toContain("https://feishu.cn/docx/DocxTokenExample123");
+    expect(finalCardText).toContain("完整交付物已生成飞书云文档");
+  });
+});

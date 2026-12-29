@@ -382,6 +382,15 @@ const BaseStateFileSchema = z.object({
    */
   suppress_reply: z.boolean().optional().catch(undefined),
   react_emoji: z.string().trim().min(1).max(64).optional().catch(undefined),
+  /**
+   * Optional Feishu Cloud Doc (`docx`) deliverable controls (soft-failed):
+   *   - `deliverable_doc`: set `false` to opt out of auto-publishing long (`>=6k` chars)
+   *     reports to a Feishu Cloud Doc, or `true` to force publishing this turn's report.
+   *   - `deliverable_doc_title`: explicit title for the generated Feishu Cloud Doc
+   *     (also implies `deliverable_doc: true`).
+   */
+  deliverable_doc: z.boolean().optional().catch(undefined),
+  deliverable_doc_title: z.string().trim().min(1).max(120).optional().catch(undefined),
   topic_dispatches: z
     .array(
       z.object({

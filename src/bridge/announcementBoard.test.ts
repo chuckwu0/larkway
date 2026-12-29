@@ -605,7 +605,12 @@ describe("AnnouncementBoardManager & ChannelAnnouncementBoardClient — Bento + 
       "table",
       "paragraph",
       "paragraph",
+      "paragraph",
+      "paragraph",
+      "paragraph",
     ]);
+    expect(JSON.stringify(converted.blocks)).toContain("快捷指令与用法");
+    expect(JSON.stringify(converted.blocks)).toContain("/charter");
 
     const patchPayloads: Array<{ revision: string; requests?: string[] }> = [];
     const fakeChannel: OutboundAnnouncementLarkChannel = {

@@ -847,6 +847,7 @@ async function runV2Mode({
       botName: bot.name,
       botDescription: bot.description,
       peerNames: peerDisplayNames,
+      supportsAgyCommands: bot.backend === "antigravity" && bot.agy_commands?.enabled !== false,
       sessionStore,
       client: client.outboundAnnouncementBoardClient(),
       resolveLobbyDir: (chatId) => path.join(lobbyStorageRoot, `lobby-${chatId}`),
@@ -1380,6 +1381,7 @@ async function runV2Mode({
       postClient,
       statusBoard,
       ambientFeedback,
+      deliverableDocClient: client.outboundDeliverableDocClient(),
       inspectIdleProcess: inspectActiveChildProcess,
       // v4 任务派单 root-type probe (docs/task-handle.md §15.4) — lazy channel
       // resolution, best-effort by the client's own contract, no config gate

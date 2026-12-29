@@ -85,6 +85,8 @@ export interface CardHandle {
     choices?: Choice[];
     /** Optional one-line prompt above the choice buttons. */
     choicePrompt?: string;
+    /** Optional originating thread key embedded into choice callbacks so clicks survive bridge restarts. */
+    threadId?: string;
     /**
      * Agent-declared image previews rendered as Card 2.0 image elements.
      * The agent owns upload/resource selection; bridge only renders img_key.
@@ -165,7 +167,7 @@ function choiceMarker(i: number): string {
  * recover the agent-declared value and feed it back as a new turn — the marker
  * is display-only, the agent never sees it. Pure — no I/O, no business semantics.
  */
-function buildChoiceRow(choices: Choice[], prompt?: string): unknown {
+function buildChoiceRow(choices: Choice[], prompt?: string, threadId?: string): unknown {
   return {
     tag: "column_set",
     columns: choices.map((c, i) => ({
@@ -176,7 +178,14 @@ function buildChoiceRow(choices: Choice[], prompt?: string): unknown {
           text: { tag: "plain_text", content: choiceMarker(i) },
           type: "primary",
           behaviors: [
-            { type: "callback", value: { larkway_choice: c.value, larkway_decision_version: decisionVersion(choices, prompt) } },
+            {
+              type: "callback",
+              value: {
+                larkway_choice: c.value,
+                larkway_decision_version: decisionVersion(choices, prompt),
+                ...(threadId ? { larkway_thread_id: threadId } : {}),
+              },
+            },
           ],
         },
       ],
@@ -431,6 +440,8 @@ function buildCardJson(opts: {
   choices?: Choice[];
   /** Optional one-line prompt rendered above the choice buttons. */
   choicePrompt?: string;
+  /** Optional originating thread key embedded into choice callbacks so clicks survive bridge restarts. */
+  threadId?: string;
   imageBlocks?: ImageBlock[];
   contentBlocks?: ContentBlock[];
   /** Bot-supplied header title override (e.g. "🎉 dev server 起来了"). */
@@ -547,15 +558,17 @@ function buildCardJson(opts: {
     // Legend (A. <label> / B. <label> …) above short-marker buttons so a long
     // label never truncates inside a narrow column. See buildChoiceRow.
     pushElement(elements, { tag: "markdown", content: buildChoiceLegend(opts.choices) });
-    pushElement(elements, buildChoiceRow(opts.choices, opts.choicePrompt));
+    pushElement(elements, buildChoiceRow(opts.choices, opts.choicePrompt, opts.threadId));
   }
 
   const headerColor =
-    opts.status === "thinking" || opts.status === "streaming"
-      ? "blue"
-      : opts.status === "success"
-        ? "green"
-        : "red";
+    opts.titleOverride?.startsWith("⏸")
+      ? "orange"
+      : opts.status === "thinking" || opts.status === "streaming"
+        ? "blue"
+        : opts.status === "success"
+          ? "green"
+          : "red";
 
   // Header title = the bot-supplied override (verbatim) or the status emoji set.
   // No [<botName>] prefix (2026-05-28 UX feedback): Feishu already shows the
@@ -684,6 +697,7 @@ class CardHandleImpl implements CardHandle {
     colorOverride?: "success" | "failure" | "neutral";
     choices?: Choice[];
     choicePrompt?: string;
+    threadId?: string;
     imageBlocks?: ImageBlock[];
     contentBlocks?: ContentBlock[];
   }): Promise<void> {
@@ -728,6 +742,7 @@ class CardHandleImpl implements CardHandle {
       // V2 dynamic-choice buttons — agent-declared, only on finalize.
       choices: opts.choices,
       choicePrompt: opts.choicePrompt,
+      threadId: opts.threadId,
       imageBlocks: opts.imageBlocks,
       contentBlocks: opts.contentBlocks,
       titleOverride: opts.titleOverride,

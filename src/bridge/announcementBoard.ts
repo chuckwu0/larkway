@@ -144,6 +144,7 @@ export interface BoardAgentProfileInput {
   ambientEnabled?: boolean;
   peerNames?: readonly string[];
   groupCharterExcerpt?: string;
+  supportsAgyCommands?: boolean;
 }
 
 interface InFlightTopicOverlay {
@@ -817,6 +818,40 @@ export function buildStatusBoardPayload(input: BuildStatusBoardInput): {
     };
   }
 
+  // ── Zone 5 · Compact Quick-Command & Interaction Cheat Sheet ────────────────
+  const mentionPrefix = `@${botDisplayName}`;
+  const supportsAgy = input.agent?.supportsAgyCommands === true;
+  const usageElems: DocxInlineElement[] = [
+    textRun(`${mentionPrefix} /charter`, { inlineCode: true }),
+    textRun(" 查群约与吸收记忆  ·  ", { textColor: COLOR_GRAY }),
+    textRun(`${mentionPrefix} /ambient off|on`, { inlineCode: true }),
+    textRun(" 个人免打扰  ·  ", { textColor: COLOR_GRAY }),
+    textRun(`${mentionPrefix} /effort low|medium|high`, { inlineCode: true }),
+    textRun(" 切推理档位", { textColor: COLOR_GRAY }),
+  ];
+  if (supportsAgy) {
+    usageElems.push(textRun("  ·  ", { textColor: COLOR_GRAY }));
+    usageElems.push(textRun("/swarm", { inlineCode: true }));
+    usageElems.push(textRun(" ", { textColor: COLOR_GRAY }));
+    usageElems.push(textRun("/goal", { inlineCode: true }));
+    usageElems.push(textRun(" 多智能体/长目标", { textColor: COLOR_GRAY }));
+  }
+  usageElems.push(textRun("\n"));
+  usageElems.push(textRun("话题内发 ", { textColor: COLOR_GRAY }));
+  usageElems.push(textRun("/stop", { inlineCode: true }));
+  usageElems.push(
+    textRun(
+      " 免 @ 终止当前回合  ·  待确认卡可直接点按钮拍板  ·  引用或合并转发消息 @ 我自动读原文",
+      { textColor: COLOR_GRAY },
+    ),
+  );
+  sigParts.push(`USAGE:v1:${supportsAgy ? "agy" : "std"}`);
+
+  const usageSection: StructuredAnnouncementBoardPayload["usageSection"] = {
+    sectionTitle: "快捷指令与用法",
+    elements: usageElems,
+  };
+
   return {
     payload: {
       headingText: DEFAULT_MANAGED_SECTION_MARKER,
@@ -828,6 +863,7 @@ export function buildStatusBoardPayload(input: BuildStatusBoardInput): {
       spotlights,
       ...(taskSection ? { taskSection } : {}),
       ...(telemetrySection ? { telemetrySection } : {}),
+      usageSection,
     },
     contentSignature: sigParts.join("|"),
   };
@@ -838,6 +874,7 @@ export interface AnnouncementBoardManagerDeps {
   botName?: string;
   botDescription?: string;
   peerNames?: readonly string[];
+  supportsAgyCommands?: boolean;
   sessionStore: SessionStore;
   client: OutboundAnnouncementBoardClient;
   resolveLobbyDir: (chatId: string) => string;
@@ -1236,6 +1273,7 @@ export class AnnouncementBoardManager {
           : true,
         peerNames: this.#deps.peerNames,
         groupCharterExcerpt,
+        supportsAgyCommands: this.#deps.supportsAgyCommands,
       },
       suspended,
       processing,

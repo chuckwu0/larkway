@@ -87,6 +87,11 @@ export interface StructuredAnnouncementBoardPayload {
     sectionTitle: string;
     elements: DocxInlineElement[];
   };
+  /** Zone 5: Compact quick-command & interaction cheat sheet rail. */
+  usageSection?: {
+    sectionTitle: string;
+    elements: DocxInlineElement[];
+  };
 }
 
 export interface AnnouncementMeta {
@@ -788,6 +793,22 @@ export function convertPayloadToLegacyDocBlocks(
     }
   }
 
+  // Zone 5: Quick-Command & Interaction Cheat Sheet (`quote: true` paragraphs)
+  if (payload.usageSection) {
+    checkMentions(payload.usageSection.elements);
+    blocks.push(
+      legacyParagraphBlock(
+        [{ text_run: { content: payload.usageSection.sectionTitle } }],
+        { headingLevel: 5, downgradeMentions: downgrade },
+      ),
+    );
+    for (const line of splitInlineElementsByNewline(payload.usageSection.elements)) {
+      blocks.push(
+        legacyParagraphBlock(line, { quote: true, downgradeMentions: downgrade }),
+      );
+    }
+  }
+
   return { blocks, hasMentions };
 }
 
@@ -1192,6 +1213,24 @@ export class ChannelAnnouncementBoardClient implements OutboundAnnouncementBoard
       });
     }
 
+    // B5: Compact Quick-Command & Usage Cheat Sheet (`QuoteContainer`, block_type: 34)
+    let usageSkeletonIndex: number | undefined;
+    if (payload.usageSection) {
+      skeletonBlocks.push({
+        block_type: 7,
+        heading5: {
+          elements: [
+            { text_run: { content: payload.usageSection.sectionTitle } },
+          ],
+        },
+      });
+      usageSkeletonIndex = skeletonBlocks.length;
+      skeletonBlocks.push({
+        block_type: 34,
+        quote_container: {},
+      });
+    }
+
     const createdRes = await withRetry(
       () =>
         this.channel().rawClient.docx.v1.chatAnnouncementBlockChildren.create({
@@ -1340,7 +1379,7 @@ export class ChannelAnnouncementBoardClient implements OutboundAnnouncementBoard
       }
     }
 
-    // 5. Populate Telemetry QuoteContainer's default inner text block
+    // 5. Populate Telemetry & Usage QuoteContainers' default inner text blocks
     if (telemetrySkeletonIndex !== undefined && payload.telemetrySection) {
       const createdQuote = createdChildren[telemetrySkeletonIndex];
       const quoteTxtId =
@@ -1349,6 +1388,18 @@ export class ChannelAnnouncementBoardClient implements OutboundAnnouncementBoard
         updateRequests.push({
           block_id: quoteTxtId,
           update_text_elements: { elements: payload.telemetrySection.elements },
+        });
+      }
+    }
+    if (usageSkeletonIndex !== undefined && payload.usageSection) {
+      const createdUsageQuote = createdChildren[usageSkeletonIndex];
+      const usageTxtId =
+        createdUsageQuote?.children?.[0] ??
+        resolveFirstChildTextId(createdUsageQuote?.block_id);
+      if (usageTxtId) {
+        updateRequests.push({
+          block_id: usageTxtId,
+          update_text_elements: { elements: payload.usageSection.elements },
         });
       }
     }

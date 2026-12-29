@@ -27,6 +27,11 @@ export interface BuildCardKitInitialCardOpts {
 
 export interface BuildCardKitFinalCardOpts {
   title?: string;
+  /** Optional explicit Card 2.0 header (rendered ONLY when set, e.g. `"⏸ 等待确认"`). */
+  headerTitle?: string;
+  headerTemplate?: "orange" | "blue" | "green" | "red" | "grey" | "wathet";
+  /** Optional originating thread key embedded into choice callbacks so clicks survive bridge restarts. */
+  threadId?: string;
   /** Deprecated: lifecycle is logged, never added to the answer body. */
   executionStatus?: string;
   /** @deprecated Execution history is never rendered. */
@@ -288,7 +293,11 @@ function buildChoiceLegend(choices: Choice[]): string {
   return choices.map((choice, i) => `**${choiceMarker(i)}.** ${choice.label}`).join("\n");
 }
 
-function buildChoiceRow(choices: Choice[], prompt?: string): Record<string, unknown> {
+function buildChoiceRow(
+  choices: Choice[],
+  prompt?: string,
+  threadId?: string,
+): Record<string, unknown> {
   return {
     tag: "column_set",
     element_id: CARDKIT_CHOICES_ELEMENT_ID,
@@ -300,7 +309,14 @@ function buildChoiceRow(choices: Choice[], prompt?: string): Record<string, unkn
           text: plainText(choiceMarker(i)),
           type: "primary",
           behaviors: [
-            { type: "callback", value: { larkway_choice: choice.value, larkway_decision_version: decisionVersion(choices, prompt) } },
+            {
+              type: "callback",
+              value: {
+                larkway_choice: choice.value,
+                larkway_decision_version: decisionVersion(choices, prompt),
+                ...(threadId ? { larkway_thread_id: threadId } : {}),
+              },
+            },
           ],
         },
       ],
@@ -376,18 +392,27 @@ export function buildCardKitFinalCardWithOverflow(
       elements.push(markdown(opts.choicePrompt));
     }
     elements.push(markdown(buildChoiceLegend(opts.choices)));
-    elements.push(buildChoiceRow(opts.choices, opts.choicePrompt));
+    elements.push(buildChoiceRow(opts.choices, opts.choicePrompt, opts.threadId));
   }
-  return fitCardToBudget(
-    {
-      schema: "2.0",
-      config: {
-        update_multi: true,
-        streaming_mode: false,
-        summary: { content: truncateChars(opts.finalText.replace(/\s+/g, " ").trim(), 50, "...") },
-      },
-      body: { elements },
+  const cardSkeleton: Record<string, unknown> = {
+    schema: "2.0",
+    config: {
+      update_multi: true,
+      streaming_mode: false,
+      summary: { content: truncateChars(opts.finalText.replace(/\s+/g, " ").trim(), 50, "...") },
     },
+    ...(opts.headerTitle
+      ? {
+          header: {
+            title: plainText(opts.headerTitle),
+            template: opts.headerTemplate ?? "orange",
+          },
+        }
+      : {}),
+    body: { elements },
+  };
+  return fitCardToBudget(
+    cardSkeleton,
     fullContent,
     choicePromptIndex !== undefined ? { choicePromptIndex, choicePromptText: opts.choicePrompt } : undefined,
   );

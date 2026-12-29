@@ -34,7 +34,18 @@ import {
   parseTodoShareContent,
   type SessionKeyOptions,
 } from "../lark/message.js";
-import { buildTopicDeepLink, realTopicThreadId, type MessageLookupClient } from "../lark/messageLookupClient.js";
+import {
+  buildTopicDeepLink,
+  formatUnpackedMessageContext,
+  realTopicThreadId,
+  type MessageLookupClient,
+} from "../lark/messageLookupClient.js";
+import {
+  buildDeliverableDocSummaryCardBody,
+  DEFAULT_DELIVERABLE_DOC_THRESHOLD_CHARS,
+  deriveDeliverableDocTitle,
+  type OutboundDeliverableDocClient,
+} from "../lark/channelDeliverableDocClient.js";
 import { renderPrompt } from "../claude/prompt.js";
 import {
   remapPeersToLiveRoster,
@@ -462,6 +473,14 @@ export interface BridgeHandlerDeps {
    */
   ambientFeedback?: AmbientFeedbackTracker;
   /**
+   * Optional Feishu Cloud Doc (`docx`) deliverable publisher (`BL-58.3`) that
+   * promotes long (`>= 6,000` chars) or explicitly declared (`deliverable_doc_title`)
+   * reports into native Feishu Cloud Docs with an executive-summary card.
+   */
+  deliverableDocClient?: OutboundDeliverableDocClient;
+  /** Character threshold for auto-publishing long topic reports to Feishu Cloud Docs (default `6_000`). */
+  deliverableDocThresholdChars?: number;
+  /**
    * V2: L2 Agent Memory content (职能定义) — loaded from the bot's memory_file by
    * botLoader. Injected into the prompt as a `<agent-memory>` role preamble.
    * When absent (V1 or no memory_file), no memory block is rendered.
@@ -641,6 +660,18 @@ function parseAmbientCommand(
   const m = /^\/ambient(?:\s+(off|on|status))?$/i.exec(text);
   if (!m) return null;
   return ((m[1] ?? "status").toLowerCase() as AmbientCommandAction);
+}
+
+type CharterCommandAction = "view" | "refresh";
+
+function parseCharterCommand(
+  event: import("../lark/transport.js").LarkMessageEvent,
+): CharterCommandAction | null {
+  if (event.larkway_trigger_type != null) return null;
+  const text = parseMessage(event).text.trim();
+  const m = /^\/charter(?:\s+(refresh))?$/i.exec(text);
+  if (!m) return null;
+  return m[1] ? "refresh" : "view";
 }
 
 async function isSummaryFileStillPlaceholder(sessionDir: string): Promise<boolean> {
@@ -1188,6 +1219,24 @@ export class BridgeHandler {
         this.inFlightTurns.add(task);
         continue;
       }
+      // Out-of-band `/charter [refresh]` zero-token group memory & charter mirror
+      // (0 token, instant reply, never interrupts running turns).
+      const charterCmd = parseCharterCommand(event);
+      if (charterCmd !== null) {
+        const task = this.handleCharterCommandOutOfBand({
+          event,
+          sessionKey,
+          action: charterCmd,
+        })
+          .catch((err: unknown) => {
+            console.error("[bridge.handler] /charter handling failed:", err);
+          })
+          .finally(() => {
+            this.inFlightTurns.delete(task);
+          });
+        this.inFlightTurns.add(task);
+        continue;
+      }
       // Leading bridge slash commands (`/effort`, and Antigravity `/swarm` & `/goal`):
       //   - Bare `/effort`, bare `/swarm`/`/goal`, invalid levels, conflicts,
       //     or unsupported backends are answered out-of-band (0 token, instant
@@ -1287,13 +1336,27 @@ export class BridgeHandler {
         if (epoch !== (stopEpoch.get(key) ?? 0)) { this.deps.client.markHandled?.(event.message_id); return; }
         if (event.larkway_trigger_type === "card_action") {
           const dir = path.join(this.deps.conventions.workspaceSessionsDir ?? this.deps.conventions.worktreesDir, sessionKey, ".larkway");
+          const decisionPath = path.join(dir, "decision.json");
           let current: { version: string | null } | undefined;
-          try { current = JSON.parse(await fs.readFile(path.join(dir, "decision.json"), "utf8")) as { version: string | null }; }
+          try { current = JSON.parse(await fs.readFile(decisionPath, "utf8")) as { version: string | null }; }
           catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
           if (current && (!current.version || event.larkway_decision_version !== current.version)) {
             this.deps.client.markHandled?.(event.message_id);
-            await this.inputReceipt(event, "这个选择按钮已失效，请查看最新回复中的选择，或直接在话题中说明决定。");
+            await this.inputReceipt(event, "这个选择按钮已处理或已失效，请查看最新回复中的进展，或直接在话题中说明决定。");
             return;
+          }
+          if (current?.version) {
+            // Atomically consume the decision token immediately upon admission so
+            // rapid double-clicks or concurrent clicks by teammates cannot re-fire.
+            await fs
+              .writeFile(
+                decisionPath,
+                JSON.stringify({
+                  version: null,
+                  consumedAt: new Date().toISOString(),
+                }),
+              )
+              .catch(() => {});
           }
         }
         const consumed = await this.deliverToActiveTurn(event, sessionKey);
@@ -1546,6 +1609,116 @@ export class BridgeHandler {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  private async handleCharterCommandOutOfBand(opts: {
+    event: import("../lark/transport.js").LarkMessageEvent;
+    sessionKey: string;
+    action: CharterCommandAction;
+  }): Promise<void> {
+    const { event, sessionKey, action } = opts;
+    this.deps.client.acknowledgeMessage(event.message_id);
+    const chatId = event.chat_id;
+    const replyInThread =
+      !isGroupLobbySessionKey(sessionKey) &&
+      event.chat_type !== "p2p" &&
+      !(typeof event.root_id === "string" && event.root_id);
+
+    const sessionsDir =
+      this.deps.conventions.workspaceSessionsDir ?? this.deps.conventions.worktreesDir;
+    const isLobbyChat = Boolean(
+      this.deps.botConfig?.group_lobby?.chats?.includes(chatId),
+    );
+    const lobbyDir = path.join(sessionsDir, `lobby-${chatId}`);
+    const summaryPath = resolveLobbySummaryPath(sessionsDir, chatId);
+    const inboxPath = resolveLobbyContextInboxPath(sessionsDir, chatId);
+    const patrolPath = path.join(lobbyDir, ".larkway", "patrol-health.json");
+
+    const [charterText, inboxData, patrolRaw] = await Promise.all([
+      readLobbyCharterExcerpt(summaryPath, 2_400).catch(() => undefined),
+      readContextInboxEntries(inboxPath).catch(() => ({
+        entries: [] as string[],
+        renderedText: "",
+        fingerprint: "",
+      })),
+      fs.readFile(patrolPath, "utf8").catch(() => ""),
+    ]);
+
+    if (this.deps.statusBoard?.isEnabledForChat(chatId)) {
+      if (action === "refresh") {
+        await this.deps.statusBoard.refreshNow(chatId).catch((err) => {
+          console.warn("[bridge.handler] /charter refresh board warning:", err);
+        });
+      } else {
+        this.deps.statusBoard.scheduleRefresh(chatId);
+      }
+    }
+
+    const botDisplayName = this.deps.botConfig?.name ?? "Agent";
+    const lines: string[] = [];
+    lines.push(
+      `📜 **本群驻场记忆与目标契约（零 Token 即时快照）**` +
+        (isLobbyChat
+          ? this.deps.botConfig?.group_lobby?.ambient !== false
+            ? " · `主动接活已开启`"
+            : " · `仅 @ 触发`"
+          : " · `普通被动 @ 群`"),
+    );
+
+    if (charterText) {
+      lines.push(`\n**1. 当前生效群约（summary.md）**\n${charterText}`);
+    } else {
+      lines.push(
+        "\n**1. 当前生效群约（summary.md）**\n_（尚未沉淀自定义群约——在主动群内直接同步白名单、封网窗口或协作边界即可自动静默吸收）_",
+      );
+    }
+
+    if (inboxData.entries.length > 0) {
+      const recent = inboxData.entries.slice(-5);
+      lines.push(
+        `\n**2. 待归并静默吸收条目（context-inbox.md · 共 ${inboxData.entries.length} 条）**\n` +
+          recent.map((item) => `- ${item}`).join("\n"),
+      );
+    } else {
+      lines.push("\n**2. 待归并静默吸收条目**\n_（0 条待消化，已全部同步）_");
+    }
+
+    if (patrolRaw) {
+      try {
+        const patrolObj = JSON.parse(patrolRaw) as {
+          jobs?: Array<{ name?: string; schedule?: string; detail?: string; ok?: boolean }>;
+        };
+        const jobs = patrolObj.jobs ?? [];
+        if (jobs.length > 0) {
+          lines.push(
+            "\n**3. 后台巡检健康**\n" +
+              jobs
+                .map(
+                  (j) =>
+                    `- ${j.ok === false ? "⚠️" : "🟢"} **${j.name ?? "巡检"}**（\`${j.schedule ?? "定时"}\`）：${j.detail ?? "运行正常"}`,
+                )
+                .join("\n"),
+          );
+        }
+      } catch {
+        /* ignore malformed patrol snapshot */
+      }
+    }
+
+    if (isLobbyChat) {
+      lines.push(
+        action === "refresh"
+          ? "\n✅ 已强制同步顶栏 **📢 群公告** 驻场看板。"
+          : "\n💡 顶栏 **📢 群公告** 可随时查看本群待拍板/进行中任务（发 `@" +
+              botDisplayName +
+              " /charter refresh` 可立即强制重刷看板）。",
+      );
+    }
+
+    await this.sendEffortReply(event, sessionKey, lines.join("\n"), {
+      replyInThread,
+      ok: true,
+    });
   }
 
   private async handleAgyModeOutOfBand(opts: {
@@ -3661,6 +3834,80 @@ export class BridgeHandler {
           }
         }
 
+        // Unpack first-hop quoted parent message (`parent_id`) and/or `merge_forward`
+        // bundle within a bounded fast timeout so the agent sees the referenced text
+        // on Turn 1 without burning an extra `lark-cli` round-trip.
+        let referencedContext:
+          | {
+              quoted?: {
+                messageId: string;
+                senderId?: string;
+                msgType?: string;
+                excerpt: string;
+              };
+              mergedForward?: {
+                messageId: string;
+                itemCount?: number;
+                excerpt: string;
+              };
+            }
+          | undefined;
+        if (this.deps.messageLookup) {
+          const quotedId = quotedMessageId(parsed);
+          const isSelfMergeForward = parsed.raw.msg_type === "merge_forward";
+          if (quotedId || isSelfMergeForward) {
+            const lookupWithBudget = <T>(p: Promise<T>, ms = 2_000): Promise<T | undefined> =>
+              Promise.race([
+                p.catch(() => undefined),
+                new Promise<undefined>((resolve) => {
+                  const t = setTimeout(() => resolve(undefined), ms);
+                  t.unref?.();
+                }),
+              ]);
+            const [quotedInfo, selfMergeInfo] = await Promise.all([
+              quotedId ? lookupWithBudget(this.deps.messageLookup.get(quotedId)) : Promise.resolve(undefined),
+              isSelfMergeForward
+                ? lookupWithBudget(this.deps.messageLookup.get(parsed.messageId))
+                : Promise.resolve(undefined),
+            ]);
+            const quotedPayload =
+              quotedId && quotedInfo && quotedInfo.msgType !== "todo"
+                ? (() => {
+                    const excerpt = formatUnpackedMessageContext(quotedInfo);
+                    return excerpt
+                      ? {
+                          messageId: quotedId,
+                          ...(quotedInfo.senderId ? { senderId: quotedInfo.senderId } : {}),
+                          ...(quotedInfo.msgType ? { msgType: quotedInfo.msgType } : {}),
+                          excerpt,
+                        }
+                      : undefined;
+                  })()
+                : undefined;
+            const mergedPayload =
+              isSelfMergeForward && selfMergeInfo
+                ? (() => {
+                    const excerpt = formatUnpackedMessageContext(selfMergeInfo);
+                    return excerpt
+                      ? {
+                          messageId: parsed.messageId,
+                          ...(selfMergeInfo.subMessages
+                            ? { itemCount: selfMergeInfo.subMessages.length }
+                            : {}),
+                          excerpt,
+                        }
+                      : undefined;
+                  })()
+                : undefined;
+            if (quotedPayload || mergedPayload) {
+              referencedContext = {
+                ...(quotedPayload ? { quoted: quotedPayload } : {}),
+                ...(mergedPayload ? { mergedForward: mergedPayload } : {}),
+              };
+            }
+          }
+        }
+
         const promptRenderStartedAt = Date.now();
         const renderedPrompt = await renderPrompt({
           parsed,
@@ -3677,6 +3924,7 @@ export class BridgeHandler {
           lobbySummaryNudge,
           ...(groupContextInbox ? { groupContextInbox } : {}),
           ...(groupCharterExcerpt ? { groupCharterExcerpt } : {}),
+          ...(referencedContext ? { referencedContext } : {}),
           queuedFollowups,
           conventions: {
             worktreePath,
@@ -5722,13 +5970,67 @@ export class BridgeHandler {
           await fs.writeFile(path.join(worktreePath, ".larkway", "decision.json"), JSON.stringify({
             version: reportedState?.choices?.length ? decisionVersion(reportedState.choices, reportedState.choice_prompt) : null,
           }));
+          // Auto/explicit Feishu Cloud Doc (`docx`) deliverable promotion (`BL-58.3`):
+          // promotes long reports (`>= threshold`, default 6,000 chars) or turns with
+          // explicit `deliverable_doc: true` / `deliverable_doc_title` into a native
+          // Feishu Cloud Doc (shared silently with the chat), leaving a concise
+          // executive summary + clickable Cloud Doc link on the thread card.
+          let effectiveCardBodyWithTail = cardBodyWithTail;
+          const docThreshold =
+            this.deps.deliverableDocThresholdChars ??
+            DEFAULT_DELIVERABLE_DOC_THRESHOLD_CHARS;
+          const wantsDeliverableDoc =
+            Boolean(this.deps.deliverableDocClient) &&
+            success &&
+            !failureReason &&
+            !stoppedByUser &&
+            !result.interrupted &&
+            !cardKitTimeoutFailure &&
+            !isSilentTriage &&
+            !isLobbySession &&
+            reportedState?.deliverable_doc !== false &&
+            !declaredContentBlocks?.length &&
+            (reportedState?.deliverable_doc === true ||
+              Boolean(reportedState?.deliverable_doc_title) ||
+              effectiveSanitizedBody.length >= docThreshold);
+          if (wantsDeliverableDoc && this.deps.deliverableDocClient) {
+            const docTitle = deriveDeliverableDocTitle({
+              explicitTitle: reportedState?.deliverable_doc_title,
+              topicTitle: reportedState?.title ?? currentExisting?.title,
+              markdown: effectiveSanitizedBody,
+            });
+            const publishedDoc = await this.deps.deliverableDocClient
+              .publishMarkdownDoc({
+                chatId: parsed.chatId,
+                chatType: parsed.raw.chat_type,
+                senderOpenId,
+                title: docTitle,
+                markdown: effectiveSanitizedBody,
+              })
+              .catch(() => null);
+            if (publishedDoc) {
+              const summaryBody = buildDeliverableDocSummaryCardBody({
+                title: publishedDoc.title,
+                docUrl: publishedDoc.url,
+                fullMarkdown: effectiveSanitizedBody,
+              });
+              effectiveCardBodyWithTail =
+                mechanicalTailLines.length > 0
+                  ? `${summaryBody}\n\n${mechanicalTailLines.join("\n")}`
+                  : summaryBody;
+            }
+          }
+
+          const isSuspendedApprovalCard =
+            nextLifecycle === "suspended" && success && !failureReason;
+          const resolvedCardTitleOverride =
+            budgetExhausted ? "预算耗尽" : stoppedByUser ? "已停止" : result.interrupted || cardKitTimeoutFailure ? "已中断" :
+              reportedState?.card_title ?? neutralTitle;
           const baseCardPayload = {
-            finalText: cardBodyWithTail,
+            finalText: effectiveCardBodyWithTail,
             success,
             failureReason,
-            titleOverride:
-              budgetExhausted ? "预算耗尽" : stoppedByUser ? "已停止" : result.interrupted || cardKitTimeoutFailure ? "已中断" :
-                reportedState?.card_title ?? neutralTitle,
+            titleOverride: resolvedCardTitleOverride,
             colorOverride:
               budgetExhausted ? undefined : stoppedByUser ? "neutral" : result.interrupted || cardKitTimeoutFailure ? undefined :
                 reportedState?.card_color ?? (neutralTitle ? "neutral" : undefined),
@@ -5737,6 +6039,7 @@ export class BridgeHandler {
             // (stale-guard), so stale leftover choices never reappear.
             choices: reportedState?.choices,
             choicePrompt: reportedState?.choice_prompt,
+            threadId,
             imageBlocks: reportedState?.image_blocks,
             contentBlocks: contentBlocksWithTail,
           };
@@ -5851,6 +6154,13 @@ export class BridgeHandler {
                 const finalizeRes = await cardKitProgress.finalize({
                   executionStatus: stoppedByUser ? "本轮已停止" : budgetExhausted ? "本轮预算耗尽" : result.interrupted ? "本轮已中断" : success ? "本轮已结束" : "本轮执行失败",
                   title: baseCardPayload.titleOverride,
+                  ...(isSuspendedApprovalCard
+                    ? {
+                        headerTitle: baseCardPayload.titleOverride ?? "⏸ 等待确认",
+                        headerTemplate: "orange" as const,
+                      }
+                    : {}),
+                  threadId,
                   finalText: baseCardPayload.finalText,
                   mentions,
                   choices: baseCardPayload.choices,

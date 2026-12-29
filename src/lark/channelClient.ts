@@ -50,6 +50,11 @@ import {
   type OutboundAnnouncementBoardClient,
   type OutboundAnnouncementLarkChannel,
 } from "./channelAnnouncementClient.js";
+import {
+  ChannelDeliverableDocClient,
+  type OutboundDeliverableDocClient,
+  type OutboundDeliverableDocLarkChannel,
+} from "./channelDeliverableDocClient.js";
 import { extractText, isStopCommand } from "./message.js";
 import type { OutboundCardClient } from "./outboundCardClient.js";
 import type { OutboundPostClient } from "./outboundPostClient.js";
@@ -584,16 +589,28 @@ export function synthesizeCardActionEvent(
   evt: ChannelCardAction,
   cardThreads: ReadonlyMap<string, string>,
 ): LarkMessageEvent | null {
-  const threadId = cardThreads.get(evt.messageId);
+  const embeddedThread =
+    evt.action?.value &&
+    typeof evt.action.value === "object" &&
+    typeof (evt.action.value as Record<string, unknown>)["larkway_thread_id"] === "string"
+      ? ((evt.action.value as Record<string, unknown>)["larkway_thread_id"] as string)
+      : undefined;
+  const safeEmbeddedThread =
+    embeddedThread && /^(?:om_|omt_|lobby-oc_|p2p-oc_)[A-Za-z0-9_-]+$/.test(embeddedThread)
+      ? embeddedThread
+      : undefined;
+  const threadId = cardThreads.get(evt.messageId) ?? safeEmbeddedThread;
   if (!threadId) return null; // unresolvable thread → safe no-op (never wrong-route)
   const choice = cardActionChoice(evt.action?.value);
   if (choice === null) return null; // unusable action value → no-op
+  const isP2pThread = threadId.startsWith("p2p-");
+  const isLobbyThread = threadId.startsWith("lobby-");
   return {
     message_id: evt.messageId,
     chat_id: evt.chatId,
-    chat_type: "group",
+    chat_type: isP2pThread ? "p2p" : "group",
     thread_id: threadId,
-    root_id: threadId,
+    ...(isP2pThread || isLobbyThread ? {} : { root_id: threadId }),
     larkway_trigger_type: "card_action",
     ...(evt.action.value && typeof evt.action.value === "object" && typeof (evt.action.value as Record<string, unknown>).larkway_decision_version === "string"
       ? { larkway_decision_version: (evt.action.value as Record<string, unknown>).larkway_decision_version } : {}),
@@ -1178,6 +1195,8 @@ export class ChannelClient {
   private messageLookupClient: ChannelMessageLookupClient | null = null;
   /** Lazily built Feishu Native Group Announcement status board client (`group_lobby.status_board`). */
   private announcementBoardClient: ChannelAnnouncementBoardClient | null = null;
+  /** Lazily built Feishu Cloud Doc (`docx`) deliverable publisher (`BL-58.3`). */
+  private deliverableDocClient: ChannelDeliverableDocClient | null = null;
 
   constructor(opts: LarkClientOptions) {
     if (!opts.appId || !opts.appSecret) {
@@ -2044,6 +2063,16 @@ export class ChannelClient {
       });
     }
     return this.announcementBoardClient;
+  }
+
+  outboundDeliverableDocClient(): OutboundDeliverableDocClient {
+    if (!this.deliverableDocClient) {
+      this.deliverableDocClient = new ChannelDeliverableDocClient({
+        resolveChannel: () =>
+          this.channel as unknown as OutboundDeliverableDocLarkChannel | null,
+      });
+    }
+    return this.deliverableDocClient;
   }
 
   /**
