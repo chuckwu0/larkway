@@ -1362,7 +1362,19 @@ export class BridgeHandler {
         const consumed = await this.deliverToActiveTurn(event, sessionKey);
         if (consumed) return;
         if (epoch !== (stopEpoch.get(key) ?? 0)) { this.deps.client.markHandled?.(event.message_id); return; }
-        if (threadQueues.has(key) || (extraQueueKey !== undefined && threadQueues.has(extraQueueKey))) {
+        const isDeferredLobbyQueue =
+          (isGroupLobbySessionKey(sessionKey) &&
+            !(
+              Array.isArray(event.mentions) &&
+              (this.deps.botConfig?.bot_open_id
+                ? event.mentions.some((m) => m?.id?.open_id === this.deps.botConfig?.bot_open_id)
+                : event.mentions.length > 0)
+            )) ||
+          (event.larkway_silent_triage === true && !event.message_id.startsWith("om_"));
+        if (
+          !isDeferredLobbyQueue &&
+          (threadQueues.has(key) || (extraQueueKey !== undefined && threadQueues.has(extraQueueKey)))
+        ) {
           void this.deps.client.addProcessingReaction?.(event.message_id).catch((err: unknown) => console.warn("[bridge.handler] input reaction failed:", err));
         }
         enqueue(event, key, keyOpts, extraQueueKey);

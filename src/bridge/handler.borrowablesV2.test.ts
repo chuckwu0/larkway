@@ -578,4 +578,161 @@ describe("v0.3.117 Borrowables — Quick-Usage Board, 1-Tap Approval, Quote/Merg
     expect(finalCardText).toContain("https://feishu.cn/docx/DocxTokenExample123");
     expect(finalCardText).toContain("完整交付物已生成飞书云文档");
   });
+
+  it("5. never leaves a dangling Typing processing reaction when an unmentioned lobby message queues behind an active turn and exits [SILENT]", async () => {
+    const workspaceDir = join(rootDir, "ws5");
+    const sessionsDir = join(workspaceDir, "sessions");
+    const reposDir = join(workspaceDir, "repos");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+    const store = await SessionStore.load(join(rootDir, "sessions5.json"));
+
+    let releaseFirstTurn: (() => void) | undefined;
+    const firstTurnGate = new Promise<void>((res) => {
+      releaseFirstTurn = res;
+    });
+    let turnNo = 0;
+    const runnerKey = `test-lobby-reaction-${Date.now()}`;
+    registerRunner(runnerKey, () => ({
+      run: () => {
+        turnNo += 1;
+        const current = turnNo;
+        return {
+          events: (async function* (): AsyncGenerator<AgentStreamEvent> {
+            yield { type: "system_init", sessionId: "sess-lobby-1", raw: {} };
+            if (current === 1) {
+              await firstTurnGate;
+              yield { type: "answer_snapshot", text: "任务一处理完毕。", raw: {} };
+            } else {
+              yield { type: "answer_snapshot", text: "[SILENT]", raw: {} };
+            }
+            yield { type: "result", stopReason: "SUCCESS", raw: {} };
+          })(),
+          done: Promise.resolve({ exitCode: 0, interrupted: false, sessionId: "sess-lobby-1" }),
+          kill: () => {},
+        };
+      },
+    }));
+
+    const activeReactions = new Set<string>();
+    const reactionAdds: string[] = [];
+    const eventQueue: LarkMessageEvent[] = [];
+    let resolveNext: ((v: IteratorResult<LarkMessageEvent>) => void) | null = null;
+    const pushEvent = (e: LarkMessageEvent) => {
+      if (resolveNext) {
+        const r = resolveNext;
+        resolveNext = null;
+        r({ value: e, done: false });
+      } else {
+        eventQueue.push(e);
+      }
+    };
+    const closeQueue = () => {
+      if (resolveNext) {
+        const r = resolveNext;
+        resolveNext = null;
+        r({ value: undefined as unknown as LarkMessageEvent, done: true });
+      }
+    };
+
+    const client: InboundClient = {
+      events: () => ({
+        [Symbol.asyncIterator]() {
+          return {
+            next: () => {
+              if (eventQueue.length > 0) {
+                return Promise.resolve({ value: eventQueue.shift()!, done: false });
+              }
+              return new Promise((res) => {
+                resolveNext = res;
+              });
+            },
+          };
+        },
+      }),
+      addProcessingReaction: async (mid) => {
+        reactionAdds.push(mid);
+        activeReactions.add(mid);
+      },
+      removeProcessingReaction: async (mid) => {
+        activeReactions.delete(mid);
+      },
+      acknowledgeMessage: () => {},
+      markHandled: () => {},
+      close: async () => closeQueue(),
+    };
+
+    const cardRenderer = new CardRenderer({
+      patchIntervalMs: 50,
+      botName: "PodBot",
+      outbound: {
+        createCard: async () => ({ messageId: "om_card_lobby_1" }),
+        patchCard: async () => {},
+      },
+    });
+
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      sessionStore: store,
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: sessionsDir,
+        agentWorkspacePath: workspaceDir,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3010,
+      },
+      botConfig: {
+        id: "bot-pod5",
+        name: "PodBot",
+        bot_open_id: "ou_pod_bot",
+        backend: "codex",
+        runnerKey,
+        runtime: "agent_workspace",
+        group_lobby: {
+          chats: ["oc_pod_5"],
+          ambient: true,
+        },
+      } as never,
+    });
+
+    const runPromise = handler.run();
+
+    // Turn 1: explicit @bot starts running and holds the lobby queue
+    pushEvent({
+      message_id: "om_explicit_1",
+      chat_id: "oc_pod_5",
+      chat_type: "group",
+      sender_id: "ou_user_a",
+      content: JSON.stringify({ text: "@_user_1 查一下推送比例" }),
+      mentions: [{ key: "@_user_1", id: { open_id: "ou_pod_bot" }, name: "PodBot" }],
+      create_time: "1700000010000",
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Turn 2: unmentioned ambient message arrives WHILE Turn 1 is still running!
+    pushEvent({
+      message_id: "om_ambient_queued_2",
+      chat_id: "oc_pod_5",
+      chat_type: "group",
+      sender_id: "ou_user_b",
+      content: JSON.stringify({ text: "机器人自己判断，重活开话题，简单的直接群里答" }),
+      create_time: "1700000012000",
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    releaseFirstTurn?.();
+    await new Promise((r) => setTimeout(r, 80));
+    await handler.whenAllTurnsSettled();
+    handler.close();
+    closeQueue();
+    await runPromise;
+
+    expect(turnNo).toBe(2);
+    expect(reactionAdds).not.toContain("om_ambient_queued_2");
+    expect(activeReactions.size).toBe(0);
+  });
 });
