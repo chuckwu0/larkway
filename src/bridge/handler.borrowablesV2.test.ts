@@ -8,8 +8,13 @@ import { CardRenderer } from "../lark/card.js";
 import { buildCardKitFinalCard } from "../lark/cardkitSurface.js";
 import { synthesizeCardActionEvent } from "../lark/channelClient.js";
 import {
+  batchConvertedBlocksForDescendant,
+  buildDeliverableDocSummaryCardBody,
   ChannelDeliverableDocClient,
-  convertMarkdownToDeliverableDocxBlocks,
+  chunkMarkdownForConvert,
+  DEFAULT_DELIVERABLE_DOC_THRESHOLD_CHARS,
+  deriveDeliverableDocTitle,
+  sanitizeConvertedBlocksForDescendant,
 } from "../lark/channelDeliverableDocClient.js";
 import {
   decodeSingleMessageBody,
@@ -404,6 +409,40 @@ describe("v0.3.117 Borrowables — Quick-Usage Board, 1-Tap Approval, Quote/Merg
         rawClient: {
           request: async <T>(req: { method: string; url: string; data?: unknown }): Promise<T> => {
             apiRequests.push(req);
+            if (req.url === "/open-apis/docx/v1/documents/blocks/convert") {
+              return {
+                code: 0,
+                data: {
+                  first_level_block_ids: ["blk_h1", "blk_tbl"],
+                  blocks: [
+                    {
+                      block_id: "blk_h1",
+                      block_type: 3,
+                      heading1: { elements: [{ text_run: { content: "网关超时深度复盘报告" } }] },
+                      children: [],
+                    },
+                    {
+                      block_id: "blk_tbl",
+                      block_type: 31,
+                      table: {
+                        property: {
+                          row_size: 2,
+                          column_size: 2,
+                          merge_info: [{ row_span: 1, col_span: 1 }],
+                        },
+                      },
+                      children: ["blk_c1"],
+                    },
+                    {
+                      block_id: "blk_c1",
+                      block_type: 32,
+                      table_cell: {},
+                      children: [],
+                    },
+                  ],
+                },
+              } as T;
+            }
             if (req.url === "/open-apis/docx/v1/documents") {
               return {
                 code: 0,
@@ -416,9 +455,8 @@ describe("v0.3.117 Borrowables — Quick-Usage Board, 1-Tap Approval, Quote/Merg
       }),
     });
 
-    const blocks = convertMarkdownToDeliverableDocxBlocks(longReport);
-    expect(blocks.some((b) => b.block_type === 3)).toBe(true); // H1
-    expect(blocks.some((b) => b.block_type === 14)).toBe(true); // Code block
+    expect(DEFAULT_DELIVERABLE_DOC_THRESHOLD_CHARS).toBe(24_000);
+    expect(chunkMarkdownForConvert(longReport, 2_000).length).toBeGreaterThanOrEqual(2);
 
     const cardRenderer = new CardRenderer({
       patchIntervalMs: 50,
@@ -565,13 +603,20 @@ describe("v0.3.117 Borrowables — Quick-Usage Board, 1-Tap Approval, Quote/Merg
     expect(capturedPrompts[0]).toContain("<referenced-messages>");
     expect(capturedPrompts[0]).toContain("ERROR: ETIMEDOUT connecting to upstream pool");
 
-    // Deliverable Cloud Doc created + openchat permission granted + summary card linked!
+    // Deliverable Cloud Doc converted via official blocks/convert + descendant (merge_info stripped) + collaborative edit permission granted!
+    expect(apiRequests.some((r) => r.url === "/open-apis/docx/v1/documents/blocks/convert")).toBe(true);
     expect(apiRequests.some((r) => r.url === "/open-apis/docx/v1/documents")).toBe(true);
+    const descendantReq = apiRequests.find((r) =>
+      r.url.includes("/open-apis/docx/v1/documents/DocxTokenExample123/blocks/DocxTokenExample123/descendant"),
+    );
+    expect(descendantReq).toBeDefined();
+    expect(JSON.stringify(descendantReq?.data)).not.toContain("merge_info");
     expect(
       apiRequests.some(
         (r) =>
           r.url.includes("/open-apis/drive/v1/permissions/DocxTokenExample123/members") &&
-          JSON.stringify(r.data).includes('"member_type":"openchat"'),
+          JSON.stringify(r.data).includes('"member_type":"openchat"') &&
+          JSON.stringify(r.data).includes('"perm":"edit"'),
       ),
     ).toBe(true);
     const finalCardText = finalizedCards[finalizedCards.length - 1] ?? "";
@@ -734,5 +779,133 @@ describe("v0.3.117 Borrowables — Quick-Usage Board, 1-Tap Approval, Quote/Merg
     expect(turnNo).toBe(2);
     expect(reactionAdds).not.toContain("om_ambient_queued_2");
     expect(activeReactions.size).toBe(0);
+  });
+
+  it("6. thin-channel deliverableDoc avoids generic headings, strips orphan headings in summary cards, cleans up on convert/append error, and preserves p2p chat_type across restart", async () => {
+    // A) Generic section headings ("一、核心结论总览") never hijack document title over topicTitle
+    expect(
+      deriveDeliverableDocTitle({
+        topicTitle: "用户（张三，ou_123456）请求：帮忙分析节假日热点话题表现与排位建议",
+        markdown: "前言介绍。\n\n---\n\n### 一、核心结论速览\n\n1. 内容",
+      }),
+    ).toBe("节假日热点话题表现与排位建议");
+
+    expect(
+      deriveDeliverableDocTitle({
+        topicTitle: "系统梳理推荐流分发策略与现状",
+        markdown: "以下结合代码与数据梳理。\n\n## 一、核心结论总览\n\n1. 内容",
+      }),
+    ).toBe("系统梳理推荐流分发策略与现状");
+
+    // Genuine document-level H1 still wins over topicTitle; explicitTitle always wins
+    expect(
+      deriveDeliverableDocTitle({
+        topicTitle: "随便问下",
+        markdown: "# 2027 假期热点推荐策略复盘\n\n## 一、核心结论总览\n",
+      }),
+    ).toBe("2027 假期热点推荐策略复盘");
+    expect(
+      deriveDeliverableDocTitle({
+        explicitTitle: "显式指定文档名",
+        topicTitle: "话题名",
+        markdown: "# 另一个标题",
+      }),
+    ).toBe("显式指定文档名");
+
+    // B) Summary card never ends with a dangling orphan heading or colliding divider before `…`
+    const orphanReport =
+      "这是背景简介段落，".repeat(38) +
+      "\n\n---\n\n## 一、核心结论总览\n\n" +
+      "1. 第一条详细结论内容非常长，超出预览上限。".repeat(25);
+    const summary = buildDeliverableDocSummaryCardBody({
+      title: "推荐流分发策略与现状",
+      docUrl: "https://feishu.cn/docx/DocxSample1",
+      fullMarkdown: orphanReport,
+      previewMaxChars: 380,
+    });
+    expect(summary).not.toMatch(/一、核心结论总览\s*\n\s*…/);
+    expect(summary).not.toMatch(/---\s*\n\s*…/);
+    expect(summary).toContain("👉 [《推荐流分发策略与现状》](https://feishu.cn/docx/DocxSample1)");
+
+    // C) sanitizeConvertedBlocksForDescendant strips read-only merge_info and batches subtrees cleanly
+    const blocks = [
+      { block_id: "b1", block_type: 2, children: [] },
+      {
+        block_id: "b2",
+        block_type: 31,
+        table: { property: { row_size: 2, column_size: 2, merge_info: [{ row_span: 1, col_span: 1 }] } },
+        children: ["c1", "c2"],
+      },
+      { block_id: "c1", block_type: 32, children: ["p1"] },
+      { block_id: "p1", block_type: 2, children: [] },
+      { block_id: "c2", block_type: 32, children: ["p2"] },
+      { block_id: "p2", block_type: 2, children: [] },
+    ];
+    const clean = sanitizeConvertedBlocksForDescendant(blocks);
+    expect(clean[1]?.table?.property).not.toHaveProperty("merge_info");
+    const batches = batchConvertedBlocksForDescendant(["b1", "b2"], blocks, 3);
+    expect(batches).toHaveLength(2);
+    expect(batches[0]?.children_id).toEqual(["b1"]);
+    expect(batches[1]?.children_id).toEqual(["b2"]);
+    expect(batches[1]?.descendants.map((d) => d.block_id)).toEqual(["b2", "c1", "c2", "p1", "p2"]);
+
+    // D) Missing convert scope fails fast BEFORE creating any empty doc, then backs off
+    const calls: string[] = [];
+    const clientNoScope = new ChannelDeliverableDocClient({
+      resolveChannel: () => ({
+        rawClient: {
+          request: async <T>(req: { method: string; url: string }): Promise<T> => {
+            calls.push(`${req.method} ${req.url}`);
+            if (req.url === "/open-apis/docx/v1/documents/blocks/convert") {
+              return { code: 99991672, msg: "missing docx:document.block:convert" } as T;
+            }
+            return { code: 0, data: {} } as T;
+          },
+        },
+      }),
+    });
+    const res1 = await clientNoScope.publishMarkdownDoc({
+      chatId: "oc_g1",
+      title: "T",
+      markdown: "# Hello\n\nWorld",
+    });
+    expect(res1).toBeNull();
+    expect(calls).toEqual(["POST /open-apis/docx/v1/documents/blocks/convert"]);
+    // Backoff prevents repeat calls within 10m
+    const res2 = await clientNoScope.publishMarkdownDoc({
+      chatId: "oc_g1",
+      title: "T",
+      markdown: "# Hello",
+    });
+    expect(res2).toBeNull();
+    expect(calls).toHaveLength(1);
+
+    // E) Post-restart non-sticky P2P card_action preserves chat_type: "p2p"
+    const p2pCard = buildCardKitFinalCard({
+      threadId: "om_p2p_msg_1",
+      chatType: "p2p",
+      finalText: "请确认操作：",
+      choices: [{ label: "继续", value: "继续执行" }],
+    });
+    const p2pRaw = JSON.stringify(p2pCard);
+    expect(p2pRaw).toContain('"larkway_chat_type":"p2p"');
+    const p2pEvent = synthesizeCardActionEvent(
+      {
+        messageId: "om_card_p2p_9",
+        chatId: "oc_p2p_chat_1",
+        operator: { openId: "ou_me" },
+        action: {
+          tag: "button",
+          value: {
+            larkway_choice: "继续执行",
+            larkway_thread_id: "om_p2p_msg_1",
+            larkway_chat_type: "p2p",
+          },
+        },
+      },
+      new Map(),
+    );
+    expect(p2pEvent?.chat_type).toBe("p2p");
+    expect(p2pEvent?.root_id).toBe("om_p2p_msg_1");
   });
 });

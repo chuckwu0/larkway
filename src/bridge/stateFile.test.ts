@@ -999,8 +999,26 @@ describe("StateFileSchema — group lobby two-stage presence & topic_dispatches"
     }
   });
 
-  it("normalizes common agent status aliases (done/completed/idle/running/error) without accepting bogus strings", () => {
-    const readyAliases = ["done", "completed", "complete", "idle", "waiting_human", "waiting", "ok", "success", "DONE"];
+  it("normalizes common agent status aliases (done/completed/idle/waiting_user/blocked/running/error) without accepting bogus strings", () => {
+    const readyAliases = [
+      "done",
+      "completed",
+      "complete",
+      "idle",
+      "suspended",
+      "waiting_human",
+      "waiting_user",
+      "waiting_for_input",
+      "waiting",
+      "awaiting_user",
+      "pending_user",
+      "needs_input",
+      "blocked",
+      "paused",
+      "ok",
+      "success",
+      "DONE",
+    ];
     for (const alias of readyAliases) {
       const r = StateFileSchema.safeParse({ status: alias, last_message: "hi" });
       expect(r.success).toBe(true);

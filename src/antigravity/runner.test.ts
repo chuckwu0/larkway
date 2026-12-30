@@ -532,4 +532,120 @@ describe("Antigravity cold turns", () => {
       text: "全部单测已修完并构建通过。",
     });
   });
+
+  it("slices multi-wakeup stdout agent_response steps to only the final step on result.response", () => {
+    const decoder = new AntigravityTurnDecoder();
+    const step1 = "正在并行深入分析推荐引擎与内容网关全链路代码，待代码链路汇总完成后继续核验现状。";
+    const step2 = "已完成部分模块的梳理，正等待最核心的首页推荐引擎调研结果返回。";
+    const step3 = "以下结合核心代码链路与线上实测数据，系统梳理分发策略与现状。\n\n## 一、核心结论总览\n\n1. 分发阵地已收敛。";
+
+    const r1 = [
+      ...decoder.decodeLine(JSON.stringify({ event: "step_update", conversation_id: "multi-1", step_update: { step_index: 79, step_type: "agent_response", text_delta: step1 } })),
+      ...decoder.decodeLine(JSON.stringify({ event: "step_update", conversation_id: "multi-1", step_update: { step_index: 90, step_type: "agent_response", text_delta: step2 } })),
+      ...decoder.decodeLine(JSON.stringify({ event: "step_update", conversation_id: "multi-1", step_update: { step_index: 106, step_type: "agent_response", text_delta: step3 } })),
+      ...decoder.decodeLine(
+        JSON.stringify({
+          event: "result",
+          result: {
+            status: "SUCCESS",
+            conversation_id: "multi-1",
+            response: `${step1}\n\n${step2}\n\n${step3}`,
+          },
+        }),
+      ),
+    ];
+
+    expect(r1.find((e) => e.type === "answer_snapshot")).toMatchObject({ text: step3 });
+  });
+
+  it("slices concatenated multi-wakeup result.response via sideband transcript.jsonl step boundaries when stdout went silent", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agy-slice-test-"));
+    const transcriptPath = join(dir, "transcript.jsonl");
+    const step79 = "正在并行深入分析网关与编排全链路代码，待代码链路汇总完成后继续核验现状。";
+    const step90 = "已拿到近 7 天真实曝光数据，正在等待其余两条代码链路的调研汇总。";
+    const step106 = "以下结合核心代码链路与线上实测数据，系统梳理分发策略与现状。\n\n## 一、核心结论总览\n\n1. 全链路表现清晰。";
+
+    try {
+      await writeFile(
+        transcriptPath,
+        [
+          JSON.stringify({ step_index: 79, type: "PLANNER_RESPONSE", status: "DONE", content: step79, tool_calls: [] }),
+          JSON.stringify({ step_index: 90, type: "PLANNER_RESPONSE", status: "DONE", content: step90, tool_calls: [] }),
+          JSON.stringify({ step_index: 106, type: "PLANNER_RESPONSE", status: "DONE", content: step106, tool_calls: [] }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      const runner = new AntigravityRunner({
+        transcriptTail: {
+          enabled: true,
+          silenceThresholdMs: 60_000, // stdout never triggers timer; flushOnce reads boundaries at answer_snapshot!
+          pollIntervalMs: 60_000,
+          resolvePath: () => transcriptPath,
+        },
+        startAttempt: () =>
+          fakeAttempt({
+            events: [
+              { type: "system_init", sessionId: "conv-silent-multi", raw: {} },
+              {
+                type: "answer_snapshot",
+                text: `${step79}\n\n${step90}\n\n${step106}`,
+                raw: {},
+              },
+              { type: "result", stopReason: "SUCCESS", raw: {} },
+            ],
+            sessionId: "conv-silent-multi",
+            exitCode: 0,
+          }),
+      });
+
+      const handle = runner.run({ prompt: "梳理策略", cwd: dir });
+      const seen: AgentStreamEvent[] = [];
+      for await (const ev of handle.events) seen.push(ev);
+      await handle.done;
+
+      expect(seen.find((e) => e.type === "answer_snapshot")).toMatchObject({ text: step106 });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("defensively strips leading provisional wait chatter in fallback path without touching standalone short replies", () => {
+    const decoder = new AntigravityTurnDecoder();
+    const body =
+      "以下结合核心代码链路与线上数据，系统梳理当前策略表现。\n\n## 一、核心结论\n\n1. 已完成全量核验，数据表现稳定且无明显回退。";
+    const stripped = [
+      ...decoder.decodeLine(
+        JSON.stringify({
+          event: "result",
+          result: {
+            status: "SUCCESS",
+            conversation_id: "fallback-wait-1",
+            response:
+              "正在并行深入分析推荐与网关全链路代码，待代码链路汇总完成后继续核验现状。\n" +
+              "已拿到近 7 天真实曝光数据，正在等待其余两条代码链路的调研汇总。\n" +
+              body,
+          },
+        }),
+      ),
+    ];
+    expect(stripped.find((e) => e.type === "answer_snapshot")).toMatchObject({ text: body });
+
+    // Standalone short wait message with no substantive body after must remain untouched
+    const standalone = "正在等待运维确认放量窗口，确认后继续推进。";
+    const decoder2 = new AntigravityTurnDecoder();
+    const kept = [
+      ...decoder2.decodeLine(
+        JSON.stringify({
+          event: "result",
+          result: {
+            status: "SUCCESS",
+            conversation_id: "fallback-wait-2",
+            response: standalone,
+          },
+        }),
+      ),
+    ];
+    expect(kept.find((e) => e.type === "answer_snapshot")).toMatchObject({ text: standalone });
+  });
 });

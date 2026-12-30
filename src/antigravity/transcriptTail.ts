@@ -81,6 +81,77 @@ export interface ExitStallTranscriptSnapshot {
   openTailTools: number;
 }
 
+export interface FinalPlannerSliceHint {
+  earlierHeads: string[];
+  finalHead: string;
+}
+
+const SLICE_HEAD_MAX_CHARS = 72;
+const SLICE_HEAD_MIN_CHARS = 12;
+
+function normalizeSliceHead(raw: string): string {
+  const firstNonEmptyLine = raw
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((l) => l.trim())
+    .find((l) => l.length > 0);
+  if (!firstNonEmptyLine) return "";
+  return firstNonEmptyLine.slice(0, SLICE_HEAD_MAX_CHARS);
+}
+
+/**
+ * Protocol step-boundary slicer for Antigravity multi-wakeup turns:
+ * when `agy` joins multiple `PLANNER_RESPONSE` steps into `result.response`
+ * (e.g. step 79 interim status -> step 90 wait update -> step 106 final report),
+ * locate the exact start of the final step's text inside `fullText` whenever an
+ * earlier step's head appears at the start of `fullText`.
+ *
+ * Strictly conservative: if the prefix doesn't match an earlier step or the
+ * final step's head doesn't appear on a later line boundary, returns `fullText`
+ * verbatim without modifying anything.
+ */
+export function sliceConcatenatedAntigravityResponse(
+  fullText: string,
+  hint: FinalPlannerSliceHint | undefined,
+): string {
+  if (!fullText || !hint) return fullText;
+  const { earlierHeads, finalHead } = hint;
+  if (finalHead.length < SLICE_HEAD_MIN_CHARS || earlierHeads.length === 0) {
+    return fullText;
+  }
+
+  const normalized = fullText.replace(/\r\n/g, "\n");
+  const trimmedStart = normalized.trimStart();
+  const startsWithEarlier = earlierHeads.some(
+    (head) => head.length >= SLICE_HEAD_MIN_CHARS && trimmedStart.startsWith(head),
+  );
+  if (!startsWithEarlier) return fullText;
+
+  // Search from after the opening line for `finalHead` at a line boundary.
+  const firstNewline = normalized.indexOf("\n");
+  if (firstNewline < 0) return fullText;
+
+  let searchFrom = firstNewline + 1;
+  let matchedAt = -1;
+  while (searchFrom < normalized.length) {
+    const idx = normalized.indexOf(finalHead, searchFrom);
+    if (idx < 0) break;
+    const prev = idx > 0 ? normalized[idx - 1] : "\n";
+    if (prev === "\n" || prev === " " || prev === "\t") {
+      // Confirm only whitespace precedes `idx` on this line.
+      const lineStart = normalized.lastIndexOf("\n", idx - 1) + 1;
+      if (normalized.slice(lineStart, idx).trim() === "") {
+        matchedAt = lineStart;
+      }
+    }
+    searchFrom = idx + 1;
+  }
+
+  if (matchedAt <= 0) return fullText;
+  const sliced = normalized.slice(matchedAt).trimStart();
+  return sliced.length > 0 ? sliced : fullText;
+}
+
 export function classifyPlannerResponse(
   entry: Record<string, unknown>,
   observedAtMs = Date.now(),
@@ -192,6 +263,10 @@ export class AntigravityTranscriptTailer {
   private openTailTools = 0;
   private maxTrackedStepIndex = -1;
   private lastFinalPlannerResponse: PlannerResponseSnapshot | undefined;
+  private readonly completedPlannerHeads = new Map<
+    number,
+    { head: string; looksProvisionalWait: boolean }
+  >();
   private lastActivityAtMs = 0;
   private readonly trackedSubagents = new Map<
     string,
@@ -215,6 +290,76 @@ export class AntigravityTranscriptTailer {
       lastActivityAtMs: this.lastActivityAtMs,
       openTailTools: this.openTailTools,
     };
+  }
+
+  /**
+   * Step-boundary slice hint when multiple completed tool-less `PLANNER_RESPONSE`
+   * steps occurred in this turn and the latest one is not a provisional wait.
+   */
+  getFinalPlannerSliceHint(): FinalPlannerSliceHint | undefined {
+    if (this.completedPlannerHeads.size < 2) return undefined;
+    const ordered = [...this.completedPlannerHeads.entries()].sort((a, b) => a[0] - b[0]);
+    const latest = ordered[ordered.length - 1]![1];
+    if (latest.looksProvisionalWait || latest.head.length < SLICE_HEAD_MIN_CHARS) {
+      return undefined;
+    }
+    const earlierHeads = ordered
+      .slice(0, -1)
+      .map(([, entry]) => entry.head)
+      .filter((h) => h.length >= SLICE_HEAD_MIN_CHARS && h !== latest.head);
+    if (earlierHeads.length === 0) return undefined;
+    return { earlierHeads, finalHead: latest.head };
+  }
+
+  /**
+   * Read any newly appended `transcript.jsonl` bytes immediately (bypassing the
+   * stdout-silence gate) so step-boundary metadata is up to date right when
+   * `result.response` arrives. Best-effort, never emits events if stopped.
+   */
+  async flushOnce(): Promise<void> {
+    if (this.stopped || this.polling) return;
+    this.polling = true;
+    try {
+      if (!this.seeded) await this.seed();
+      if (!this.filePath) {
+        const resolved = await this.resolveFilePath();
+        if (!resolved) return;
+        this.filePath = resolved;
+      }
+      const info = await stat(this.filePath);
+      if (!info.isFile()) return;
+      if (info.size < this.byteOffset) {
+        this.byteOffset = 0;
+        this.remainder = "";
+      }
+      if (info.size <= this.byteOffset) return;
+      const bytesToRead = Math.min(info.size - this.byteOffset, MAX_READ_BYTES_PER_POLL);
+      const buf = Buffer.allocUnsafe(bytesToRead);
+      const fh = await open(this.filePath, "r");
+      let bytesRead = 0;
+      try {
+        const res = await fh.read(buf, 0, bytesToRead, this.byteOffset);
+        bytesRead = res.bytesRead;
+      } finally {
+        await fh.close();
+      }
+      if (bytesRead > 0) {
+        this.byteOffset += bytesRead;
+        const text = this.remainder + buf.subarray(0, bytesRead).toString("utf8");
+        const lines = text.split("\n");
+        this.remainder = lines.pop() ?? "";
+        for (const rawLine of lines) {
+          if (this.stopped) break;
+          const line = rawLine.trim();
+          if (!line) continue;
+          this.processLine(line);
+        }
+      }
+    } catch {
+      /* best-effort flush */
+    } finally {
+      this.polling = false;
+    }
   }
 
   /**
@@ -511,6 +656,21 @@ export class AntigravityTranscriptTailer {
       if (type === "PLANNER_RESPONSE") {
         const snap = classifyPlannerResponse(entry, nowMs);
         this.lastFinalPlannerResponse = snap.isSubstantiveFinal ? snap : undefined;
+        if (
+          stepIndex !== undefined &&
+          !snap.hasToolCalls &&
+          typeof entry.status === "string" &&
+          entry.status === "DONE" &&
+          typeof entry.content === "string"
+        ) {
+          const head = normalizeSliceHead(entry.content);
+          if (head.length >= SLICE_HEAD_MIN_CHARS) {
+            this.completedPlannerHeads.set(stepIndex, {
+              head,
+              looksProvisionalWait: snap.looksProvisionalWait,
+            });
+          }
+        }
       } else if (type === "GENERIC" || type === "SYSTEM_MESSAGE" || type === "USER_INPUT") {
         this.lastFinalPlannerResponse = undefined;
         if (type === "GENERIC" && typeof entry.content === "string") {

@@ -32,6 +32,8 @@ export interface BuildCardKitFinalCardOpts {
   headerTemplate?: "orange" | "blue" | "green" | "red" | "grey" | "wathet";
   /** Optional originating thread key embedded into choice callbacks so clicks survive bridge restarts. */
   threadId?: string;
+  /** Optional originating chat_type (`"p2p"` | `"group"`) for restart-safe choice callback routing. */
+  chatType?: string;
   /** Deprecated: lifecycle is logged, never added to the answer body. */
   executionStatus?: string;
   /** @deprecated Execution history is never rendered. */
@@ -297,7 +299,10 @@ function buildChoiceRow(
   choices: Choice[],
   prompt?: string,
   threadId?: string,
+  chatType?: string,
 ): Record<string, unknown> {
+  const embedP2pChatType =
+    chatType === "p2p" && !(typeof threadId === "string" && threadId.startsWith("p2p-"));
   return {
     tag: "column_set",
     element_id: CARDKIT_CHOICES_ELEMENT_ID,
@@ -315,6 +320,7 @@ function buildChoiceRow(
                 larkway_choice: choice.value,
                 larkway_decision_version: decisionVersion(choices, prompt),
                 ...(threadId ? { larkway_thread_id: threadId } : {}),
+                ...(embedP2pChatType ? { larkway_chat_type: "p2p" } : {}),
               },
             },
           ],
@@ -392,7 +398,7 @@ export function buildCardKitFinalCardWithOverflow(
       elements.push(markdown(opts.choicePrompt));
     }
     elements.push(markdown(buildChoiceLegend(opts.choices)));
-    elements.push(buildChoiceRow(opts.choices, opts.choicePrompt, opts.threadId));
+    elements.push(buildChoiceRow(opts.choices, opts.choicePrompt, opts.threadId, opts.chatType));
   }
   const cardSkeleton: Record<string, unknown> = {
     schema: "2.0",

@@ -6,7 +6,11 @@ import {
   createPerfMarker,
   type AgentRunner, type AgentStreamEvent, type RunHandle, type RunOptions, type TurnUsage,
 } from "../agent/runner.js";
-import { AntigravityTranscriptTailer } from "./transcriptTail.js";
+import {
+  AntigravityTranscriptTailer,
+  sliceConcatenatedAntigravityResponse,
+  type FinalPlannerSliceHint,
+} from "./transcriptTail.js";
 import {
   AntigravityExitStallGuard,
   type ExitStallGuardConfig,
@@ -165,9 +169,29 @@ export class AntigravityTurnDecoder {
   maxStepIndex = -1;
   private readonly tools = new Set<number>();
   private readonly completedTools = new Set<number>();
+  private readonly agentResponseSteps = new Map<number, string>();
   private invalidSession = false;
 
   constructor(private readonly expectedSessionId?: string) {}
+
+  private buildStdoutSliceHint(): FinalPlannerSliceHint | undefined {
+    const nonEmpty = [...this.agentResponseSteps.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, txt]) => {
+        const line = txt
+          .replace(/\r\n/g, "\n")
+          .split("\n")
+          .map((l) => l.trim())
+          .find((l) => l.length > 0);
+        return (line ?? "").slice(0, 72);
+      })
+      .filter((h) => h.length >= 12);
+    if (nonEmpty.length < 2) return undefined;
+    const finalHead = nonEmpty[nonEmpty.length - 1]!;
+    const earlierHeads = nonEmpty.slice(0, -1).filter((h) => h !== finalHead);
+    if (earlierHeads.length === 0) return undefined;
+    return { earlierHeads, finalHead };
+  }
 
   openToolCount(): number {
     let open = 0;
@@ -224,7 +248,11 @@ export class AntigravityTurnDecoder {
       const success = result.status === "SUCCESS";
       this.assistantError = success ? undefined : String(result.error || result.status || "invalid result");
       if (success && typeof result.response === "string") {
-        yield { type: "answer_snapshot", text: sanitizeAntigravityControlMarkers(result.response), raw };
+        const sliced = sliceConcatenatedAntigravityResponse(
+          result.response,
+          this.buildStdoutSliceHint(),
+        );
+        yield { type: "answer_snapshot", text: sanitizeAntigravityControlMarkers(sliced), raw };
       }
       const usage = extractAntigravityUsage(result);
       yield { type: "result", stopReason: String(result.status), ...(usage ? { usage } : {}), raw };
@@ -244,6 +272,18 @@ export class AntigravityTurnDecoder {
       // is no longer blocking the agent loop.
       if (event?.event === "step_update" && step?.step_type === "agent_response" && typeof step.step_index === "number") {
         yield* this.releaseToolsBefore(step.step_index);
+        const delta =
+          typeof step.text_delta === "string"
+            ? step.text_delta
+            : typeof step.text === "string"
+              ? step.text
+              : "";
+        if (delta) {
+          this.agentResponseSteps.set(
+            step.step_index,
+            (this.agentResponseSteps.get(step.step_index) ?? "") + delta,
+          );
+        }
       }
       // Agent response steps may precede more tools. Only result.response is final.
       yield { type: "raw", raw };
@@ -404,15 +444,29 @@ export class AntigravityRunner implements AgentRunner {
               if (event.type === "system_init" && event.sessionId) {
                 ensureTailer(event.sessionId, !opts.resumeSessionId);
               }
-              if (isTurnProgressEvent(event)) {
+              let outboundEvent = event;
+              if (event.type === "answer_snapshot" && activeTailer) {
+                await activeTailer.flushOnce();
+                const sliced = sliceConcatenatedAntigravityResponse(
+                  event.text,
+                  activeTailer.getFinalPlannerSliceHint(),
+                );
+                if (sliced !== event.text) {
+                  outboundEvent = {
+                    ...event,
+                    text: sanitizeAntigravityControlMarkers(sliced),
+                  };
+                }
+              }
+              if (isTurnProgressEvent(outboundEvent)) {
                 sawTurnProgress = true;
                 streaming = true;
               }
               if (streaming) {
                 flushBuffer();
-                events.push(event);
+                events.push(outboundEvent);
               } else {
-                preProgressBuffer.push(event);
+                preProgressBuffer.push(outboundEvent);
               }
             }
           } finally {

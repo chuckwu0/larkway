@@ -603,14 +603,20 @@ export function synthesizeCardActionEvent(
   if (!threadId) return null; // unresolvable thread → safe no-op (never wrong-route)
   const choice = cardActionChoice(evt.action?.value);
   if (choice === null) return null; // unusable action value → no-op
-  const isP2pThread = threadId.startsWith("p2p-");
+  const embeddedChatType =
+    evt.action?.value &&
+    typeof evt.action.value === "object" &&
+    typeof (evt.action.value as Record<string, unknown>)["larkway_chat_type"] === "string"
+      ? ((evt.action.value as Record<string, unknown>)["larkway_chat_type"] as string)
+      : undefined;
+  const isP2pThread = threadId.startsWith("p2p-") || embeddedChatType === "p2p";
   const isLobbyThread = threadId.startsWith("lobby-");
   return {
     message_id: evt.messageId,
     chat_id: evt.chatId,
     chat_type: isP2pThread ? "p2p" : "group",
     thread_id: threadId,
-    ...(isP2pThread || isLobbyThread ? {} : { root_id: threadId }),
+    ...(threadId.startsWith("p2p-") || isLobbyThread ? {} : { root_id: threadId }),
     larkway_trigger_type: "card_action",
     ...(evt.action.value && typeof evt.action.value === "object" && typeof (evt.action.value as Record<string, unknown>).larkway_decision_version === "string"
       ? { larkway_decision_version: (evt.action.value as Record<string, unknown>).larkway_decision_version } : {}),

@@ -300,16 +300,71 @@ export function hoistAgyModePrompt(
 
 const GOAL_CONTROL_MARKER_RE = /\s*<!--\s*GOAL_(?:COMPLETE|CANCELLED)\s*-->\s*/gi;
 
+const PROVISIONAL_WAIT_PARA_MAX_CHARS = 280;
+const MIN_SUBSTANTIVE_REMAINDER_CHARS = 40;
+const PROVISIONAL_WAIT_PATTERNS: readonly RegExp[] = [
+  /^(?:正在等待|正等待|等待.{0,36}(?:返回|完成|结果|结束|汇报|汇总|执行))/,
+  /^正在并行.{0,220}(?:待.{0,40}完成后继续|正在等待|正等待|汇总完成后|调研汇总|结果返回)/,
+  /^已(?:从|拿到|完成|启动|发起|触发|派发).{0,220}(?:正在等待|正等待|等待.{0,36}(?:返回|完成|结果|汇总)|待.{0,36}完成后继续)/,
+  /(?:正在等待|正等待).{0,48}(?:返回|完成|结果|结束|汇总)[。！!.…]?$/,
+  /^(?:waiting\s+for\b|awaiting\b|standing\s+by\b)/i,
+  /waiting\s+for\s+.{0,60}\s+to\s+(?:finish|complete|return|respond)\.?$/i,
+];
+
+function isProvisionalWaitParagraph(para: string): boolean {
+  const trimmed = para.trim();
+  if (!trimmed || trimmed.length > PROVISIONAL_WAIT_PARA_MAX_CHARS) return false;
+  if (/^(?:#{1,6}\s|```|\||[-*+]\s|\d+\.\s|>)/.test(trimmed)) return false;
+  return PROVISIONAL_WAIT_PATTERNS.some((re) => re.test(trimmed));
+}
+
 /**
- * Strip Antigravity internal goal-mode HTML comment sentinels so they never
- * appear verbatim in Feishu cards.
+ * Defensive fallback when Antigravity CLI concatenates mid-turn subagent-wait
+ * status lines ahead of the final deliverable in `result.response` and step
+ * boundaries were not observed on stdout or `transcript.jsonl`.
+ *
+ * Strips ONLY short leading provisional-wait lines/paragraphs when substantial
+ * non-empty final content follows (`>= 80` chars), never touching single-turn
+ * answers or real conclusions.
+ */
+export function stripLeadingProvisionalWaitParagraphs(text: string): string {
+  const normalized = text.replace(/\r\n/g, "\n").trim();
+  if (!normalized) return normalized;
+
+  const lines = normalized.split("\n");
+  let idx = 0;
+  let strippedAny = false;
+
+  while (idx < lines.length) {
+    const line = lines[idx]!.trim();
+    if (!line) {
+      if (!strippedAny) break;
+      idx += 1;
+      continue;
+    }
+    if (!isProvisionalWaitParagraph(line)) break;
+    const remainder = lines.slice(idx + 1).join("\n").trim();
+    if (remainder.length < MIN_SUBSTANTIVE_REMAINDER_CHARS) break;
+    strippedAny = true;
+    idx += 1;
+  }
+
+  return strippedAny ? lines.slice(idx).join("\n").trim() : text.trim();
+}
+
+/**
+ * Strip Antigravity internal goal-mode HTML comment sentinels and any leaked
+ * leading mid-turn subagent-wait chatter so Feishu cards stay clean.
  */
 export function sanitizeAntigravityControlMarkers(text: string): string {
-  if (!text || !text.includes("<!--")) return text;
-  return text
-    .replace(GOAL_CONTROL_MARKER_RE, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  if (!text) return text;
+  const withoutMarkers = text.includes("<!--")
+    ? text
+        .replace(GOAL_CONTROL_MARKER_RE, "\n")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim()
+    : text;
+  return stripLeadingProvisionalWaitParagraphs(withoutMarkers);
 }
 
 /**

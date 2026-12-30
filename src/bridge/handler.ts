@@ -473,12 +473,12 @@ export interface BridgeHandlerDeps {
    */
   ambientFeedback?: AmbientFeedbackTracker;
   /**
-   * Optional Feishu Cloud Doc (`docx`) deliverable publisher (`BL-58.3`) that
-   * promotes long (`>= 6,000` chars) or explicitly declared (`deliverable_doc_title`)
-   * reports into native Feishu Cloud Docs with an executive-summary card.
+   * Optional Feishu Cloud Doc (`docx`) overflow safeguard (`BL-58.3`) that
+   * promotes oversized (`>= 24,000` chars) or explicitly declared (`deliverable_doc_title`)
+   * reports into native Feishu Cloud Docs via Feishu's official convert + descendant APIs.
    */
   deliverableDocClient?: OutboundDeliverableDocClient;
-  /** Character threshold for auto-publishing long topic reports to Feishu Cloud Docs (default `6_000`). */
+  /** Character threshold for auto-publishing oversized topic reports to Feishu Cloud Docs (default `24_000`). */
   deliverableDocThresholdChars?: number;
   /**
    * V2: L2 Agent Memory content (职能定义) — loaded from the bot's memory_file by
@@ -1088,12 +1088,61 @@ export class BridgeHandler {
       }
     };
 
-    const acquire = (): Promise<void> => {
-      if (running < maxConcurrent()) {
+    const acquire = (meta: {
+      event: import("../lark/transport.js").LarkMessageEvent;
+      key: string;
+      isDeferredLobbyQueue: boolean;
+    }): Promise<number | undefined> => {
+      const limit = maxConcurrent();
+      if (running < limit) {
         running++;
-        return Promise.resolve();
+        return Promise.resolve(undefined);
       }
-      return new Promise<void>((resolve) => waiters.push(resolve));
+      const queuedAt = Date.now();
+      const position = waiters.length + 1;
+      console.log(
+        `[bridge.handler] concurrency limit reached (${running}/${limit}, queued=${position}): ` +
+          `queuing message=${meta.event.message_id} thread=${meta.key}`,
+      );
+      if (!meta.isDeferredLobbyQueue) {
+        void this.deps.client.addProcessingReaction?.(meta.event.message_id).catch((err: unknown) =>
+          console.warn("[bridge.handler] queued reaction failed:", err),
+        );
+      }
+      if (this.deps.recordRuntimeEvent) {
+        let textPreview = "";
+        try {
+          textPreview = parseMessage(meta.event).text.slice(0, 120);
+        } catch {
+          textPreview = "";
+        }
+        const triggerType =
+          typeof meta.event.root_id === "string" && meta.event.root_id && !isMainChatQuoteReply(meta.event)
+            ? "thread_reply"
+            : "mention";
+        void this.deps
+          .recordRuntimeEvent({
+            id: meta.event.message_id,
+            botId: this.deps.botConfig?.id,
+            botName: this.deps.botConfig?.name,
+            messageId: meta.event.message_id,
+            threadId: meta.key,
+            chatId: meta.event.chat_id,
+            senderId: typeof meta.event.sender_id === "string" ? meta.event.sender_id : undefined,
+            triggerType,
+            textPreview,
+            status: "received",
+            receivedAt: new Date(this.perfEnqueueAt.get(meta.event) ?? queuedAt).toISOString(),
+            statusPath: ["已收到", "并发排队中"],
+            reason: `当前并发任务已满（${running}/${limit}），正在排队等待空槽位（前方第 ${position} 位）。`,
+          })
+          .catch((err: unknown) => {
+            console.warn("[bridge.handler] recordRuntimeEvent (concurrency queue) failed (continuing):", err);
+          });
+      }
+      return new Promise<number | undefined>((resolve) => {
+        waiters.push(() => resolve(Date.now() - queuedAt));
+      });
     };
     const release = (): void => {
       running--;
@@ -1107,6 +1156,7 @@ export class BridgeHandler {
       key: string,
       keyOpts: SessionKeyOptions,
       extraQueueKey?: string,
+      isDeferredLobbyQueue = false,
     ): void => {
       let pendingList = pendingByKey.get(key);
       if (pendingList == null) {
@@ -1118,11 +1168,17 @@ export class BridgeHandler {
       const prevExtra = extraQueueKey ? threadQueues.get(extraQueueKey) : undefined;
       const prev = prevExtra ? Promise.all([prevPrimary, prevExtra]).then(() => undefined) : prevPrimary;
       const next = prev
-        .then(() => acquire())
-        .then(() => {
+        .then(() => acquire({ event, key, isDeferredLobbyQueue }))
+        .then((waitedMs) => {
           const pending = pendingByKey.get(key);
           const primary = pending?.shift();
           if (primary == null) return; // absorbed into an earlier drain's merged turn
+          if (waitedMs !== undefined) {
+            console.log(
+              `[bridge.handler] concurrency slot acquired after ${waitedMs}ms (${running}/${maxConcurrent()}, remaining=${waiters.length}): ` +
+                `message=${primary.message_id} thread=${key}`,
+            );
+          }
           const followups: import("../lark/transport.js").LarkMessageEvent[] = [];
           while (pending != null && pending.length > 0 && canCoalesceFollowup(primary, pending[0]!, keyOpts, this.deps.botConfig?.bot_open_id)) {
             followups.push(pending.shift()!);
@@ -1371,13 +1427,13 @@ export class BridgeHandler {
                 : event.mentions.length > 0)
             )) ||
           (event.larkway_silent_triage === true && !event.message_id.startsWith("om_"));
-        if (
-          !isDeferredLobbyQueue &&
-          (threadQueues.has(key) || (extraQueueKey !== undefined && threadQueues.has(extraQueueKey)))
-        ) {
+        const isQueuedBehindThread =
+          threadQueues.has(key) || (extraQueueKey !== undefined && threadQueues.has(extraQueueKey));
+        const isQueuedBehindConcurrency = running >= maxConcurrent();
+        if (!isDeferredLobbyQueue && (isQueuedBehindThread || isQueuedBehindConcurrency)) {
           void this.deps.client.addProcessingReaction?.(event.message_id).catch((err: unknown) => console.warn("[bridge.handler] input reaction failed:", err));
         }
-        enqueue(event, key, keyOpts, extraQueueKey);
+        enqueue(event, key, keyOpts, extraQueueKey, isDeferredLobbyQueue);
       }).catch(async (err: unknown) => {
         console.error("[bridge.handler] input routing failed; held for reconciliation:", err);
         // Fail closed: a durable send might already have happened.
@@ -5982,11 +6038,11 @@ export class BridgeHandler {
           await fs.writeFile(path.join(worktreePath, ".larkway", "decision.json"), JSON.stringify({
             version: reportedState?.choices?.length ? decisionVersion(reportedState.choices, reportedState.choice_prompt) : null,
           }));
-          // Auto/explicit Feishu Cloud Doc (`docx`) deliverable promotion (`BL-58.3`):
-          // promotes long reports (`>= threshold`, default 6,000 chars) or turns with
-          // explicit `deliverable_doc: true` / `deliverable_doc_title` into a native
-          // Feishu Cloud Doc (shared silently with the chat), leaving a concise
-          // executive summary + clickable Cloud Doc link on the thread card.
+          // Thin-channel Feishu Cloud Doc (`docx`) overflow safeguard (`BL-58.3`):
+          // triggers ONLY near Feishu CardKit's 30KB physical limit (default
+          // `24,000` chars) or when explicitly requested via `deliverable_doc` /
+          // `deliverable_doc_title` in `state.json`. Regular Cloud Doc authoring
+          // and visual formatting belong to the agent's own skills.
           let effectiveCardBodyWithTail = cardBodyWithTail;
           const docThreshold =
             this.deps.deliverableDocThresholdChars ??
@@ -6006,9 +6062,18 @@ export class BridgeHandler {
               Boolean(reportedState?.deliverable_doc_title) ||
               effectiveSanitizedBody.length >= docThreshold);
           if (wantsDeliverableDoc && this.deps.deliverableDocClient) {
+            const derivedTopicTitle = deriveTopicDisplayTitle({
+              declaredTitle: reportedState?.title ?? currentExisting?.title,
+              rootText: currentExisting?.rootText ?? parsed.text,
+              fallbackText: parsed.text,
+              threadId,
+            });
+            const semanticTopicTitle = derivedTopicTitle.startsWith("专项话题 ")
+              ? undefined
+              : derivedTopicTitle;
             const docTitle = deriveDeliverableDocTitle({
               explicitTitle: reportedState?.deliverable_doc_title,
-              topicTitle: reportedState?.title ?? currentExisting?.title,
+              topicTitle: semanticTopicTitle,
               markdown: effectiveSanitizedBody,
             });
             const publishedDoc = await this.deps.deliverableDocClient
@@ -6052,6 +6117,7 @@ export class BridgeHandler {
             choices: reportedState?.choices,
             choicePrompt: reportedState?.choice_prompt,
             threadId,
+            chatType: parsed.raw.chat_type,
             imageBlocks: reportedState?.image_blocks,
             contentBlocks: contentBlocksWithTail,
           };
@@ -6173,6 +6239,7 @@ export class BridgeHandler {
                       }
                     : {}),
                   threadId,
+                  chatType: parsed.raw.chat_type,
                   finalText: baseCardPayload.finalText,
                   mentions,
                   choices: baseCardPayload.choices,

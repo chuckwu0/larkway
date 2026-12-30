@@ -1,45 +1,43 @@
 /**
  * src/lark/channelDeliverableDocClient.ts
  *
- * Channel-SDK-backed Feishu Cloud Doc (`docx`) deliverable publisher.
+ * Thin-channel Feishu Cloud Doc (`docx`) overflow safeguard (`BL-58.3`).
  *
- * Solves `BL-58.3` (30KB CardKit truncation & unreadable multi-screen thread
- * cards) strictly under the bot's own `tenant_access_token` (`rawClient`, zero
- * `user_access_token`, zero new SDK dependencies):
- *   1. Creates a native Feishu `docx` document (`POST /open-apis/docx/v1/documents`).
- *   2. Converts Markdown into structured Feishu `docx` blocks (headings `H1..H5`,
- *      fenced code blocks, bullets, numbered lists, blockquotes, dividers, and
- *      rich inline `**bold**` / `` `code` `` / `[label](https://...)` runs)
- *      in safe `<= 40`-block batches.
- *   3. Silently grants `view` permission (`need_notification: false`, 0 Drive
- *      spam) to the current Feishu group (`member_type: "openchat"`, `oc_*`) or
- *      P2P user (`member_type: "openid"`, `ou_*`).
- *   4. Returns `{ documentId, url }` and a compact executive-summary card body
- *      that links directly to the Feishu Cloud Doc.
- *
- * Fail-open by contract: if the bot lacks `docx:document` scope (`99991672`,
- * backed off for 10m to avoid repeat retries) or any API step fails, returns
- * `null` so the caller falls back to standard card + overflow delivery with
- * zero data loss.
+ * Design boundary (`docs/principles.md`):
+ *   - Regular Cloud Doc authoring, rich XML/SVG layout, and executive-summary
+ *     composition belong to the Agent's own skills/tools (`lark-cli docs +create`).
+ *   - This bridge client stays strictly thin: it triggers ONLY as a physical
+ *     overflow safeguard near Feishu CardKit's 30KB hard ceiling (default
+ *     `24,000` chars) or when the agent explicitly declares `deliverable_doc` /
+ *     `deliverable_doc_title` in `state.json`.
+ *   - Zero hand-rolled Markdown layout parsers and zero host-local rendering
+ *     tools: delegates Markdown -> native Feishu blocks (native tables, nested
+ *     lists, rich inline runs) directly to Feishu's official OpenAPI
+ *     `POST /open-apis/docx/v1/documents/blocks/convert` +
+ *     `POST /open-apis/docx/v1/documents/:id/blocks/:id/descendant` under the
+ *     bot's `tenant_access_token`.
+ *   - Grants silent collaborative (`edit` by default, `need_notification: false`)
+ *     permission to the originating group (`openchat`) or P2P user (`openid`).
+ *   - Fail-open by contract: if the bot lacks `docx:document` /
+ *     `docx:document.block:convert` scope (`99991672` / `99991679`) or any step
+ *     fails, cleans up any empty draft doc, backs off scope failures for 10m,
+ *     and returns `null` so CardKit chunked delivery takes over with zero loss.
  */
 
-export const DEFAULT_DELIVERABLE_DOC_THRESHOLD_CHARS = 6_000;
-const BLOCK_BATCH_SIZE = 40;
+export const DEFAULT_DELIVERABLE_DOC_THRESHOLD_CHARS = 24_000;
+const CONVERT_CHUNK_MAX_CHARS = 8_000;
+const DESCENDANT_MAX_BLOCKS_PER_CALL = 700;
 const SCOPE_BACKOFF_MS = 10 * 60_000;
 
-interface DocxInlineRun {
-  text_run: {
-    content: string;
-    text_element_style?: {
-      bold?: boolean;
-      inline_code?: boolean;
-      link?: { url: string };
-    };
-  };
-}
-
-export interface DeliverableDocxBlock {
+export interface ConvertedDocxBlock {
+  block_id: string;
   block_type: number;
+  parent_id?: string;
+  children?: string[];
+  table?: {
+    property?: Record<string, unknown>;
+    [key: string]: unknown;
+  };
   [key: string]: unknown;
 }
 
@@ -67,265 +65,286 @@ export interface OutboundDeliverableDocClient {
     senderOpenId?: string;
     title: string;
     markdown: string;
+    permission?: "edit" | "view";
   }): Promise<PublishedDeliverableDoc | null>;
 }
 
-const CODE_LANG_MAP: Record<string, number> = {
-  plaintext: 1,
-  text: 1,
-  bash: 7,
-  sh: 7,
-  shell: 7,
-  zsh: 7,
-  c: 8,
-  cpp: 10,
-  css: 12,
-  diff: 1,
-  dockerfile: 17,
-  go: 22,
-  golang: 22,
-  html: 24,
-  java: 29,
-  javascript: 30,
-  js: 30,
-  json: 28,
-  kotlin: 32,
-  markdown: 39,
-  md: 39,
-  python: 49,
-  py: 49,
-  ruby: 52,
-  rust: 53,
-  sql: 56,
-  swift: 61,
-  typescript: 63,
-  ts: 63,
-  tsx: 63,
-  jsx: 30,
-  xml: 66,
-  yaml: 67,
-  yml: 67,
-};
-
-export function parseInlineMarkdownToDocxRuns(line: string): DocxInlineRun[] {
-  if (!line) return [{ text_run: { content: "" } }];
-  const runs: DocxInlineRun[] = [];
-  const tokenRe =
-    /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-
-  while ((match = tokenRe.exec(line)) !== null) {
-    if (match.index > lastIndex) {
-      runs.push({ text_run: { content: line.slice(lastIndex, match.index) } });
-    }
-    if (match[1] !== undefined) {
-      runs.push({
-        text_run: {
-          content: match[1],
-          text_element_style: { inline_code: true },
-        },
-      });
-    } else if (match[2] !== undefined) {
-      runs.push({
-        text_run: {
-          content: match[2],
-          text_element_style: { bold: true },
-        },
-      });
-    } else if (match[3] !== undefined && match[4] !== undefined) {
-      runs.push({
-        text_run: {
-          content: match[3],
-          text_element_style: {
-            link: { url: encodeURIComponent(match[4]) },
-          },
-        },
-      });
-    }
-    lastIndex = match.index + match[0].length;
-  }
-
-  if (lastIndex < line.length) {
-    runs.push({ text_run: { content: line.slice(lastIndex) } });
-  }
-  return runs.length > 0 ? runs : [{ text_run: { content: line } }];
-}
-
-export function convertMarkdownToDeliverableDocxBlocks(
+/**
+ * Split Markdown into convert-API-safe chunks without tearing fenced code
+ * blocks or Markdown pipe tables in half (unless a single atomic unit itself
+ * exceeds `maxChars`, in which case it splits cleanly on line boundaries).
+ */
+export function chunkMarkdownForConvert(
   markdown: string,
-  maxBlocks = 400,
-): DeliverableDocxBlock[] {
-  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
-  const blocks: DeliverableDocxBlock[] = [];
+  maxChars = CONVERT_CHUNK_MAX_CHARS,
+): string[] {
+  const normalized = markdown.replace(/\r\n/g, "\n").trim();
+  if (!normalized) return [];
+  if (normalized.length <= maxChars) return [normalized];
+
+  const lines = normalized.split("\n");
+  const units: string[] = [];
   let i = 0;
 
-  while (i < lines.length && blocks.length < maxBlocks) {
-    const rawLine = lines[i]!;
-    const trimmed = rawLine.trim();
+  while (i < lines.length) {
+    const raw = lines[i]!;
+    const trimmed = raw.trim();
 
-    if (!trimmed) {
+    if (/^```/.test(trimmed)) {
+      const fence: string[] = [raw];
       i += 1;
+      while (i < lines.length) {
+        fence.push(lines[i]!);
+        const isClose = /^```\s*$/.test(lines[i]!.trim());
+        i += 1;
+        if (isClose) break;
+      }
+      units.push(fence.join("\n"));
       continue;
     }
 
-    // Fenced code block
-    const fenceMatch = /^```([A-Za-z0-9_+-]*)\s*$/.exec(trimmed);
-    if (fenceMatch) {
-      const langKey = (fenceMatch[1] ?? "").toLowerCase();
-      const codeLines: string[] = [];
+    if (trimmed.startsWith("|")) {
+      const table: string[] = [raw];
       i += 1;
-      while (i < lines.length && !/^```\s*$/.test(lines[i]!.trim())) {
-        codeLines.push(lines[i]!);
+      while (i < lines.length && lines[i]!.trim().startsWith("|")) {
+        table.push(lines[i]!);
         i += 1;
       }
-      if (i < lines.length) i += 1; // skip closing ```
-      const codeBody = codeLines.join("\n").slice(0, 16_000) || " ";
-      blocks.push({
-        block_type: 14,
-        code: {
-          style: {
-            language: CODE_LANG_MAP[langKey] ?? 1,
-            wrap: true,
-          },
-          elements: [{ text_run: { content: codeBody } }],
-        },
-      });
+      units.push(table.join("\n"));
       continue;
     }
 
-    // Horizontal divider
-    if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
-      blocks.push({ block_type: 22, divider: {} });
-      i += 1;
-      continue;
-    }
-
-    // Heading 1..5 (`block_type` 3..7)
-    const headingMatch = /^(#{1,5})\s+(.+)$/.exec(trimmed);
-    if (headingMatch) {
-      const level = headingMatch[1]!.length; // 1..5
-      const headingKey = `heading${level}`;
-      blocks.push({
-        block_type: 2 + level,
-        [headingKey]: {
-          elements: parseInlineMarkdownToDocxRuns(headingMatch[2]!.trim()),
-        },
-      });
-      i += 1;
-      continue;
-    }
-
-    // Blockquote
-    const quoteMatch = /^>\s?(.*)$/.exec(trimmed);
-    if (quoteMatch) {
-      blocks.push({
-        block_type: 15,
-        quote: {
-          elements: parseInlineMarkdownToDocxRuns(quoteMatch[1]!.trim() || " "),
-        },
-      });
-      i += 1;
-      continue;
-    }
-
-    // Bullet list
-    const bulletMatch = /^[-*+]\s+(.+)$/.exec(trimmed);
-    if (bulletMatch) {
-      blocks.push({
-        block_type: 12,
-        bullet: {
-          elements: parseInlineMarkdownToDocxRuns(bulletMatch[1]!.trim()),
-        },
-      });
-      i += 1;
-      continue;
-    }
-
-    // Ordered list
-    const orderedMatch = /^\d+\.\s+(.+)$/.exec(trimmed);
-    if (orderedMatch) {
-      blocks.push({
-        block_type: 13,
-        ordered: {
-          elements: parseInlineMarkdownToDocxRuns(orderedMatch[1]!.trim()),
-        },
-      });
-      i += 1;
-      continue;
-    }
-
-    // Markdown table row cluster -> preserve exact tabular alignment as a clean wrapped code block
-    if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
-      const tableLines: string[] = [];
-      while (
-        i < lines.length &&
-        lines[i]!.trim().startsWith("|")
-      ) {
-        tableLines.push(lines[i]!.trim());
-        i += 1;
-      }
-      blocks.push({
-        block_type: 14,
-        code: {
-          style: { language: 1, wrap: false },
-          elements: [{ text_run: { content: tableLines.join("\n").slice(0, 12_000) } }],
-        },
-      });
-      continue;
-    }
-
-    // Standard paragraph
-    blocks.push({
-      block_type: 2,
-      text: {
-        elements: parseInlineMarkdownToDocxRuns(rawLine.slice(0, 4_000)),
-      },
-    });
+    units.push(raw);
     i += 1;
   }
 
-  if (i < lines.length) {
-    blocks.push({
-      block_type: 2,
-      text: {
-        elements: [
-          {
-            text_run: {
-              content: `…（其余 ${lines.length - i} 行已省略）`,
-            },
-          },
-        ],
-      },
-    });
-  }
+  const chunks: string[] = [];
+  let current = "";
+  const flush = () => {
+    const trimmed = current.trim();
+    if (trimmed) chunks.push(trimmed);
+    current = "";
+  };
 
-  return blocks;
+  for (const unit of units) {
+    if (!current) {
+      if (unit.length <= maxChars) {
+        current = unit;
+      } else {
+        // Oversized atomic unit: split on line boundaries to stay under API limits.
+        const subLines = unit.split("\n");
+        let sub = "";
+        for (const sl of subLines) {
+          if (sub && sub.length + 1 + sl.length > maxChars) {
+            chunks.push(sub.trim());
+            sub = sl;
+          } else {
+            sub = sub ? `${sub}\n${sl}` : sl;
+          }
+        }
+        if (sub.trim()) chunks.push(sub.trim());
+      }
+      continue;
+    }
+
+    if (current.length + 1 + unit.length > maxChars) {
+      flush();
+      if (unit.length <= maxChars) {
+        current = unit;
+      } else {
+        const subLines = unit.split("\n");
+        let sub = "";
+        for (const sl of subLines) {
+          if (sub && sub.length + 1 + sl.length > maxChars) {
+            chunks.push(sub.trim());
+            sub = sl;
+          } else {
+            sub = sub ? `${sub}\n${sl}` : sl;
+          }
+        }
+        if (sub.trim()) chunks.push(sub.trim());
+      }
+    } else {
+      current = `${current}\n${unit}`;
+    }
+  }
+  flush();
+
+  return chunks;
 }
 
+/**
+ * Remove read-only fields (`table.property.merge_info`) returned by Feishu's
+ * `/blocks/convert` API so `/descendant` accepts native tables cleanly.
+ */
+export function sanitizeConvertedBlocksForDescendant(
+  blocks: readonly ConvertedDocxBlock[],
+): ConvertedDocxBlock[] {
+  return blocks.map((block) => {
+    if (
+      block.block_type === 31 &&
+      block.table &&
+      typeof block.table === "object" &&
+      block.table.property &&
+      typeof block.table.property === "object" &&
+      "merge_info" in block.table.property
+    ) {
+      const { merge_info: _readOnly, ...restProp } = block.table.property;
+      return {
+        ...block,
+        table: {
+          ...block.table,
+          property: restProp,
+        },
+      };
+    }
+    return block;
+  });
+}
+
+/**
+ * Partition converted blocks into `/descendant` batches whose total block count
+ * stays under Feishu's 1,000-block single-request cap while keeping every
+ * top-level block's descendant subtree intact.
+ */
+export function batchConvertedBlocksForDescendant(
+  firstLevelIds: readonly string[],
+  blocks: readonly ConvertedDocxBlock[],
+  maxBlocksPerCall = DESCENDANT_MAX_BLOCKS_PER_CALL,
+): Array<{ children_id: string[]; descendants: ConvertedDocxBlock[] }> {
+  const sanitized = sanitizeConvertedBlocksForDescendant(blocks);
+  const byId = new Map<string, ConvertedDocxBlock>();
+  for (const b of sanitized) {
+    if (typeof b.block_id === "string" && b.block_id) {
+      byId.set(b.block_id, b);
+    }
+  }
+
+  const collectSubtree = (rootId: string): ConvertedDocxBlock[] => {
+    const out: ConvertedDocxBlock[] = [];
+    const seen = new Set<string>();
+    const stack: string[] = [rootId];
+    while (stack.length > 0) {
+      const id = stack.shift()!;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const node = byId.get(id);
+      if (!node) continue;
+      out.push(node);
+      if (Array.isArray(node.children)) {
+        for (const childId of node.children) {
+          if (typeof childId === "string" && !seen.has(childId)) {
+            stack.push(childId);
+          }
+        }
+      }
+    }
+    return out;
+  };
+
+  const batches: Array<{ children_id: string[]; descendants: ConvertedDocxBlock[] }> = [];
+  let curIds: string[] = [];
+  let curDesc: ConvertedDocxBlock[] = [];
+
+  for (const rootId of firstLevelIds) {
+    const subtree = collectSubtree(rootId);
+    if (subtree.length === 0) continue;
+    if (curIds.length > 0 && curDesc.length + subtree.length > maxBlocksPerCall) {
+      batches.push({ children_id: curIds, descendants: curDesc });
+      curIds = [];
+      curDesc = [];
+    }
+    curIds.push(rootId);
+    curDesc.push(...subtree);
+  }
+  if (curIds.length > 0) {
+    batches.push({ children_id: curIds, descendants: curDesc });
+  }
+  return batches;
+}
+
+const GENERIC_SECTION_HEADING_RE =
+  /^(?:(?:[一二三四五六七八九十百]+[、.．\s]+)|(?:[（(][一二三四五六七八九十\d]+[）)]\s*)|(?:\d+(?:\.\d+)*[、.．)\s]+))?(?:核心结论(?:速览|总览|摘要|与建议)?|结论(?:速览|总览|摘要)?|总览|摘要|概述|背景(?:与目标)?|前言|引言|目录|总结|现状总览|TL;?DR|Executive\s+Summary|Summary|Overview|Conclusion)$/i;
+
+function isGenericSectionHeading(title: string): boolean {
+  return GENERIC_SECTION_HEADING_RE.test(title.trim());
+}
+
+function cleanDocTitle(raw: string): string {
+  return raw
+    .replace(/^用户[（(][^）)\n]{1,40}[）)]\s*(?:请求|提问|询问|反馈)\s*[:：]\s*/u, "")
+    .replace(/^(?:请|帮忙|帮我|麻烦)\s*(?:分析|梳理|整理|总结|排查|调研|评估|写一份|出一份)?(?:一下|下)?\s*/u, "")
+    .replace(/[#*`[\]]/g, "")
+    .replace(/\s+/g, " ")
+    .replace(/[。？！?!.,，；;：:]+$/u, "")
+    .trim()
+    .slice(0, 64);
+}
+
+/**
+ * Derive a meaningful document title:
+ *   1. Explicit `state.json.deliverable_doc_title`
+ *   2. Document-level `# H1` ONLY if it is not a generic section label
+ *   3. Semantic `topicTitle` (from `state.json.title`, session record, or Turn-1 prompt)
+ *   4. First non-generic `## H2` / `### H3`
+ *   5. Fallback `"专项交付报告"`
+ */
 export function deriveDeliverableDocTitle(opts: {
   explicitTitle?: string;
   topicTitle?: string;
   markdown: string;
 }): string {
-  const clean = (s: string) =>
+  const cleanBasic = (s: string) =>
     s
       .replace(/[#*`[\]]/g, "")
       .replace(/\s+/g, " ")
       .trim()
       .slice(0, 64);
 
-  if (opts.explicitTitle && clean(opts.explicitTitle)) {
-    return clean(opts.explicitTitle);
+  if (opts.explicitTitle && cleanBasic(opts.explicitTitle)) {
+    return cleanBasic(opts.explicitTitle);
   }
-  const h1 = /^#{1,3}\s+(.+)$/m.exec(opts.markdown);
-  if (h1?.[1] && clean(h1[1])) {
-    return clean(h1[1]);
+
+  const h1Match = /^#\s+(.+)$/m.exec(opts.markdown);
+  if (h1Match?.[1]) {
+    const candidate = cleanBasic(h1Match[1]);
+    if (candidate && !isGenericSectionHeading(candidate)) {
+      return candidate;
+    }
   }
-  if (opts.topicTitle && clean(opts.topicTitle)) {
-    return `${clean(opts.topicTitle)} — 详细报告`;
+
+  if (opts.topicTitle) {
+    const cleanedTopic = cleanDocTitle(opts.topicTitle);
+    if (cleanedTopic && !isGenericSectionHeading(cleanedTopic)) {
+      return cleanedTopic;
+    }
   }
+
+  for (const m of opts.markdown.matchAll(/^#{2,3}\s+(.+)$/gm)) {
+    const candidate = cleanBasic(m[1] ?? "");
+    if (candidate && !isGenericSectionHeading(candidate)) {
+      return candidate;
+    }
+  }
+
   return "专项交付报告";
+}
+
+function stripTrailingOrphanChrome(text: string): string {
+  const lines = text.trimEnd().split("\n");
+  while (lines.length > 0) {
+    const last = lines[lines.length - 1]!.trim();
+    if (
+      !last ||
+      /^#{1,6}\s+/.test(last) ||
+      /^(?:-{3,}|\*{3,}|_{3,})$/.test(last)
+    ) {
+      lines.pop();
+      continue;
+    }
+    break;
+  }
+  return lines.join("\n").trimEnd();
 }
 
 export function buildDeliverableDocSummaryCardBody(opts: {
@@ -334,8 +353,11 @@ export function buildDeliverableDocSummaryCardBody(opts: {
   fullMarkdown: string;
   previewMaxChars?: number;
 }): string {
-  const maxPreview = opts.previewMaxChars ?? 900;
-  const normalized = opts.fullMarkdown.trim();
+  const maxPreview = opts.previewMaxChars ?? 1_100;
+  const normalized = opts.fullMarkdown
+    .replace(/\r\n/g, "\n")
+    .trim()
+    .replace(/^(?:(?:-{3,}|\*{3,}|_{3,})\s*\n+)+/, "");
   let preview = normalized;
 
   if (normalized.length > maxPreview) {
@@ -343,22 +365,24 @@ export function buildDeliverableDocSummaryCardBody(opts: {
     const paraBreak = cutWindow.lastIndexOf("\n\n");
     const lineBreak = cutWindow.lastIndexOf("\n");
     const cutAt =
-      paraBreak >= Math.floor(maxPreview * 0.45)
+      paraBreak >= Math.floor(maxPreview * 0.4)
         ? paraBreak
-        : lineBreak >= Math.floor(maxPreview * 0.5)
+        : lineBreak >= Math.floor(maxPreview * 0.45)
           ? lineBreak
           : maxPreview;
-    preview = `${normalized.slice(0, cutAt).trimEnd()}\n\n…`;
-    // Close any dangling triple-backtick code fence so card markdown stays valid.
-    const fenceCount = (preview.match(/```/g) ?? []).length;
+    let slice = normalized.slice(0, cutAt).trimEnd();
+    // Close any dangling triple-backtick code fence before cleaning orphan headings.
+    const fenceCount = (slice.match(/```/g) ?? []).length;
     if (fenceCount % 2 === 1) {
-      preview += "\n```";
+      slice += "\n```";
     }
+    const cleaned = stripTrailingOrphanChrome(slice);
+    preview = cleaned ? `${cleaned}\n\n…` : `${slice}\n\n…`;
   }
 
   return (
     `${preview}\n\n---\n` +
-    `📄 **完整交付物已生成飞书云文档**（全文 ${normalized.length.toLocaleString("en-US")} 字，支持客户端内沉浸阅读与划词评论）：\n` +
+    `📄 **完整交付物已生成飞书云文档**（全文 ${normalized.length.toLocaleString("en-US")} 字，支持客户端内协作编辑与划词评论）：\n` +
     `👉 [《${opts.title}》](${opts.docUrl})`
   );
 }
@@ -377,6 +401,15 @@ function extractErrorCodeAndText(err: unknown): { code?: number; text: string } 
     if (typeof data?.["msg"] === "string") parts.push(data["msg"]);
   }
   return { code, text: parts.join(" ") };
+}
+
+function isMissingScopeCode(code: number | undefined, text: string): boolean {
+  return (
+    code === 99991672 ||
+    code === 99991679 ||
+    text.includes("99991672") ||
+    text.includes("99991679")
+  );
 }
 
 export class ChannelDeliverableDocClient implements OutboundDeliverableDocClient {
@@ -398,6 +431,7 @@ export class ChannelDeliverableDocClient implements OutboundDeliverableDocClient
     senderOpenId?: string;
     title: string;
     markdown: string;
+    permission?: "edit" | "view";
   }): Promise<PublishedDeliverableDoc | null> {
     const now = this.#now();
     if (now < this.#scopeBackoffUntil) return null;
@@ -406,8 +440,55 @@ export class ChannelDeliverableDocClient implements OutboundDeliverableDocClient
     if (!ch) return null;
 
     const docTitle = opts.title.trim().slice(0, 80) || "专项交付报告";
+    const chunks = chunkMarkdownForConvert(opts.markdown);
+    if (chunks.length === 0) return null;
+
+    let createdDocId: string | undefined;
 
     try {
+      // 1. Convert Markdown chunks into native Feishu Docx block trees first so
+      //    missing `docx:document.block:convert` scope fails fast BEFORE creating
+      //    any empty document in Drive.
+      const convertedBatches: Array<{
+        children_id: string[];
+        descendants: ConvertedDocxBlock[];
+      }> = [];
+
+      for (const chunk of chunks) {
+        const convertRes = await ch.rawClient.request<{
+          code?: number;
+          msg?: string;
+          data?: {
+            first_level_block_ids?: string[];
+            blocks?: ConvertedDocxBlock[];
+          };
+        }>({
+          method: "POST",
+          url: "/open-apis/docx/v1/documents/blocks/convert",
+          data: {
+            content_type: "markdown",
+            content: chunk,
+          },
+        });
+        if (typeof convertRes.code === "number" && convertRes.code !== 0) {
+          const err = new Error(
+            convertRes.msg || `docx blocks/convert failed (${convertRes.code})`,
+          );
+          (err as unknown as Record<string, unknown>)["code"] = convertRes.code;
+          throw err;
+        }
+        const firstIds = convertRes.data?.first_level_block_ids ?? [];
+        const blocks = convertRes.data?.blocks ?? [];
+        if (firstIds.length > 0 && blocks.length > 0) {
+          convertedBatches.push(
+            ...batchConvertedBlocksForDescendant(firstIds, blocks),
+          );
+        }
+      }
+
+      if (convertedBatches.length === 0) return null;
+
+      // 2. Create target Feishu Cloud Doc (`docx`).
       const createRes = await ch.rawClient.request<{
         code?: number;
         msg?: string;
@@ -418,30 +499,43 @@ export class ChannelDeliverableDocClient implements OutboundDeliverableDocClient
         data: { title: docTitle },
       });
       if (typeof createRes.code === "number" && createRes.code !== 0) {
-        const err = new Error(createRes.msg || `docx create failed (${createRes.code})`);
+        const err = new Error(
+          createRes.msg || `docx create failed (${createRes.code})`,
+        );
         (err as unknown as Record<string, unknown>)["code"] = createRes.code;
         throw err;
       }
       const documentId = createRes.data?.document?.document_id;
       if (!documentId) return null;
+      createdDocId = documentId;
 
-      const blocks = convertMarkdownToDeliverableDocxBlocks(opts.markdown);
-      for (let offset = 0; offset < blocks.length; offset += BLOCK_BATCH_SIZE) {
-        const chunk = blocks.slice(offset, offset + BLOCK_BATCH_SIZE);
-        const appendRes = await ch.rawClient.request<{ code?: number; msg?: string }>({
+      // 3. Append converted native block subtrees via `/descendant`.
+      for (const batch of convertedBatches) {
+        const appendRes = await ch.rawClient.request<{
+          code?: number;
+          msg?: string;
+        }>({
           method: "POST",
-          url: `/open-apis/docx/v1/documents/${encodeURIComponent(documentId)}/blocks/${encodeURIComponent(documentId)}/children`,
+          url: `/open-apis/docx/v1/documents/${encodeURIComponent(documentId)}/blocks/${encodeURIComponent(documentId)}/descendant`,
           params: { document_revision_id: -1 },
-          data: { children: chunk },
+          data: {
+            index: -1,
+            children_id: batch.children_id,
+            descendants: batch.descendants,
+          },
         });
         if (typeof appendRes.code === "number" && appendRes.code !== 0) {
-          const err = new Error(appendRes.msg || `docx blocks append failed (${appendRes.code})`);
+          const err = new Error(
+            appendRes.msg || `docx descendant append failed (${appendRes.code})`,
+          );
           (err as unknown as Record<string, unknown>)["code"] = appendRes.code;
           throw err;
         }
       }
 
-      // Grant silent view permission to the target chat (`openchat`) or P2P user (`openid`).
+      // 4. Grant silent collaborative permission (`edit` by default) to the
+      //    originating Feishu chat (`openchat`) or P2P user (`openid`).
+      const perm = opts.permission ?? "edit";
       if (opts.chatType !== "p2p" && opts.chatId.startsWith("oc_")) {
         await ch.rawClient
           .request({
@@ -451,11 +545,14 @@ export class ChannelDeliverableDocClient implements OutboundDeliverableDocClient
             data: {
               member_type: "openchat",
               member_id: opts.chatId,
-              perm: "view",
+              perm,
             },
           })
           .catch((permErr) => {
-            console.warn("[channel.deliverableDoc] openchat permission grant warning:", permErr);
+            console.warn(
+              "[channel.deliverableDoc] openchat permission grant warning:",
+              permErr,
+            );
           });
       } else if (opts.senderOpenId && opts.senderOpenId.startsWith("ou_")) {
         await ch.rawClient
@@ -466,13 +563,20 @@ export class ChannelDeliverableDocClient implements OutboundDeliverableDocClient
             data: {
               member_type: "openid",
               member_id: opts.senderOpenId,
-              perm: "view",
+              perm,
             },
           })
           .catch((permErr) => {
-            console.warn("[channel.deliverableDoc] openid permission grant warning:", permErr);
+            console.warn(
+              "[channel.deliverableDoc] openid permission grant warning:",
+              permErr,
+            );
           });
       }
+
+      console.log(
+        `[channel.deliverableDoc] published doc=${documentId} title=${JSON.stringify(docTitle)} chars=${opts.markdown.length} chunks=${chunks.length} batches=${convertedBatches.length} perm=${perm}`,
+      );
 
       return {
         documentId,
@@ -480,11 +584,22 @@ export class ChannelDeliverableDocClient implements OutboundDeliverableDocClient
         url: `https://feishu.cn/docx/${documentId}`,
       };
     } catch (err) {
+      // Avoid leaving empty/partial orphan docs in Drive on write failure.
+      if (createdDocId) {
+        await ch.rawClient
+          .request({
+            method: "DELETE",
+            url: `/open-apis/drive/v1/files/${encodeURIComponent(createdDocId)}`,
+            params: { type: "docx" },
+          })
+          .catch(() => {});
+      }
+
       const { code, text } = extractErrorCodeAndText(err);
-      if (code === 99991672 || text.includes("99991672")) {
+      if (isMissingScopeCode(code, text)) {
         this.#scopeBackoffUntil = now + SCOPE_BACKOFF_MS;
         console.warn(
-          `[channel.deliverableDoc] bot lacks docx:document scope for long-deliverable auto-doc (enable docx:document & drive:drive; falling back to card delivery, backing off 10m): ${text.slice(0, 240)}`,
+          `[channel.deliverableDoc] bot lacks docx convert/document scope (enable docx:document, docx:document.block:convert & drive:drive; falling back to card delivery, backing off 10m): ${text.slice(0, 240)}`,
         );
         return null;
       }

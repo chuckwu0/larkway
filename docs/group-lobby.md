@@ -103,7 +103,7 @@ Agent 可在话题 `.larkway/state.json` 中声明软失败扩展字段（详见
 - **可信告警机器人白名单（`allowed_bot_senders`）**：默认忽略所有机器人消息；可显式放行指定外部监控/告警机器人的 `open_id` 或 `app_id` 进入预筛，Bridge 内部强制剔除自身 ID 严防自激循环。
 - **定时巡检静默前置分诊（`silent_triage: true`）**：定时调度或本地 `wakes/*.json` 启用 `silent_triage: true` 时，先零噪声后台唤醒 Agent 核查日志与群记忆；属误报或已知白名单时 0 出卡 0 `@人` 静默结束，仅确认真实风险才直发精炼主群摘要并可锚定自身开专项话题。
 - **个人自助免打扰、群记忆透明镜与隐式校准样本**：群成员发 `@bot /ambient off|on|status` 零 Token 即时切换个人免主动打扰；发 `@bot /charter [refresh]` 零 Token 即时回显本群完整 `summary.md` 目标契约、待消化 `context-inbox.md` 条目与后台巡检快照（`refresh` 还会立即重刷群公告看板）；预筛漏接（`drop` 后 `120s` 内补 `@bot`）与误接（主动回复被点 `THUMBSDOWN` 踩表情）自动记入 `<bot-id>/ambient-feedback.jsonl` 供阈值校准。
-- **引用回复与合并转发一级拆包 + 长报告自动转飞书云文档**：触发消息带 `parent_id`（引用历史文本/富文本/卡片/图片）或 `merge_forward`（合并转发聊天记录）时，Bridge 自动通过 `<referenced-messages>` 首轮直喂拆包内容；专项话题产出超长报告（默认 `>= 6,000` 字或显式声明 `deliverable_doc_title`）且应用具备 `docx:document` 与 `drive:drive` 权限时，自动生成飞书云文档并静默授予本群成员阅读权限，卡片仅保留精炼摘要与文档链接。
+- **引用回复与合并转发一级拆包 + 超长卡片云文档物理兜底**：触发消息带 `parent_id`（引用历史文本/富文本/卡片/图片）或 `merge_forward`（合并转发聊天记录）时，Bridge 自动通过 `<referenced-messages>` 首轮直喂拆包内容；常规云文档创作、SVG 画板与精炼卡片摘要交由 Agent 自身技能负责，仅当专项话题产出接近飞书 30KB 卡片上限（默认 `>= 24,000` 字）或显式声明 `deliverable_doc_title`、且应用具备 `docx:document`、`docx:document.block:convert` 与 `drive:drive` 权限时，Bridge 才极薄透传飞书官方 `blocks/convert` + `descendant` 自动兜底建档并静默授予本群协作编辑权限（`edit`），卡片保留无孤立标题截断的精炼预览与文档链接。
 - **`⏸ 等待确认` 卡片一键按钮拍板**：当 Agent 写入 `lifecycle: "suspended"` 并附带 `choices` 选项时，卡片渲染橙色 `⏸ 等待确认` 头部与原生交互按钮（需在飞书开放平台开启长连接接收 `card.action.trigger` 回调），支持跨进程重启路由与单次点击原子防重锁。
 
 ---

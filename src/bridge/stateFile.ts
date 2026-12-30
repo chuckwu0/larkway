@@ -193,8 +193,14 @@ const statusField = z.preprocess((v) => {
     norm === "idle" ||
     norm === "suspended" ||
     norm === "waiting_human" ||
+    norm === "waiting_user" ||
     norm === "waiting_for_input" ||
     norm === "waiting" ||
+    norm === "awaiting_user" ||
+    norm === "pending_user" ||
+    norm === "needs_input" ||
+    norm === "blocked" ||
+    norm === "paused" ||
     norm === "ok" ||
     norm === "success"
   ) {
@@ -383,8 +389,8 @@ const BaseStateFileSchema = z.object({
   suppress_reply: z.boolean().optional().catch(undefined),
   react_emoji: z.string().trim().min(1).max(64).optional().catch(undefined),
   /**
-   * Optional Feishu Cloud Doc (`docx`) deliverable controls (soft-failed):
-   *   - `deliverable_doc`: set `false` to opt out of auto-publishing long (`>=6k` chars)
+   * Optional Feishu Cloud Doc (`docx`) overflow controls (soft-failed):
+   *   - `deliverable_doc`: set `false` to opt out of auto-publishing oversized (`>=24k` chars)
    *     reports to a Feishu Cloud Doc, or `true` to force publishing this turn's report.
    *   - `deliverable_doc_title`: explicit title for the generated Feishu Cloud Doc
    *     (also implies `deliverable_doc: true`).
