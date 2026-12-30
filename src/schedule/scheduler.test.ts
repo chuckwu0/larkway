@@ -759,6 +759,119 @@ describe("BotScheduler circuit-breaker guardrails", () => {
     expect(st.mtimeMs).toBe(sentinelTime.getTime());
     expect(logs.filter((l) => l.includes("circuit breaker PAUSED"))).toHaveLength(1);
   });
+
+  it("exempts silent_triage one-shot patrols from unattended_loop while still enforcing maxFiresPerHour", async () => {
+    const wakesDir = path.join(botDir, "wakes");
+    await mkdir(wakesDir, { recursive: true });
+    let nowMs = Date.parse("2026-07-17T14:00:00Z");
+    const fired: FireRequest[] = [];
+    const pauses: CircuitBreakerPauseEvent[] = [];
+
+    const scheduler = new BotScheduler(
+      {
+        botId: "test-bot",
+        botDir,
+        schedules: [],
+        defaultChatId: "oc_patrol",
+        now: () => new Date(nowMs),
+        log: () => undefined,
+        onCircuitBreakerPause: (ev) => {
+          pauses.push(ev);
+        },
+        fire: async (req) => {
+          fired.push(req);
+          return true;
+        },
+      },
+      { guardrails: { maxConsecutiveUnattendedWakes: 5, maxFiresPerHour: 12 } },
+    );
+
+    // 8 consecutive 10-minute silent_triage patrols with zero human activity:
+    // all 8 must fire, never tripping unattended_loop and never incrementing consecutiveUnattended.
+    for (let i = 1; i <= 8; i++) {
+      await writeFile(
+        path.join(wakesDir, `patrol-${i}.json`),
+        JSON.stringify({
+          at: new Date(nowMs - 1_000).toISOString(),
+          prompt: `silent patrol ${i}`,
+          silent_triage: true,
+        }),
+        "utf8",
+      );
+      await scheduler.tickOnce();
+      nowMs += 10 * 60_000;
+    }
+    expect(fired).toHaveLength(8);
+    expect(pauses).toHaveLength(0);
+    expect(scheduler.getGuardrailState("oc_patrol")?.consecutive_unattended_oneshots).toBe(0);
+
+    // Runaway silent_triage storm (exceeding 12/hr) MUST still trip rate_limit.
+    nowMs = Date.parse("2026-07-17T18:00:00Z");
+    for (let i = 1; i <= 13; i++) {
+      await writeFile(
+        path.join(wakesDir, `storm-${String(i).padStart(2, "0")}.json`),
+        JSON.stringify({
+          at: new Date(nowMs - 1_000).toISOString(),
+          prompt: `storm ${i}`,
+          silent_triage: true,
+        }),
+        "utf8",
+      );
+      await scheduler.tickOnce();
+      nowMs += 60_000;
+    }
+    expect(fired).toHaveLength(8 + 12);
+    expect(pauses).toHaveLength(1);
+    expect(pauses[0]).toMatchObject({
+      chatId: "oc_patrol",
+      source: "oneshot",
+      reason: "rate_limit",
+      firesInWindow: 12,
+      maxFiresPerHour: 12,
+    });
+  });
+
+  it("uses chat-scoped pause notice wording when a chat-level non-silent one-shot trips unattended_loop", async () => {
+    const wakesDir = path.join(botDir, "wakes");
+    await mkdir(wakesDir, { recursive: true });
+    let nowMs = Date.parse("2026-07-17T16:00:00Z");
+    const pauses: CircuitBreakerPauseEvent[] = [];
+
+    const scheduler = new BotScheduler(
+      {
+        botId: "test-bot",
+        botDir,
+        schedules: [],
+        defaultChatId: "oc_chat_only",
+        now: () => new Date(nowMs),
+        log: () => undefined,
+        onCircuitBreakerPause: (ev) => {
+          pauses.push(ev);
+        },
+        fire: async () => true,
+      },
+      { guardrails: { maxConsecutiveUnattendedWakes: 1 } },
+    );
+
+    await writeFile(
+      path.join(wakesDir, "c1.json"),
+      JSON.stringify({ at: new Date(nowMs - 1_000).toISOString(), prompt: "p1" }),
+      "utf8",
+    );
+    await scheduler.tickOnce();
+
+    nowMs += 60_000;
+    await writeFile(
+      path.join(wakesDir, "c2.json"),
+      JSON.stringify({ at: new Date(nowMs - 1_000).toISOString(), prompt: "p2" }),
+      "utf8",
+    );
+    await scheduler.tickOnce();
+
+    expect(pauses).toHaveLength(1);
+    expect(pauses[0]?.noticeText).toContain("本群的连续定时唤醒");
+    expect(pauses[0]?.noticeText).not.toContain("该话题");
+  });
 });
 
 describe("cancelWakesForThread", () => {

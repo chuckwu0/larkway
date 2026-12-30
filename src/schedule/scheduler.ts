@@ -170,9 +170,10 @@ export interface CircuitBreakerPauseEvent {
 
 export interface SchedulerGuardrailOptions {
   /**
-   * Max consecutive one-shot wakes (`wakes/*.json`) on the same target without
-   * human activity before pausing further one-shot wakes. Standing cron jobs
-   * are intentionally exempt so normal daily/interval schedules keep running.
+   * Max consecutive non-silent one-shot wakes (`wakes/*.json`) on the same
+   * target without human activity before pausing further non-silent one-shot
+   * wakes. Standing cron jobs and `silent_triage: true` background patrol wakes
+   * are intentionally exempt (they are still bounded by `maxFiresPerHour`).
    * Set to `0` or `Infinity` to disable.
    * @default 5
    */
@@ -570,6 +571,7 @@ export class BotScheduler {
     chatId: string;
     threadId?: string;
     source: "cron" | "oneshot";
+    silentTriage?: boolean;
     now: Date;
     label: string;
   }): Promise<boolean> {
@@ -580,6 +582,7 @@ export class BotScheduler {
     let tripReason: CircuitBreakerReason | undefined;
     if (
       opts.source === "oneshot" &&
+      !opts.silentTriage &&
       this.#maxConsecutiveUnattendedWakes > 0 &&
       entry.consecutive_unattended_oneshots >= this.#maxConsecutiveUnattendedWakes
     ) {
@@ -617,7 +620,9 @@ export class BotScheduler {
     if (this.#deps.onCircuitBreakerPause) {
       const noticeText =
         tripReason === "unattended_loop"
-          ? `⚠️ 已自动暂停该话题的连续定时唤醒（已连续无人响应触发 ${entry.consecutive_unattended_oneshots} 次，超过上限 ${this.#maxConsecutiveUnattendedWakes} 次）。回复任意消息后将自动恢复。`
+          ? opts.threadId
+            ? `⚠️ 已自动暂停该话题的连续定时唤醒（已连续无人响应触发 ${entry.consecutive_unattended_oneshots} 次，超过上限 ${this.#maxConsecutiveUnattendedWakes} 次）。回复任意消息后将自动恢复。`
+            : `⚠️ 已自动暂停本群的连续定时唤醒（已连续无人响应触发 ${entry.consecutive_unattended_oneshots} 次，超过上限 ${this.#maxConsecutiveUnattendedWakes} 次）。在群内发送任意消息后将自动恢复。`
           : `⚠️ 已自动暂停高频自动唤醒（近 1 小时内已触发 ${entry.recent_fires_ms.length} 次，达到上限 ${this.#maxFiresPerHour} 次）。待窗口冷却后自动恢复，请核查定时配置是否存在自激循环。`;
       const event: CircuitBreakerPauseEvent = {
         botId: this.#deps.botId,
@@ -646,13 +651,14 @@ export class BotScheduler {
     chatId: string;
     threadId?: string;
     source: "cron" | "oneshot";
+    silentTriage?: boolean;
     now: Date;
   }): void {
     const key = guardrailTargetKey(opts.chatId, opts.threadId);
     const entry = this.#getOrCreateGuardrail(key);
     this.#pruneGuardrailWindow(entry, opts.now.getTime());
     entry.recent_fires_ms.push(opts.now.getTime());
-    if (opts.source === "oneshot") {
+    if (opts.source === "oneshot" && !opts.silentTriage) {
       entry.consecutive_unattended_oneshots += 1;
     }
     this.#guardrailsDirty = true;
@@ -903,6 +909,7 @@ export class BotScheduler {
         chatId,
         threadId: breakerThreadId,
         source: "oneshot",
+        silentTriage,
         now,
         label: wake.note ?? file,
       });
@@ -929,6 +936,7 @@ export class BotScheduler {
           chatId,
           threadId: breakerThreadId,
           source: "oneshot",
+          silentTriage,
           now,
         });
         await unlink(full).catch(() => undefined);

@@ -70,7 +70,7 @@ larkway wake <botId> --list                      # 列出未触发的（含 thre
 
 | 护栏 | 默认阈值 | 作用范围与行为 |
 |---|---|---|
-| `maxConsecutiveUnattendedWakes` | `5` | 同一目标连续触发 5 次**一次性闹钟**（`wakes/*.json`）且期间无真实人类活动 → 暂停后续一次性闹钟。**常驻周期 `schedules`（cron）刻意豁免**，避免常规早报/定时巡检因无人回复而误暂停 |
+| `maxConsecutiveUnattendedWakes` | `5` | 同一目标连续触发 5 次普通**一次性闹钟**（`wakes/*.json`）且期间无真实人类活动 → 暂停后续普通一次性闹钟。**常驻周期 `schedules`（cron）与 `silent_triage: true` 后台静默巡检刻意豁免**，避免常规早报或静默巡检因常态无人回复而误暂停（仍受 `maxFiresPerHour` 兜底保护） |
 | `maxFiresPerHour` | `12` | 同一目标在 1 小时滚动窗口内累计触发 12 次（cron + 一次性闹钟合计）→ 暂停自动唤醒，兜底失控高频循环 |
 
 - **单次熔断通知**：目标首次进入暂停态时仅发**一条**飞书提示（有合法 `om_` 话题 ID 则发在该话题内，否则发往目标群），后续 tick 保持静默且不重复写盘。
