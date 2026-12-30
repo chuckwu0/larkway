@@ -127,6 +127,7 @@ export interface PatrolJobSnapshot {
 export interface PatrolHealthSnapshot {
   updated_at?: string;
   summary?: string;
+  silentFilteredCount?: number;
   sources?: PatrolSourceHealth[];
   jobs?: PatrolJobSnapshot[];
 }
@@ -1264,6 +1265,27 @@ export class AnnouncementBoardManager {
       }
     }
 
+    const patrolHealthTs =
+      typeof patrolHealth?.updated_at === "string"
+        ? Date.parse(patrolHealth.updated_at)
+        : Number.NaN;
+    const mergedLastPatrolAtMs =
+      Number.isFinite(patrolHealthTs) && state.lastPatrolAtMs !== undefined
+        ? Math.max(state.lastPatrolAtMs, patrolHealthTs)
+        : state.lastPatrolAtMs ?? (Number.isFinite(patrolHealthTs) ? patrolHealthTs : undefined);
+    const healthSilentCount =
+      typeof patrolHealth?.silentFilteredCount === "number" &&
+      Number.isFinite(patrolHealth.silentFilteredCount) &&
+      patrolHealth.silentFilteredCount >= 0
+        ? Math.floor(patrolHealth.silentFilteredCount)
+        : undefined;
+    const mergedSilentFilteredCount =
+      healthSilentCount !== undefined || state.silentFilteredCount !== undefined
+        ? Math.max(state.silentFilteredCount ?? 0, healthSilentCount ?? 0)
+        : undefined;
+    const mergedPatrolSummary =
+      state.lastPatrolSummary ?? patrolHealth?.summary;
+
     const { payload, contentSignature } = buildStatusBoardPayload({
       agent: {
         botName: this.#deps.botName,
@@ -1280,9 +1302,9 @@ export class AnnouncementBoardManager {
       closed,
       schedules: yamlSchedules,
       patrol: {
-        lastPatrolAtMs: state.lastPatrolAtMs,
-        silentFilteredCount: state.silentFilteredCount,
-        lastPatrolSummary: state.lastPatrolSummary,
+        lastPatrolAtMs: mergedLastPatrolAtMs,
+        silentFilteredCount: mergedSilentFilteredCount,
+        lastPatrolSummary: mergedPatrolSummary,
         health: patrolHealth,
       },
     });

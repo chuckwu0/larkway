@@ -91,10 +91,12 @@ Codex 使用原生 `final_answer` 通道：已知 final phase 的消息直接流
 | 字段 | 协议 |
 |---|---|
 | `status` | `ready`、`in_progress`、`failed`；由 Agent 描述任务结果（若写入 `suspended` / `waiting_human` / `waiting_for_input`，bridge 兼容归一为 `status: "ready"` 并自动记 `lifecycle: "suspended"`） |
-| `lifecycle` / `title` | 可选会话生命周期（`processing`、`suspended`、`active`、`closed`）与短语义标题（最多 120 字符）；`suspended` 表示本轮已收尾但正等待人工确认/补充输入，卡片头默认标 `⏸ 等待确认` |
+| `lifecycle` / `title` | 可选会话生命周期（`processing`、`suspended`、`active`、`closed`）与短语义标题（最多 120 字符）；`suspended` 表示本轮已收尾但正等待人工确认/补充输入，卡片头默认标 `⏸ 等待确认`。群话题在开始执行时记为 `processing`（未捕获异常或 `/stop` 时回退原态）；无失败/停止、无挂起后台任务且未显式声明 `suspended` / `active` / 真实持续中声明时，群话题正常收尾自动收敛为 `closed`（非群话题收敛为 `active`）——若中途仅写过裸 `status: "in_progress"` 或仅用于进展心跳（未声明 `lifecycle` / `last_message` / `card_title` / `choices` / `questions`）、随后交付完整可信终稿且 `backgroundTasksPending === 0`，不会卡在 `processing`（真实 `backgroundTasksPending > 0`、显式 `lifecycle: "processing"` 或带 `last_message` / `card_title` 的 `in_progress` 仍保留 `processing`） |
 | `waiting_on` / `blocking_reason` | `lifecycle: "suspended"` 时可选声明待响应对象（`ou_...` 或角色说明）与一句话阻塞原因；在启用 `group_lobby` 的群中同步高亮至该群原生群公告状态面板并按需发一条带真实 `omt_` 深链的顶层提醒，在普通群中不发群主区消息（仅在已关联 `task_handle` 且未另写 `blocked` 时机械同步阻塞评论） |
 | `last_message` / `error` | 可选正文覆盖 / 错误说明；业务链接直接写在正文里 |
-| `choices` / `choice_prompt` | 最多 5 个 `{label,value}` 单选按钮，点击后 `value` 逐字回传；多项信息可以文字提问 |
+| `choices` / `choice_prompt` | 最多 5 个 `{label,value}` 单选按钮，点击后 `value` 逐字回传；与多题表单 100% 兼容 |
+| `questions` / `question_form` | 可选结构化多题确认表单：`questions` 为 1–10 题数组（每题 `{id, prompt, options(2–8项, 可选 value/recommended), allow_skip?(默认 true)}`），`question_form` 为完整对象（`{questions, prompt?, allow_note?(默认 true), submit_label?(默认 "提交确认")}`）。非 `failed` 时隐含进入 `lifecycle: "suspended"`，渲染橙色 `⏸ 等待确认` 原生 CardKit 2.0 表单并通过 `decision.json` 原子校验消耗（详见 [实时协作](live-collaboration.md)）；软失败解析，非法结构不影响同文件其他有效字段；仅在完整 `state-contract` 中简要提示，绝不注入 delta 续轮 |
+| `patrol_note` | 仅用于 `silent_triage` 后台静默巡检的可选简短备注（去首尾空白，最多 240 字符，软失败解析）；当本轮确认无风险并静默收口时，bridge 原子写入该群 `patrol-health.json` 并原地刷新群公告值守区，保持主群 0 消息（仅在 `silent_triage` 触发行提示） |
 | `content_blocks` | 有序 markdown/image 块，最多 12 块、其中最多 4 图；非空时为主正文，图片 `img_key` 由 Agent 取得 |
 | `card_progress` | 可选 `{message_id,text,plan_steps?}`，当前主卡的简短进展（文本最多 2,000 字符，可选最多 6 条 `{title,status}` 步骤清单）；运行中临时展示，`finalize` 时自动隐藏，不改变业务状态 |
 | `response_surface.post.mentions` | `{user_id}` 数组，仅用于视觉 @ |

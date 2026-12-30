@@ -15,6 +15,14 @@
 import { decisionVersion } from "./decisionVersion.js";
 import type { AgentStreamEvent as ClaudeStreamEvent } from "../agent/runner.js";
 import type { OutboundCardClient } from "./outboundCardClient.js";
+import {
+  buildQuestionFormElement,
+  QUESTION_FORM_DEFAULT_HEADER_TITLE,
+  questionFormElementCount,
+  resolveQuestionFormInput,
+  type QuestionFormSpecInput,
+  type QuestionItemInput,
+} from "../bridge/questionForm.js";
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -83,8 +91,14 @@ export interface CardHandle {
      * Absent/empty → no buttons. Bridge hardcodes nothing here.
      */
     choices?: Choice[];
-    /** Optional one-line prompt above the choice buttons. */
+    /** Optional one-line prompt above the choice buttons or multi-question form. */
     choicePrompt?: string;
+    /** Optional multi-question confirmation form spec (renders native CardKit 2.0 `form`). */
+    questionForm?: QuestionFormSpecInput;
+    /** Shorthand array of multi-question items (normalized into a `QuestionFormSpec`). */
+    questions?: QuestionItemInput[];
+    /** Optional explicit token for the question form submit callback (defaults to content hash). */
+    questionFormToken?: string;
     /** Optional originating thread key embedded into choice callbacks so clicks survive bridge restarts. */
     threadId?: string;
     /** Optional originating chat_type (`"p2p"` | `"group"`) for restart-safe choice callback routing. */
@@ -448,8 +462,14 @@ function buildCardJson(opts: {
    * → no buttons (today's clean card preserved). Bridge hardcodes nothing here.
    */
   choices?: Choice[];
-  /** Optional one-line prompt rendered above the choice buttons. */
+  /** Optional one-line prompt rendered above the choice buttons or multi-question form. */
   choicePrompt?: string;
+  /** Optional multi-question confirmation form spec (renders native CardKit 2.0 `form`). */
+  questionForm?: QuestionFormSpecInput;
+  /** Shorthand array of multi-question items (normalized into a `QuestionFormSpec`). */
+  questions?: QuestionItemInput[];
+  /** Optional explicit token for the question form submit callback (defaults to content hash). */
+  questionFormToken?: string;
   /** Optional originating thread key embedded into choice callbacks so clicks survive bridge restarts. */
   threadId?: string;
   /** Optional originating chat_type (`"p2p"` | `"group"`) for restart-safe choice callback routing. */
@@ -468,13 +488,29 @@ function buildCardJson(opts: {
 }): string {
   const elements: unknown[] = [];
   const hasContentBlocks = !!opts.contentBlocks?.length;
+  const resolvedQuestionForm = resolveQuestionFormInput(
+    opts.questionForm,
+    opts.questions,
+    opts.choicePrompt,
+  );
+  const questionFormPrompt = resolvedQuestionForm
+    ? (opts.choicePrompt ?? resolvedQuestionForm.prompt)?.trim() || undefined
+    : undefined;
   const failureReserve = opts.status === "failure" && opts.failureReason ? 2 : 0;
-  const choicesReserve = opts.choices && opts.choices.length ? 4 : 0;
+  const questionFormReserve = resolvedQuestionForm
+    ? Math.min(
+        MAX_CARD_ELEMENTS - 2,
+        questionFormElementCount(resolvedQuestionForm) + 1 + (questionFormPrompt ? 1 : 0),
+      )
+    : 0;
+  const choicesReserve =
+    !resolvedQuestionForm && opts.choices && opts.choices.length ? 4 : 0;
+  const interactiveReserve = questionFormReserve || choicesReserve;
   const legacyImagesReserve =
     !hasContentBlocks && opts.imageBlocks?.length
       ? opts.imageBlocks.length + 1
       : 0;
-  const tailReserve = failureReserve + choicesReserve + legacyImagesReserve;
+  const tailReserve = failureReserve + interactiveReserve + legacyImagesReserve;
 
   // ── Tool-use summary ───────────────────────────────────────────────────────
   // Position above the body so operator's reading flow is:
@@ -535,11 +571,11 @@ function buildCardJson(opts: {
 
   // ── Failure reason ─────────────────────────────────────────────────────────
   if (opts.status === "failure" && opts.failureReason) {
-    pushElement(elements, { tag: "hr" }, choicesReserve);
+    pushElement(elements, { tag: "hr" }, interactiveReserve);
     pushElement(elements, {
       tag: "markdown",
       content: `⚠️ **错误**: ${opts.failureReason}`,
-    }, choicesReserve);
+    }, interactiveReserve);
   }
 
   // ── Agent-declared image previews ────────────────────────────────────────────
@@ -547,22 +583,42 @@ function buildCardJson(opts: {
   // `img_key` values the agent already declared in state.json.
   if (!hasContentBlocks && opts.imageBlocks && opts.imageBlocks.length) {
     if (bodyWithMention || (opts.status === "failure" && opts.failureReason)) {
-      pushElement(elements, { tag: "hr" }, choicesReserve);
+      pushElement(elements, { tag: "hr" }, interactiveReserve);
     }
     for (const block of opts.imageBlocks) {
-      pushElement(elements, buildImageElement(block), choicesReserve);
+      pushElement(elements, buildImageElement(block), interactiveReserve);
     }
   }
 
-  // ── Dynamic choice buttons (V2) ─────────────────────────────────────────────
-  // The hardcoded placeholder buttons were removed (2026-05-28 UX feedback);
-  // they rendered as non-clickable markdown text. This is the thin-channel
-  // replacement: the AGENT declares choices in state.json and the bridge renders
-  // them VERBATIM as Card 2.0 callback buttons. Gated on choices non-empty — no
-  // choices → no buttons (today's clean card preserved). A click sends the agent
-  // a new turn whose text is the chosen `value` verbatim. Only on finalize:
-  // doLivePatch passes NO choices, so buttons never flash mid-stream.
-  if (opts.choices && opts.choices.length) {
+  // ── Multi-question confirmation form (Card JSON 2.0 native `form`) ───────────
+  if (resolvedQuestionForm) {
+    pushElement(elements, { tag: "hr" });
+    if (questionFormPrompt) {
+      pushElement(elements, {
+        tag: "markdown",
+        content: sanitizeOperatorMarkdown(stripLeakedToolMarkup(questionFormPrompt)),
+      });
+    }
+    pushElement(
+      elements,
+      buildQuestionFormElement({
+        spec: resolvedQuestionForm,
+        prompt: questionFormPrompt,
+        token: opts.questionFormToken,
+        threadId: opts.threadId,
+        chatType: opts.chatType,
+        sanitizeText: sanitizeOperatorMarkdown,
+      }),
+    );
+  } else if (opts.choices && opts.choices.length) {
+    // ── Dynamic choice buttons (V2) ─────────────────────────────────────────────
+    // The hardcoded placeholder buttons were removed (2026-05-28 UX feedback);
+    // they rendered as non-clickable markdown text. This is the thin-channel
+    // replacement: the AGENT declares choices in state.json and the bridge renders
+    // them VERBATIM as Card 2.0 callback buttons. Gated on choices non-empty — no
+    // choices → no buttons (today's clean card preserved). A click sends the agent
+    // a new turn whose text is the chosen `value` verbatim. Only on finalize:
+    // doLivePatch passes NO choices, so buttons never flash mid-stream.
     pushElement(elements, { tag: "hr" });
     if (opts.choicePrompt) {
       pushElement(elements, { tag: "markdown", content: opts.choicePrompt });
@@ -573,14 +629,19 @@ function buildCardJson(opts: {
     pushElement(elements, buildChoiceRow(opts.choices, opts.choicePrompt, opts.threadId, opts.chatType));
   }
 
+  const effectiveTitleOverride =
+    opts.titleOverride ?? (resolvedQuestionForm ? QUESTION_FORM_DEFAULT_HEADER_TITLE : undefined);
+
   const headerColor =
-    opts.titleOverride?.startsWith("⏸")
+    effectiveTitleOverride?.startsWith("⏸")
       ? "orange"
-      : opts.status === "thinking" || opts.status === "streaming"
-        ? "blue"
-        : opts.status === "success"
-          ? "green"
-          : "red";
+      : resolvedQuestionForm && opts.status !== "failure"
+        ? "orange"
+        : opts.status === "thinking" || opts.status === "streaming"
+          ? "blue"
+          : opts.status === "success"
+            ? "green"
+            : "red";
 
   // Header title = the bot-supplied override (verbatim) or the status emoji set.
   // No [<botName>] prefix (2026-05-28 UX feedback): Feishu already shows the
@@ -595,14 +656,14 @@ function buildCardJson(opts: {
           ? "✅ 完成"
           : "❌ 出错了";
 
-  const headerTitle = opts.titleOverride ?? statusText;
+  const headerTitle = effectiveTitleOverride ?? statusText;
 
   // Card JSON 2.0 envelope: schema + header + body.elements.
   // `config` is not part of the 2.0 spec (joewongjc omits it); `header` is
   // supported at top level in 2.0 alongside `body`.
   const card = {
     schema: "2.0",
-    ...(!(opts.hideTools && !opts.titleOverride) ? { header: {
+    ...(!(opts.hideTools && !effectiveTitleOverride) ? { header: {
       title: { tag: "plain_text", content: headerTitle },
       template: headerColor,
     } } : {}),
@@ -709,6 +770,9 @@ class CardHandleImpl implements CardHandle {
     colorOverride?: "success" | "failure" | "neutral";
     choices?: Choice[];
     choicePrompt?: string;
+    questionForm?: QuestionFormSpecInput;
+    questions?: QuestionItemInput[];
+    questionFormToken?: string;
     threadId?: string;
     chatType?: string;
     imageBlocks?: ImageBlock[];
@@ -752,9 +816,12 @@ class CardHandleImpl implements CardHandle {
       status: cardStatus,
       failureReason: opts.failureReason,
       mentionOpenId: opts.mentionOpenId,
-      // V2 dynamic-choice buttons — agent-declared, only on finalize.
+      // V2 dynamic-choice buttons / multi-question form — agent-declared, only on finalize.
       choices: opts.choices,
       choicePrompt: opts.choicePrompt,
+      questionForm: opts.questionForm,
+      questions: opts.questions,
+      questionFormToken: opts.questionFormToken,
       threadId: opts.threadId,
       chatType: opts.chatType,
       imageBlocks: opts.imageBlocks,

@@ -686,7 +686,8 @@ describe("handleOne — thin-channel finalize", () => {
         yield message("om_blocked", "om_guard");
         await waitTurn(2);
         expect(runs).toHaveLength(1);
-        expect(finalizeArgs[1]?.failureReason).toContain("进程尚未确认退出");
+        expect(finalizeArgs[1]?.failureReason).toContain("退出清理尚未确认完成");
+        expect(finalizeArgs[1]?.failureReason).toContain("cleanup_blocked");
         yield message("om_peer");
         await waitTurn(3);
         expect(runs).toHaveLength(2);
@@ -3369,7 +3370,9 @@ describe("handleOne — thin-channel finalize", () => {
     expect(postCalls[0]?.replyToMessageId).toBe("om_msg");
     expect(postCalls[0]?.replyInThread).toBe(true);
     expect(postCalls[0]?.idempotencyKey).toMatch(/^lw-p-/);
-    expect(postCalls[0]?.content).toContain("执行失败: Error: agent crashed before state");
+    expect(postCalls[0]?.content).toContain("本轮未能完成");
+    expect(postCalls[0]?.content).toContain("unknown");
+    expect(postCalls[0]?.content).not.toContain("agent crashed before state");
     expect(postCalls[0]?.content).toContain("CardKit failure finalize failed");
     expect(postCalls[0]?.content).toContain("legacy visible card fallback also failed");
     expect(await readPostFile(wt)).toBeNull();
@@ -3589,7 +3592,9 @@ describe("handleOne — thin-channel finalize", () => {
     expect(postCalls[0]?.replyToMessageId).toBe("om_msg");
     expect(postCalls[0]?.replyInThread).toBe(true);
     expect(postCalls[0]?.idempotencyKey).toMatch(/^lw-p-/);
-    expect(postCalls[0]?.content).toContain("执行失败: Error: agent crashed before visible surface");
+    expect(postCalls[0]?.content).toContain("本轮未能完成");
+    expect(postCalls[0]?.content).toContain("unknown");
+    expect(postCalls[0]?.content).not.toContain("agent crashed before visible surface");
     expect(postCalls[0]?.content).toContain("legacy visible card was unavailable before agent failure");
     expect(await readPostFile(wt)).toBeNull();
   });
@@ -5298,7 +5303,8 @@ describe("handleOne — provisioning decision tree (unified model)", () => {
     expect(runnerBackends).toHaveLength(0);
     expect(card.finalizeArgs).toHaveLength(1);
     expect(card.finalizeArgs[0]?.success).toBe(false);
-    expect(card.finalizeArgs[0]?.failureReason).toContain("transcript.md");
+    expect(card.finalizeArgs[0]?.finalText).toContain("本轮未能完成");
+    expect(card.finalizeArgs[0]?.failureReason).toContain("unknown");
     // Terminal FAILURE → markUnhandled (re-dispatchable), NOT markHandled.
     // The failed turn must stay re-dispatchable by the next gap-fill window.
     expect(acked).toEqual([]);
@@ -5542,11 +5548,11 @@ describe("handleOne — provisioning decision tree (unified model)", () => {
     await handler.run();
     await whenFinalized;
 
-    // handleOne should have caught the ensureRepoClone error and finalized with failure.
+    // handleOne should have caught the ensureRepoClone error and finalized with a safe classified failure card.
     expect(finalizeArgs).toHaveLength(1);
     expect(finalizeArgs[0]?.success).toBe(false);
-    // Error message should guide the operator.
-    expect(finalizeArgs[0]?.failureReason).toMatch(/url|clone|手动/i);
+    expect(finalizeArgs[0]?.finalText).toContain("本轮未能完成");
+    expect(finalizeArgs[0]?.failureReason).toContain("unknown");
   });
 
   it("extra repos: ensureRepoClone + fetch called for each extra repo (base already exists)", async () => {

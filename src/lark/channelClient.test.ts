@@ -25,7 +25,10 @@ import {
   CHANNEL_CACHE_SWEEP_MS,
   ExpiringChannelCache,
   channelMsgToLarkEvent,
+  extractCardActionFormValue,
   inboundBatchDelayLogLine,
+  installQuestionFormResubmitAllowance,
+  normalizeChannelCardAction,
   resolveInboundBatchDelayMs,
   resolveOpenChatDiscoveryMs,
   resolveRecoveredThreadId,
@@ -4734,5 +4737,280 @@ describe("ChannelClient — gap-fill window + paging (BL-55)", () => {
       vi.doUnmock("@larksuiteoapi/node-sdk");
       vi.resetModules();
     }
+  });
+});
+
+describe("ChannelClient — CardKit 2.0 form_value parsing & question_form callbacks", () => {
+  it("extractCardActionFormValue reads form_value from action.form_value, action.formValue, flat raw, and nested raw", () => {
+    const direct = extractCardActionFormValue({
+      messageId: "om_c1",
+      chatId: "oc_1",
+      operator: { openId: "ou_1" },
+      action: { tag: "button", value: {}, form_value: { q_env: "staging", extra_note: "ok" } },
+    });
+    expect(direct).toEqual({ q_env: "staging", extra_note: "ok" });
+
+    const camel = extractCardActionFormValue({
+      messageId: "om_c1",
+      chatId: "oc_1",
+      operator: { openId: "ou_1" },
+      action: { tag: "button", value: {}, formValue: { q_env: "pre" } },
+    });
+    expect(camel).toEqual({ q_env: "pre" });
+
+    // Exact runtime shape from @larksuiteoapi/node-sdk@1.76.0 (includeRawEvent: true)
+    const flatRaw = extractCardActionFormValue({
+      messageId: "om_c1",
+      chatId: "oc_1",
+      operator: { openId: "ou_1" },
+      action: { tag: "button", name: "larkway_question_form_submit", value: { kind: "question_form", token: "tok1" } },
+      raw: {
+        schema: "2.0",
+        event_id: "ev_form_1",
+        action: {
+          tag: "button",
+          name: "larkway_question_form_submit",
+          form_action_type: "submit",
+          form_value: { q_env: "staging", q_cache: "__larkway_skip__", extra_note: "先跑单测" },
+        },
+      },
+    });
+    expect(flatRaw).toEqual({ q_env: "staging", q_cache: "__larkway_skip__", extra_note: "先跑单测" });
+
+    const nestedRaw = extractCardActionFormValue({
+      messageId: "om_c1",
+      chatId: "oc_1",
+      operator: { openId: "ou_1" },
+      action: { tag: "button", value: {} },
+      raw: {
+        event: {
+          action: {
+            form_value: { q_env: "prod" },
+          },
+        },
+      },
+    });
+    expect(nestedRaw).toEqual({ q_env: "prod" });
+
+    const absent = extractCardActionFormValue({
+      messageId: "om_c1",
+      chatId: "oc_1",
+      operator: { openId: "ou_1" },
+      action: { tag: "button", value: { larkway_choice: "A" } },
+    });
+    expect(absent).toBeUndefined();
+  });
+
+  it("normalizeChannelCardAction attaches raw form_value without altering legacy button actions", () => {
+    const legacy: ChannelCardAction = {
+      messageId: "om_legacy",
+      chatId: "oc_1",
+      operator: { openId: "ou_1" },
+      action: { tag: "button", value: { larkway_choice: "继续" } },
+    };
+    expect(normalizeChannelCardAction(legacy)).toBe(legacy);
+
+    const rawFormEvt: ChannelCardAction = {
+      messageId: "om_form",
+      chatId: "oc_1",
+      operator: { openId: "ou_1" },
+      action: { tag: "button", value: { kind: "question_form", token: "abc123" } },
+      raw: { action: { form_value: { q_a: "1" } } },
+    };
+    const normalized = normalizeChannelCardAction(rawFormEvt);
+    expect(normalized.action.form_value).toEqual({ q_a: "1" });
+  });
+
+  it("synthesizeCardActionEvent preserves form_value, token, and restart-safe thread/chat_type metadata for question_form", () => {
+    const ev = synthesizeCardActionEvent(
+      {
+        messageId: "om_card_after_restart",
+        chatId: "oc_p2p_1",
+        operator: { openId: "ou_clicker" },
+        action: {
+          tag: "button",
+          name: "larkway_question_form_submit",
+          value: {
+            kind: "question_form",
+            token: "0123456789abcdef01234567",
+            larkway_thread_id: "om_root_p2p_1",
+            larkway_chat_type: "p2p",
+          },
+        },
+        raw: {
+          event_id: "ev_submit_1",
+          action: {
+            form_value: { q_env: "staging", extra_note: "先发布灰度" },
+          },
+        },
+      },
+      new Map(), // empty after restart — recovered via larkway_thread_id!
+    );
+
+    expect(ev).not.toBeNull();
+    expect(ev!.message_id).toBe("om_card_after_restart");
+    expect(ev!.chat_id).toBe("oc_p2p_1");
+    expect(ev!.chat_type).toBe("p2p");
+    expect(ev!.thread_id).toBe("om_root_p2p_1");
+    expect(ev!.root_id).toBe("om_root_p2p_1");
+    expect(ev!["larkway_trigger_type"]).toBe("card_action");
+    expect(ev!["larkway_card_action_kind"]).toBe("question_form");
+    expect(ev!["larkway_question_form_token"]).toBe("0123456789abcdef01234567");
+    expect(ev!["larkway_decision_version"]).toBe("0123456789abcdef01234567");
+    expect(ev!["larkway_form_value"]).toEqual({ q_env: "staging", extra_note: "先发布灰度" });
+
+    // Empty submission still emits larkway_form_value: {} so handler can return a toast
+    const emptySubmit = synthesizeCardActionEvent(
+      {
+        messageId: "om_card_empty",
+        chatId: "oc_group_1",
+        operator: { openId: "ou_clicker" },
+        action: {
+          tag: "button",
+          value: {
+            kind: "question_form",
+            token: "tok_empty",
+            larkway_thread_id: "om_root_group_1",
+          },
+        },
+      },
+      new Map(),
+    );
+    expect(emptySubmit).not.toBeNull();
+    expect(emptySubmit!["larkway_card_action_kind"]).toBe("question_form");
+    expect(emptySubmit!["larkway_form_value"]).toEqual({});
+
+    // Legacy button clicks stay 100% backward-compatible (no form keys added)
+    const legacy = synthesizeCardActionEvent(
+      {
+        messageId: "om_legacy_btn",
+        chatId: "oc_group_1",
+        operator: { openId: "ou_clicker" },
+        action: {
+          tag: "button",
+          value: { larkway_choice: "批准", larkway_decision_version: "ver_1", larkway_thread_id: "om_root_1" },
+        },
+      },
+      new Map(),
+    );
+    expect(legacy).not.toBeNull();
+    expect(legacy!["larkway_form_value"]).toBeUndefined();
+    expect(legacy!["larkway_card_action_kind"]).toBeUndefined();
+    expect(JSON.parse(legacy!.content).text).toBe("批准");
+  });
+
+  it("ChannelClient emits form_value on question_form cardAction, dedups identical event_id, and allows resubmission with a new event_id", async () => {
+    const handlers: Record<string, ((arg: unknown) => void) | undefined> = {};
+    const seenIds = new Set<string>();
+    const fakeChannel = {
+      botIdentity: { openId: "ou_bot", name: "TestBot" },
+      safety: {
+        seenCache: {
+          async has(id: string) {
+            return seenIds.has(id);
+          },
+          async add(id: string) {
+            seenIds.add(id);
+          },
+        },
+      },
+      on(event: string, handler: (arg: unknown) => void) {
+        handlers[event] = handler;
+      },
+      async connect() {},
+      async disconnect() {},
+      async updateCard() {},
+      rawClient: {
+        im: {
+          v1: {
+            message: {
+              async reply() {
+                return { data: { message_id: "om_form_card" } };
+              },
+            },
+          },
+        },
+      },
+    };
+
+    vi.resetModules();
+    vi.doMock("@larksuiteoapi/node-sdk", () => ({
+      DefaultCache,
+      createLarkChannel: () => fakeChannel,
+    }));
+    try {
+      const { ChannelClient } = await import("./channelClient.js");
+      const client = new ChannelClient({
+        allowedChatIds: new Set(["oc_1"]),
+        botOpenId: "ou_bot",
+        appId: "cli_x",
+        appSecret: "secret",
+        connectGraceMs: 0,
+        channelStaleMs: 0,
+        openChatDiscoveryMs: 0,
+      });
+
+      const received: LarkMessageEvent[] = [];
+      const pump = (async () => {
+        for await (const ev of client.events()) {
+          received.push(ev);
+        }
+      })();
+      await new Promise((r) => setTimeout(r, 5));
+
+      // Verify installQuestionFormResubmitAllowance bypassed SDK value-only SeenCache for question_form submits
+      const formKey = 'card:om_form_card:ou_user:button|larkway_question_form_submit||{"kind":"question_form","token":"t1"}';
+      await fakeChannel.safety.seenCache.add(formKey);
+      expect(await fakeChannel.safety.seenCache.has(formKey)).toBe(false);
+      // Regular choice button key is still cached by SDK SeenCache
+      const choiceKey = 'card:om_choice_card:ou_user:button|||{"larkway_choice":"A"}';
+      await fakeChannel.safety.seenCache.add(choiceKey);
+      expect(await fakeChannel.safety.seenCache.has(choiceKey)).toBe(true);
+
+      // 1) First click (empty) with event_id ev_1
+      const emptyEvt = {
+        messageId: "om_form_card",
+        chatId: "oc_1",
+        operator: { openId: "ou_user" },
+        action: {
+          tag: "button",
+          name: "larkway_question_form_submit",
+          value: { kind: "question_form", token: "tok_1", larkway_thread_id: "om_root_1" },
+        },
+        raw: { event_id: "ev_1", action: { form_value: {} } },
+      };
+      handlers["cardAction"]!(emptyEvt);
+      // Duplicate WS redelivery with SAME event_id ev_1 is deduped
+      handlers["cardAction"]!(emptyEvt);
+
+      // 2) Second click after user fills form (NEW event_id ev_2) passes through!
+      handlers["cardAction"]!({
+        messageId: "om_form_card",
+        chatId: "oc_1",
+        operator: { openId: "ou_user" },
+        action: {
+          tag: "button",
+          name: "larkway_question_form_submit",
+          value: { kind: "question_form", token: "tok_1", larkway_thread_id: "om_root_1" },
+        },
+        raw: { event_id: "ev_2", action: { form_value: { q_env: "staging" } } },
+      });
+
+      await new Promise((r) => setTimeout(r, 15));
+      await client.close();
+      await pump;
+
+      expect(received).toHaveLength(2);
+      expect(received[0]!["larkway_form_value"]).toEqual({});
+      expect(received[1]!["larkway_form_value"]).toEqual({ q_env: "staging" });
+    } finally {
+      vi.doUnmock("@larksuiteoapi/node-sdk");
+      vi.resetModules();
+    }
+  });
+
+  it("installQuestionFormResubmitAllowance returns false safely when SDK shape lacks seenCache", () => {
+    expect(installQuestionFormResubmitAllowance(null)).toBe(false);
+    expect(installQuestionFormResubmitAllowance({})).toBe(false);
   });
 });

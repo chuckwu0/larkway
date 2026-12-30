@@ -22,6 +22,7 @@ import {
   resolveStatusBoardPolicy,
   splitStepProgressChip,
 } from "./announcementBoard.js";
+import { recordSilentPatrolCheckin } from "./patrolCheckin.js";
 
 describe("AnnouncementBoardManager & ChannelAnnouncementBoardClient — Bento + Spotlight + 3-Col Linear Dashboard", () => {
   let rootDir: string;
@@ -672,5 +673,49 @@ describe("AnnouncementBoardManager & ChannelAnnouncementBoardClient — Bento + 
       zoneId: "0",
       index: 10,
     });
+  });
+
+  it("reflects silent patrol check-in notes and silentFilteredCount from patrol-health.json without double-counting", async () => {
+    const store = await SessionStore.load(join(rootDir, "sessions-patrol.json"));
+    const lobbyDir = join(rootDir, "lobby-oc_patrol_board");
+    const patrolPath = join(lobbyDir, ".larkway", "patrol-health.json");
+    await recordSilentPatrolCheckin(patrolPath, {
+      note: "全部接口 P99 正常，无误报",
+      ok: true,
+      timestamp: 1_700_000_120_000,
+    });
+
+    const snapshots: string[] = [];
+    const client: OutboundAnnouncementBoardClient = {
+      getAnnouncementMeta: async () => ({ announcementType: "docx", revisionId: 1 }),
+      replaceManagedAnnouncementBoard: async (_chatId, payload) => {
+        snapshots.push(JSON.stringify(payload));
+      },
+    };
+
+    const board = new AnnouncementBoardManager({
+      botId: "bot-patrol",
+      sessionStore: store,
+      client,
+      resolveLobbyDir: () => lobbyDir,
+      getChatPolicy: () => ({ enabled: true, maxClosed: 3 }),
+      throttleMs: 0,
+    });
+
+    await board.refreshNow("oc_patrol_board");
+    expect(snapshots).toHaveLength(1);
+    expect(snapshots[0]).toContain("全部接口 P99 正常，无误报");
+    expect(snapshots[0]).toContain("静默过滤 ");
+    expect(snapshots[0]).toContain("\"content\":\"1\"");
+
+    // notePatrolHeartbeat increments state.silentFilteredCount to 1 — Math.max(1, 1) stays 1 (no double-count)
+    await board.notePatrolHeartbeat({
+      chatId: "oc_patrol_board",
+      silentSuppressed: true,
+      summary: "全部接口 P99 正常，无误报",
+    });
+    const latest = snapshots[snapshots.length - 1]!;
+    expect(latest).toContain("\"content\":\"1\"");
+    expect(latest).not.toContain("\"content\":\"2\"");
   });
 });

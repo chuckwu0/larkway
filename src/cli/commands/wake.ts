@@ -31,7 +31,7 @@ import type { CliContext } from "../types.js";
 const USAGE = `larkway wake — 给 bot 挂一次性闹钟(哑闹钟;到点 bridge 本地唤醒该 bot,docs/schedule.md)
 
 用法:
-  larkway wake <botId> --at <时间> --prompt "<唤醒指令>" [--note "<标签>"] [--chat <oc_...>] [--anchor <om_...>] [--display-text "<对外摘要>"] [--silent-triage] [--expire-after <分钟>]
+  larkway wake <botId> --at <时间> --prompt "<唤醒指令>" [--note "<标签>"] [--chat <oc_...>] [--thread <om_...>] [--anchor <om_...>] [--display-text "<对外摘要>"] [--silent-triage] [--expire-after <分钟>]
   larkway wake <botId> --list
 
 参数:
@@ -39,6 +39,7 @@ const USAGE = `larkway wake — 给 bot 挂一次性闹钟(哑闹钟;到点 brid
   --prompt        唤醒轮次收到的指令原文(bridge 不解释内容)
   --note          镜像消息和日志里的简短标签
   --chat          目标群 chat_id;缺省用 bot yaml 的 schedule_chat_id
+  --thread        关联的飞书话题根消息 ID(om_...,即 Larkway thread_id,非 omt_...);话题结案时自动清理未触发闹钟,并按话题隔离熔断计数
   --anchor        复用群里已发出的真实飞书消息 ID(om_...)作为唤醒锚点,不再额外发闹钟镜像贴
   --display-text  发闹钟镜像贴时对外展示的简短摘要(替代完整 --prompt,避免把内部提示词刷进群)
   --silent-triage 静默预研判模式:不预先发闹钟贴;若 agent 判为无需打扰则 0 发消息,确认真风险再发一条精简主群结论
@@ -51,6 +52,7 @@ interface ParsedArgs {
   prompt?: string;
   note?: string;
   chat?: string;
+  thread?: string;
   anchor?: string;
   displayText?: string;
   silentTriage: boolean;
@@ -74,6 +76,10 @@ function parseArgs(args: string[]): ParsedArgs {
         break;
       case "--chat":
         out.chat = args[++i];
+        break;
+      case "--thread":
+      case "--thread-id":
+        out.thread = args[++i];
         break;
       case "--anchor":
         out.anchor = args[++i];
@@ -147,7 +153,13 @@ export async function run(ctx: CliContext, args: string[]): Promise<number> {
     } catch {
       /* no wakes dir yet — empty list */
     }
-    const entries: Array<{ file: string; at?: string; note?: string; prompt?: string }> = [];
+    const entries: Array<{
+      file: string;
+      at?: string;
+      note?: string;
+      thread_id?: string;
+      prompt?: string;
+    }> = [];
     for (const f of files) {
       try {
         const raw = JSON.parse(await readFile(path.join(wakesDir, f), "utf8")) as Record<string, unknown>;
@@ -155,6 +167,9 @@ export async function run(ctx: CliContext, args: string[]): Promise<number> {
           file: f,
           at: typeof raw["at"] === "string" ? (raw["at"] as string) : undefined,
           note: typeof raw["note"] === "string" ? (raw["note"] as string) : undefined,
+          ...(typeof raw["thread_id"] === "string" && raw["thread_id"].trim()
+            ? { thread_id: raw["thread_id"].trim() }
+            : {}),
           prompt: typeof raw["prompt"] === "string" ? (raw["prompt"] as string) : undefined,
         });
       } catch {
@@ -167,7 +182,10 @@ export async function run(ctx: CliContext, args: string[]): Promise<number> {
       ui.print(`bot "${parsed.botId}" 没有待触发的一次性闹钟`);
     } else {
       for (const e of entries) {
-        ui.print(`${e.at ?? "?"}  ${e.note ?? ""}  ${e.prompt ? e.prompt.slice(0, 60) : "(unreadable)"}  [${e.file}]`);
+        const threadTag = e.thread_id ? ` [thread:${e.thread_id}]` : "";
+        ui.print(
+          `${e.at ?? "?"}  ${e.note ?? ""}  ${e.prompt ? e.prompt.slice(0, 60) : "(unreadable)"}${threadTag}  [${e.file}]`,
+        );
       }
     }
     return 0;
@@ -204,6 +222,14 @@ export async function run(ctx: CliContext, args: string[]): Promise<number> {
     return 1;
   }
 
+  const threadId = parsed.thread?.trim();
+  if (parsed.thread !== undefined && (!threadId || !/^om_[A-Za-z0-9_-]+$/.test(threadId))) {
+    ui.failure(
+      `--thread 必须是合法的飞书话题根消息 ID(om_...,请传 Larkway 的 thread_id 而非 omt_...): "${parsed.thread}"`,
+    );
+    return 1;
+  }
+
   if (parsed.anchor && !/^om_[A-Za-z0-9_-]+$/.test(parsed.anchor)) {
     ui.failure(`--anchor 必须是合法飞书消息 ID(om_...): "${parsed.anchor}"`);
     return 1;
@@ -217,6 +243,7 @@ export async function run(ctx: CliContext, args: string[]): Promise<number> {
     prompt: parsed.prompt,
     ...(parsed.note ? { note: parsed.note } : {}),
     ...(parsed.chat ? { chat_id: parsed.chat } : {}),
+    ...(threadId ? { thread_id: threadId } : {}),
     ...(parsed.anchor ? { anchor_message_id: parsed.anchor } : {}),
     ...(parsed.displayText ? { display_text: parsed.displayText } : {}),
     ...(parsed.silentTriage ? { silent_triage: true } : {}),
@@ -230,7 +257,14 @@ export async function run(ctx: CliContext, args: string[]): Promise<number> {
   await writeFile(file, JSON.stringify(wake, null, 2), "utf8");
 
   if (flags.json) {
-    ui.emitJson({ ok: true, botId: parsed.botId, id, at: atIso, file });
+    ui.emitJson({
+      ok: true,
+      botId: parsed.botId,
+      id,
+      at: atIso,
+      ...(threadId ? { thread_id: threadId } : {}),
+      file,
+    });
   } else {
     ui.success(`已挂闹钟:${atIso} 唤醒 "${parsed.botId}"${parsed.note ? `(${parsed.note})` : ""}`);
     ui.print(`bridge 下个 tick(≤30s)接手;取消 = 删除 ${file}`);

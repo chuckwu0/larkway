@@ -7,6 +7,7 @@ import {
   splitOverflowMarkdownChunks,
   CARDKIT_FOOTER_ELEMENT_ID,
   CARDKIT_FINAL_ELEMENT_ID,
+  CARDKIT_QUESTION_FORM_ELEMENT_ID,
   CARDKIT_COT_PANEL_ELEMENT_ID,
   CARDKIT_COT_INNER_ELEMENT_ID,
   MAX_CARD_BYTES,
@@ -209,5 +210,136 @@ describe("cardkitSurface", () => {
     const prefix = shown.slice(0, suffixIdx);
     const chunks = splitOverflowMarkdownChunks(built.overflowText!, 12_000, 4);
     expect(prefix + chunks.join("")).toBe(original);
+  });
+
+  it("renders orange ⏸ 等待确认 header and native CardKit 2.0 form container when questions are provided", () => {
+    const card = buildCardKitFinalCard({
+      finalText: "请确认以下发布细节：",
+      choicePrompt: "完成后点击提交（@Dave(ou_test_user_4321)）",
+      threadId: "om_topic_9",
+      chatType: "group",
+      questionForm: {
+        submit_label: "提交发布确认",
+        allow_note: true,
+        questions: [
+          {
+            id: "target",
+            prompt: "目标集群",
+            allow_skip: false,
+            options: [
+              { label: "灰度集群", value: "canary", recommended: true },
+              { label: "全量集群", value: "all" },
+            ],
+          },
+          {
+            id: "rollback",
+            prompt: "异常自动回滚",
+            options: [{ label: "开启", value: "on" }, { label: "关闭", value: "off" }],
+          },
+        ],
+      },
+    });
+
+    expect(card["header"]).toEqual({
+      title: { tag: "plain_text", content: "⏸ 等待确认" },
+      template: "orange",
+    });
+
+    const els = elements(card);
+    const promptEl = els.find(
+      (el) => el["tag"] === "markdown" && String(el["content"]).includes("完成后点击提交"),
+    );
+    expect(promptEl?.["content"]).toBe("完成后点击提交（@Dave）");
+
+    const formEl = els.find((el) => el["tag"] === "form");
+    expect(formEl).toBeDefined();
+    expect(formEl!["element_id"]).toBe(CARDKIT_QUESTION_FORM_ELEMENT_ID);
+    expect(formEl!["name"]).toBe("larkway_question_form");
+
+    const formChildren = formEl!["elements"] as Array<Record<string, unknown>>;
+    const submitBtn = formChildren.find((el) => el["tag"] === "button");
+    expect(submitBtn).toMatchObject({
+      tag: "button",
+      name: "larkway_question_form_submit",
+      form_action_type: "submit",
+      text: { tag: "plain_text", content: "提交发布确认" },
+      behaviors: [
+        {
+          type: "callback",
+          value: {
+            kind: "question_form",
+            token: expect.stringMatching(/^[0-9a-f]{24}$/),
+            larkway_thread_id: "om_topic_9",
+          },
+        },
+      ],
+    });
+    expect(els.some((el) => el["tag"] === "column_set")).toBe(false);
+  });
+
+  it("keeps the question form intact under MAX_CARD_BYTES when finalText or choicePrompt overflows", () => {
+    const longAnswer = Array.from({ length: 1200 }, (_, i) => `行 ${i + 1}：超长说明文本用于触发 30KB 截断逻辑。`).join("\n");
+    const built = buildCardKitFinalCardWithOverflow({
+      finalText: longAnswer,
+      threadId: "om_long_1",
+      questions: [
+        {
+          id: "env",
+          prompt: "选择环境",
+          options: [
+            { label: "测试", value: "staging", recommended: true },
+            { label: "线上", value: "prod" },
+          ],
+        },
+      ],
+    });
+
+    expect(Buffer.byteLength(JSON.stringify(built.card), "utf8")).toBeLessThanOrEqual(MAX_CARD_BYTES);
+    expect(built.overflowText).toBeTruthy();
+    expect(elements(built.card).some((el) => el["tag"] === "form")).toBe(true);
+
+    // Oversized choicePrompt sheds prompt to overflowText while keeping both answer and form intact
+    const hugePrompt = "背景".repeat(6_000);
+    const builtHugePrompt = buildCardKitFinalCardWithOverflow({
+      finalText: "简短摘要",
+      choicePrompt: hugePrompt,
+      questions: [
+        {
+          id: "confirm",
+          prompt: "是否继续",
+          options: [{ label: "继续" }, { label: "取消" }],
+        },
+      ],
+    });
+    expect(Buffer.byteLength(JSON.stringify(builtHugePrompt.card), "utf8")).toBeLessThanOrEqual(MAX_CARD_BYTES);
+    expect(elements(builtHugePrompt.card).some((el) => el["tag"] === "form")).toBe(true);
+    expect(builtHugePrompt.overflowText).toContain(hugePrompt);
+  });
+
+  it("enforces CardKit 2.0 50-component cap while keeping 10-question form intact", () => {
+    const questions = Array.from({ length: 10 }, (_, i) => ({
+      id: `q${i + 1}`,
+      prompt: `问题 ${i + 1}`,
+      options: [{ label: "A" }, { label: "B" }],
+    }));
+    const images = Array.from({ length: 30 }, (_, i) => ({
+      img_key: `img_v3_${i}`,
+      alt: `图 ${i}`,
+      mode: "fit_horizontal" as const,
+      preview: true,
+    }));
+
+    const card = buildCardKitFinalCard({
+      finalText: "主结论",
+      imageBlocks: images,
+      questions,
+    });
+    const els = elements(card);
+    expect(els.some((el) => el["tag"] === "form")).toBe(true);
+    const totalComponents = els.reduce((acc, el) => {
+      const nested = Array.isArray(el["elements"]) ? el["elements"].length : 0;
+      return acc + 1 + nested;
+    }, 0);
+    expect(totalComponents).toBeLessThanOrEqual(50);
   });
 });

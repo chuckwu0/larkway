@@ -804,15 +804,19 @@ describe("WP-10: every exit of a model-first turn waits for its card (no orphan 
     // Same settle as a crash mid-run today: the agent run did not complete.
     expect(outcomes).toEqual([{ id: "om_test_reply", outcome: "unhandled", replay: true }]);
     expectCardFinalized(log);
-    expect(cardKit.afterCreate.join("\n")).toContain("scripted runner: stream died");
+    expect(cardKit.afterCreate.join("\n")).toContain("本轮未能完成");
+    expect(cardKit.afterCreate.join("\n")).not.toContain("scripted runner: stream died");
     expect(events.at(-1)?.status).toBe("failed");
+    expect(events.at(-1)?.reason).toContain("scripted runner: stream died");
   });
 
   it("run() throwing before the card exists: the card is finalized as a failure", async () => {
-    const { log, cardKit, outcomes } = await gatedTurn([{ throwOnRun: true }], "run:1");
+    const { log, cardKit, outcomes, events } = await gatedTurn([{ throwOnRun: true }], "run:1");
     expect(outcomes).toEqual([{ id: "om_test_reply", outcome: "unhandled", replay: true }]);
     expectCardFinalized(log);
-    expect(cardKit.afterCreate.join("\n")).toContain("scripted runner: spawn failed");
+    expect(cardKit.afterCreate.join("\n")).toContain("本轮未能完成");
+    expect(cardKit.afterCreate.join("\n")).not.toContain("scripted runner: spawn failed");
+    expect(events.at(-1)?.reason).toContain("scripted runner: spawn failed");
   });
 
   it("/stop before the card exists: the runner is killed and the card says it was stopped", async () => {
@@ -999,7 +1003,8 @@ describe("WP-10: every exit of a model-first turn waits for its card (no orphan 
     expect(captured).toHaveLength(0);
     expect(outcomes).toEqual([{ id: "om_test_reply", outcome: "unhandled", replay: true }]);
     expectCardFinalized(log);
-    expect(cardKit.afterCreate.join("\n")).toMatch(/ENOTDIR|EEXIST/);
+    expect(cardKit.afterCreate.join("\n")).toContain("本轮未能完成");
+    expect(cardKit.afterCreate.join("\n")).not.toMatch(/ENOTDIR|EEXIST/);
   });
 });
 

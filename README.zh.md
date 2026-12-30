@@ -30,6 +30,22 @@ Larkway 让这个 bot 的安装和持久运行变得简单：在一台常开的�
 
 ---
 
+## 适合什么时候用 —— 以及什么时候不该用
+
+**适合用 Larkway：**
+
+- 团队日常协作就在 **飞书 / Lark** 里，希望直接沿用 **话题 = Session**（以及面向作战小群的内置 `📢 群公告` 驻场看板），不想再引入一套新的网页工单系统或账号体系。
+- 想复用本机已有的编程 CLI 与订阅（**Claude Code、Codex、Antigravity / Gemini**，或通过 **`pi`** 接入自带模型），直接对接真实代码仓库、skills 和 `AGENTS.md` / `CLAUDE.md`。
+- 希望代码、工作区和凭据留在**自己的机器或内网 VPC**，仅通过纯出网 WebSocket 连飞书（无需暴露公网 webhook 端口）。
+
+**不适合用 Larkway：**
+
+- 想要一个 **独立的 Linear / Jira 式网页工单系统**、看板产品或跨组织 SaaS 协作平台 —— Larkway 刻意留在飞书原生协作内，不另造第二套协作空间。
+- 想要 **单一厂商的封闭云端 IDE 或开箱即用的多租户云沙箱** —— Larkway 是跑在宿主机用户权限下的薄通道，OS / 容器 / VM 级隔离需由部署方配置（详见 [docs/security-model.md](docs/security-model.md)）。
+- 想要把 **固定业务编排流水线写死在 bridge 里** —— Larkway 只做薄通道，工作流、审批习惯和仓库操作全部归 Agent 的指南、skills 与工具。
+
+---
+
 ## 工作原理
 
 ```
@@ -132,6 +148,8 @@ Larkway 在**你自己的机器上，以你的系统用户权限**运行真实�
 - 有写代码能力的 bot 建议对接可评审、可回滚的仓库（如通过 PR/MR 流程），不要把高危生产凭据直接暴露在宿主机环境变量中。
 - `~/.larkway/.env` 中的密钥由同一台宿主机上的所有 bot 共享，任何可读宿主目录的 Agent 都能访问；不要把低信任开放群的 bot 与高价值生产凭据混部在同一宿主机。
 - 默认每个 bot 使用独立的 lark-cli 配置目录（`~/.larkway/<botId>/lark-cli/`）及自身应用 profile，不继承宿主个人登录态（显式 `lark_cli_isolated: false` 保留旧共享行为）。这是身份配置隔离，不是 OS 沙箱。
+
+完整的安全模型 —— 包括推荐的 OS 用户 / 容器 / VM 隔离分层、飞书应用身份（`tenant_access_token`）边界、订阅鉴权与环境变量剥离、四底座权限模式真实映射表以及 BYO 工作区零覆盖边界 —— 请阅读 **[docs/security-model.md](docs/security-model.md)**。
 
 ---
 
@@ -238,6 +256,7 @@ scope 是否健康）。完整设计、配置项、平台事实排查记录见�
 
 | 主题 | 文件 |
 |---|---|
+| 安全模型（执行边界、身份隔离、权限矩阵与 BYO 边界） | [docs/security-model.md](docs/security-model.md) |
 | 架构图 + 模块 I/O | [docs/architecture.md](docs/architecture.md) |
 | Agent 能力模型（L0–L3） | [docs/agent-capability-model.md](docs/agent-capability-model.md) |
 | Agent workspace 运行时（v0.3） | [docs/agent-workspace.md](docs/agent-workspace.md) |

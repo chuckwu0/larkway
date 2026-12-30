@@ -30,6 +30,16 @@ const DEFAULT_POLL_INTERVAL_MS = 5_000;
 const DEFAULT_SWARM_PROGRESS_INTERVAL_MS = 15_000;
 const MIN_SUBSTANTIVE_FINAL_CHARS = 40;
 const MAX_TRACKED_SUBAGENTS = 12;
+
+/**
+ * Warning line emitted by `agy 1.5+` when the model returns invalid/empty
+ * output and `agy` retries automatically. Never a valid final answer.
+ */
+export const AGY_EMPTY_OUTPUT_RETRY_NOTICE = "⚠ Model produced invalid output.";
+
+export function isAntigravityRetryNotice(text: string): boolean {
+  return text.trim() === AGY_EMPTY_OUTPUT_RETRY_NOTICE;
+}
 const SUBAGENT_CREATED_RE =
   /Created the following subagent:\s*\{[^}]*"conversationId"\s*:\s*"([a-zA-Z0-9._-]+)"/s;
 const CHILD_CONVERSATION_ID_RE =
@@ -176,9 +186,11 @@ export function classifyPlannerResponse(
     (LEADING_PROVISIONAL_WAIT_RE.test(head) ||
       (trimmed.length < 240 && TRAILING_PROVISIONAL_WAIT_RE.test(tail)));
 
+  const isRetryNotice = isAntigravityRetryNotice(trimmed);
   const isSubstantiveFinal =
-    status === "DONE" &&
+    status.toUpperCase() === "DONE" &&
     !hasToolCalls &&
+    !isRetryNotice &&
     (hasExplicitAnswerMarker ||
       (trimmed.length >= MIN_SUBSTANTIVE_FINAL_CHARS && !looksProvisionalWait));
 
@@ -204,6 +216,8 @@ export interface TranscriptTailOptions {
   getStdoutWatermark?: () => number;
   /** Called before emitting a new planner step so earlier open stdout tools can settle. */
   onPlannerStep?: (stepIndex: number) => void;
+  /** Called whenever a `USER_INPUT` record is observed in `transcript.jsonl` (even <= watermark). */
+  onUserInput?: (content: string, stepIndex?: number) => void;
   /** Returns true when stdout has been quiet long enough to engage sideband polling. */
   isStdoutSilent: () => boolean;
   onEvent: (event: AgentStreamEvent) => void;
@@ -647,21 +661,29 @@ export class AntigravityTranscriptTailer {
     const nowMs = this.opts.now?.() ?? Date.now();
     const stepIndex = typeof entry.step_index === "number" ? entry.step_index : undefined;
     const type = typeof entry.type === "string" ? entry.type : "";
+    const upperType = type.trim().toUpperCase();
+
+    // Always report USER_INPUT text to live-steering receipt observers, even if
+    // stdout already reported the step_index (stdout often omits the text body).
+    if (upperType === "USER_INPUT" && typeof entry.content === "string") {
+      this.opts.onUserInput?.(entry.content, stepIndex);
+    }
 
     // Always track latest transcript state monotonically (even for steps already
     // emitted on stdout) so ExitStallGuard can observe whether the turn's latest
     // step is a completed final PLANNER_RESPONSE without re-emitting duplicate events.
     if (stepIndex === undefined || stepIndex >= this.maxTrackedStepIndex) {
       if (stepIndex !== undefined) this.maxTrackedStepIndex = stepIndex;
-      if (type === "PLANNER_RESPONSE") {
+      if (upperType === "PLANNER_RESPONSE") {
         const snap = classifyPlannerResponse(entry, nowMs);
         this.lastFinalPlannerResponse = snap.isSubstantiveFinal ? snap : undefined;
         if (
           stepIndex !== undefined &&
           !snap.hasToolCalls &&
           typeof entry.status === "string" &&
-          entry.status === "DONE" &&
-          typeof entry.content === "string"
+          entry.status.trim().toUpperCase() === "DONE" &&
+          typeof entry.content === "string" &&
+          !isAntigravityRetryNotice(entry.content)
         ) {
           const head = normalizeSliceHead(entry.content);
           if (head.length >= SLICE_HEAD_MIN_CHARS) {
@@ -671,9 +693,9 @@ export class AntigravityTranscriptTailer {
             });
           }
         }
-      } else if (type === "GENERIC" || type === "SYSTEM_MESSAGE" || type === "USER_INPUT") {
+      } else if (upperType !== "" && upperType !== "CHECKPOINT") {
         this.lastFinalPlannerResponse = undefined;
-        if (type === "GENERIC" && typeof entry.content === "string") {
+        if (upperType === "GENERIC" && typeof entry.content === "string") {
           for (const childId of extractChildConversationIds(entry.content)) {
             this.trackSubagent(childId);
           }
@@ -687,12 +709,12 @@ export class AntigravityTranscriptTailer {
       this.emittedSteps.add(stepIndex);
     }
 
-    if (type === "USER_INPUT") return 0;
+    if (upperType === "USER_INPUT") return 0;
     this.lastActivityAtMs = nowMs;
 
     let emitted = 0;
 
-    if (type === "PLANNER_RESPONSE") {
+    if (upperType === "PLANNER_RESPONSE") {
       if (stepIndex !== undefined) this.opts.onPlannerStep?.(stepIndex);
       emitted += this.releaseOpenTailTools(stepIndex);
 
@@ -722,11 +744,13 @@ export class AntigravityTranscriptTailer {
       return emitted;
     }
 
-    if (type === "GENERIC") {
+    if (upperType === "GENERIC") {
       const status = typeof entry.status === "string" ? entry.status : "";
+      const upperStatus = status.trim().toUpperCase();
       const content = typeof entry.content === "string" ? entry.content : "";
-      const backgrounded = status === "RUNNING" && content.includes("Tool is running as a background task");
-      if ((status === "DONE" || backgrounded) && this.openTailTools > 0) {
+      const terminal = upperStatus === "DONE" || upperStatus === "ERROR";
+      const backgrounded = upperStatus === "RUNNING" && content.includes("Tool is running as a background task");
+      if ((terminal || backgrounded) && this.openTailTools > 0) {
         this.openTailTools -= 1;
         this.opts.onEvent({
           type: "tool_result",
@@ -741,10 +765,10 @@ export class AntigravityTranscriptTailer {
       return 1;
     }
 
-    if (type === "SYSTEM_MESSAGE" || type === "CHECKPOINT") {
+    if (upperType === "SYSTEM_MESSAGE" || upperType === "CHECKPOINT") {
       this.opts.onEvent({
         type: "raw",
-        raw: { source: "transcript_tail", step_index: stepIndex, type },
+        raw: { source: "transcript_tail", step_index: stepIndex, type: upperType },
       });
       return 1;
     }

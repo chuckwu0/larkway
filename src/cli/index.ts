@@ -36,6 +36,10 @@ import { run as uiRun } from "./commands/ui.js";
 import { run as dogfoodRun } from "./commands/dogfood.js";
 import { run as tasklistInitRun } from "./commands/tasklistInit.js";
 import { run as wakeRun } from "./commands/wake.js";
+import {
+  AGY_HOOK_RELAY_SUBCOMMAND,
+  run as agyHookRelayRun,
+} from "./commands/agyHookRelay.js";
 
 // ---------------------------------------------------------------------------
 // Command table
@@ -60,6 +64,7 @@ const COMMANDS: Record<string, CommandRun> = {
   ui: uiRun,
   "tasklist-init": tasklistInitRun,
   wake: wakeRun,
+  [AGY_HOOK_RELAY_SUBCOMMAND]: agyHookRelayRun,
 };
 
 const USAGE = `larkway — Feishu ↔ local CLI agent bridge host manager

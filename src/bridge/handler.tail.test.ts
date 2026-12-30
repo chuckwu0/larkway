@@ -679,7 +679,8 @@ describe("WP-8: handoff mirror posts run alongside the final card", () => {
     expect(outcomes).toEqual(["unhandled:om_test_new"]);
     expect(log.filter((l) => l === "mirror")).toHaveLength(2);
     expect(failureCards).toHaveLength(1);
-    expect(failureCards[0]!.failureReason).toContain("legacy card: finalize failed");
+    expect(failureCards[0]!.failureReason).toContain("本轮执行遇到未分类异常");
+    expect(failureCards[0]!.failureReason).toContain("unknown");
     expect(failureCards[0]!.failureReason).toMatch(/\n\n已交接给 Peer、Other$/);
   });
 
@@ -700,7 +701,8 @@ describe("WP-8: handoff mirror posts run alongside the final card", () => {
     expect(outcomes).toEqual(["unhandled:om_test_new"]);
     expect(log).not.toContain("mirror");
     expect(failureCards).toHaveLength(1);
-    expect(failureCards[0]!.failureReason).toContain("legacy card: finalize failed");
+    expect(failureCards[0]!.failureReason).toContain("本轮执行遇到未分类异常");
+    expect(failureCards[0]!.failureReason).toContain("unknown");
     expect(failureCards[0]!.failureReason).not.toContain("已交接给");
   });
 

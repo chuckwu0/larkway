@@ -1329,12 +1329,17 @@ async function runV2Mode({
       return reloadInFlight;
     };
 
+    let schedulerRef: BotScheduler | undefined;
     const handler = new BridgeHandler({
       client,
       cardRenderer,
       sessionStore,
       conventions,
       reloadRuntimeConfig: refreshRuntimeConfig,
+      onHumanActivity: (chatId, threadId) => {
+        schedulerRef?.recordHumanActivity(chatId, threadId);
+      },
+      onTopicClosed: async (threadId) => schedulerRef?.cancelWakesForThread(threadId),
       permissionsAllowExtra: configJson.permissions.allowExtra,
       // Unset → handler defaults to bypassPermissions (aligns Claude with Codex
       // full-host posture); set to acceptEdits/ask to tighten via config.
@@ -1461,10 +1466,40 @@ async function runV2Mode({
         bot.id,
       ),
       log: (line) => console.log(`[schedule] ${line}`),
-      fire: async ({ prompt, note, chatId, source, id, occurrence, anchorMessageId, displayText, silentTriage }) => {
+      onCircuitBreakerPause: async (pauseEvt) => {
+        try {
+          const postClientOut = client.outboundPostClient();
+          const idempotencyKey = safeIdempotencyKey(
+            `schedule-pause:${bot.id}:${pauseEvt.chatId}:${pauseEvt.threadId ?? "chat"}:${pauseEvt.pausedAt}`,
+          );
+          if (pauseEvt.threadId && /^om_[A-Za-z0-9_-]+$/.test(pauseEvt.threadId)) {
+            await postClientOut.createPostReply(
+              pauseEvt.threadId,
+              buildPostContent({ text: pauseEvt.noticeText }),
+              { replyInThread: true, idempotencyKey },
+            );
+          } else {
+            await postClientOut.createPost(
+              pauseEvt.chatId,
+              buildPostContent({ text: pauseEvt.noticeText }),
+              { idempotencyKey },
+            );
+          }
+        } catch (err) {
+          console.warn(
+            `[schedule] bot "${bot.id}": circuit-breaker pause notice failed (${pauseEvt.chatId}):`,
+            err,
+          );
+        }
+      },
+      fire: async ({ prompt, note, chatId, threadId, source, id, occurrence, anchorMessageId, displayText, silentTriage }) => {
         const validAnchor =
           typeof anchorMessageId === "string" && /^om_[A-Za-z0-9_-]+$/.test(anchorMessageId)
             ? anchorMessageId
+            : undefined;
+        const validThreadAnchor =
+          typeof threadId === "string" && /^om_[A-Za-z0-9_-]+$/.test(threadId)
+            ? threadId
             : undefined;
         if (validAnchor) {
           // Reuse an already-posted real Feishu message as the wake anchor so
@@ -1499,6 +1534,26 @@ async function runV2Mode({
               chat_type: "group",
               larkway_trigger_type: "schedule",
               larkway_silent_triage: true,
+              sender_id: SCHEDULE_SENDER_ID,
+              content: JSON.stringify({ text: prompt }),
+              create_time: String(Date.now()),
+            },
+            "schedule",
+          );
+        }
+        if (validThreadAnchor) {
+          // One-shot wake explicitly bound to an existing topic (`--thread om_...`):
+          // resume that topic directly without spawning a duplicate top-level topic.
+          const syntheticWakeId = `synthetic-wake-${safeIdempotencyKey(`schedule:${bot.id}:${id}:${occurrence}`)}`;
+          return client.ingestLocalEvent(
+            {
+              message_id: syntheticWakeId,
+              reply_anchor_message_id: validThreadAnchor,
+              root_id: validThreadAnchor,
+              thread_id: validThreadAnchor,
+              chat_id: chatId,
+              chat_type: "group",
+              larkway_trigger_type: "schedule",
               sender_id: SCHEDULE_SENDER_ID,
               content: JSON.stringify({ text: prompt }),
               create_time: String(Date.now()),
@@ -1547,6 +1602,7 @@ async function runV2Mode({
         );
       },
     });
+    schedulerRef = scheduler;
     if (!dryRun && process.env["LARKWAY_SCHEDULE"] !== "off") {
       scheduler.start();
       if (scheduler.cronCount > 0) {

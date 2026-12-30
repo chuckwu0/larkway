@@ -1,13 +1,16 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtemp, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { rm } from "node:fs/promises";
 import {
   BotScheduler,
+  cancelWakesForThread,
   cronEntryKey,
   decideCronDue,
   decideOneShotDue,
+  guardrailTargetKey,
+  type CircuitBreakerPauseEvent,
   type FireRequest,
 } from "./scheduler.js";
 
@@ -423,5 +426,377 @@ describe("BotScheduler config hot-reload", () => {
     await scheduler.tickOnce();
     expect(fired).toHaveLength(1);
     expect(fired[0]!.silentTriage).toBe(true);
+  });
+});
+
+describe("BotScheduler circuit-breaker guardrails", () => {
+  it("pauses a self-exciting one-shot wake loop after 5 consecutive unattended wakes, emits a single notice, and resumes on human activity", async () => {
+    const wakesDir = path.join(botDir, "wakes");
+    await mkdir(wakesDir, { recursive: true });
+    let nowMs = Date.parse("2026-07-17T08:00:00Z");
+    const fired: FireRequest[] = [];
+    const pauses: CircuitBreakerPauseEvent[] = [];
+
+    const scheduler = new BotScheduler({
+      botId: "test-bot",
+      botDir,
+      schedules: [],
+      defaultChatId: "oc_loop",
+      now: () => new Date(nowMs),
+      log: () => undefined,
+      onCircuitBreakerPause: (ev) => {
+        pauses.push(ev);
+      },
+      fire: async (req) => {
+        fired.push(req);
+        return true;
+      },
+    });
+
+    // Fire 5 consecutive one-shot wakes bound to thread A with zero human replies
+    for (let i = 1; i <= 5; i++) {
+      nowMs += 60_000;
+      await writeFile(
+        path.join(wakesDir, `wake-${i}.json`),
+        JSON.stringify({
+          at: new Date(nowMs - 1_000).toISOString(),
+          prompt: `loop turn ${i}`,
+          thread_id: "om_thread_a",
+        }),
+        "utf8",
+      );
+      await scheduler.tickOnce();
+    }
+    expect(fired).toHaveLength(5);
+    expect(fired[0]?.threadId).toBe("om_thread_a");
+    expect(pauses).toHaveLength(0);
+
+    // 6th wake on thread A trips the circuit breaker (paused, kept queued, single pause notice)
+    nowMs += 60_000;
+    await writeFile(
+      path.join(wakesDir, "wake-6.json"),
+      JSON.stringify({
+        at: new Date(nowMs - 1_000).toISOString(),
+        prompt: "loop turn 6",
+        thread_id: "om_thread_a",
+      }),
+      "utf8",
+    );
+    await scheduler.tickOnce();
+    expect(fired).toHaveLength(5);
+    expect(pauses).toHaveLength(1);
+    expect(pauses[0]).toMatchObject({
+      chatId: "oc_loop",
+      threadId: "om_thread_a",
+      source: "oneshot",
+      reason: "unattended_loop",
+      consecutiveUnattended: 5,
+    });
+    expect(await readdir(wakesDir)).toEqual(["wake-6.json"]);
+
+    // Subsequent ticks while paused do NOT emit duplicate pause notices
+    nowMs += 30_000;
+    await scheduler.tickOnce();
+    expect(fired).toHaveLength(5);
+    expect(pauses).toHaveLength(1);
+
+    // Unrelated thread B in the same chat is NOT blocked
+    await writeFile(
+      path.join(wakesDir, "wake-other-thread.json"),
+      JSON.stringify({
+        at: new Date(nowMs - 1_000).toISOString(),
+        prompt: "healthy thread B",
+        thread_id: "om_thread_b",
+      }),
+      "utf8",
+    );
+    await scheduler.tickOnce();
+    expect(fired).toHaveLength(6);
+    expect(fired[5]?.threadId).toBe("om_thread_b");
+
+    // Human replies in thread A -> counter resets, pause lifts, wake-6 fires cleanly
+    scheduler.recordHumanActivity("oc_loop", "om_thread_a");
+    nowMs += 30_000;
+    await scheduler.tickOnce();
+    expect(fired).toHaveLength(7);
+    expect(fired[6]?.prompt).toBe("loop turn 6");
+    expect(await readdir(wakesDir)).toEqual([]);
+  });
+
+  it("does NOT break normal standing daily or every-10-min cron schedules when no humans reply", async () => {
+    const key = cronEntryKey(0, { cron: "*/10 * * * *", prompt: "patrol" });
+    let now = new Date(2026, 6, 17, 8, 0, 30);
+    await writeFile(
+      path.join(botDir, "schedule-state.json"),
+      JSON.stringify({
+        version: 1,
+        cron: { [key]: { next_fire_at: new Date(2026, 6, 17, 8, 0, 0).toISOString() } },
+      }),
+      "utf8",
+    );
+    const fired: FireRequest[] = [];
+    const pauses: CircuitBreakerPauseEvent[] = [];
+
+    const scheduler = new BotScheduler({
+      botId: "test-bot",
+      botDir,
+      schedules: [{ cron: "*/10 * * * *", prompt: "patrol", chat_id: "oc_cron" }],
+      now: () => now,
+      log: () => undefined,
+      onCircuitBreakerPause: (ev) => {
+        pauses.push(ev);
+      },
+      fire: async (req) => {
+        fired.push(req);
+        return true;
+      },
+    });
+
+    // Simulate 10 consecutive 10-minute patrols (6/hr <= 12/hr) with zero human activity
+    for (let i = 0; i < 10; i++) {
+      await scheduler.tickOnce();
+      now = new Date(now.getTime() + 10 * 60_000);
+    }
+    expect(fired).toHaveLength(10);
+    expect(pauses).toHaveLength(0);
+  });
+
+  it("pauses runaway high-frequency cron when rolling 1-hour fires exceed maxFiresPerHour and resumes after cooldown", async () => {
+    const key = cronEntryKey(0, { cron: "* * * * *", prompt: "runaway" });
+    let now = new Date(2026, 6, 17, 8, 0, 10);
+    await writeFile(
+      path.join(botDir, "schedule-state.json"),
+      JSON.stringify({
+        version: 1,
+        cron: { [key]: { next_fire_at: new Date(2026, 6, 17, 8, 0, 0).toISOString() } },
+      }),
+      "utf8",
+    );
+    const fired: FireRequest[] = [];
+    const pauses: CircuitBreakerPauseEvent[] = [];
+
+    const scheduler = new BotScheduler(
+      {
+        botId: "test-bot",
+        botDir,
+        schedules: [{ cron: "* * * * *", prompt: "runaway", chat_id: "oc_storm" }],
+        now: () => now,
+        log: () => undefined,
+        onCircuitBreakerPause: (ev) => {
+          pauses.push(ev);
+        },
+        fire: async (req) => {
+          fired.push(req);
+          return true;
+        },
+      },
+      { guardrails: { maxFiresPerHour: 12 } },
+    );
+
+    // 15 minute ticks in a row: first 12 fire, 13th..15th are paused with a SINGLE notice
+    for (let i = 0; i < 15; i++) {
+      await scheduler.tickOnce();
+      now = new Date(now.getTime() + 60_000);
+    }
+    expect(fired).toHaveLength(12);
+    expect(pauses).toHaveLength(1);
+    expect(pauses[0]).toMatchObject({
+      chatId: "oc_storm",
+      source: "cron",
+      reason: "rate_limit",
+      firesInWindow: 12,
+      maxFiresPerHour: 12,
+    });
+
+    // Advance past the rolling 1-hour window -> rate_limit auto-lifts and resumes
+    now = new Date(2026, 6, 17, 9, 5, 10);
+    await writeFile(
+      path.join(botDir, "schedule-state.json"),
+      JSON.stringify({
+        ...(JSON.parse(await readFile(path.join(botDir, "schedule-state.json"), "utf8")) as object),
+        cron: { [key]: { next_fire_at: new Date(2026, 6, 17, 9, 5, 0).toISOString() } },
+      }),
+      "utf8",
+    );
+    await scheduler.tickOnce();
+    expect(fired).toHaveLength(13);
+  });
+
+  it("persists guardrail counters across scheduler restarts and honors recordHumanActivity before first tick", async () => {
+    const wakesDir = path.join(botDir, "wakes");
+    await mkdir(wakesDir, { recursive: true });
+    let nowMs = Date.parse("2026-07-17T10:00:00Z");
+
+    const s1 = new BotScheduler(
+      {
+        botId: "test-bot",
+        botDir,
+        schedules: [],
+        defaultChatId: "oc_persist",
+        now: () => new Date(nowMs),
+        log: () => undefined,
+        fire: async () => true,
+      },
+      { guardrails: { maxConsecutiveUnattendedWakes: 2 } },
+    );
+
+    for (let i = 1; i <= 2; i++) {
+      nowMs += 60_000;
+      await writeFile(
+        path.join(wakesDir, `w-${i}.json`),
+        JSON.stringify({ at: new Date(nowMs - 1_000).toISOString(), prompt: `p${i}`, thread_id: "om_t1" }),
+        "utf8",
+      );
+      await s1.tickOnce();
+    }
+
+    // Restart with a fresh BotScheduler reading persisted schedule-state.json
+    const fired2: FireRequest[] = [];
+    const s2 = new BotScheduler(
+      {
+        botId: "test-bot",
+        botDir,
+        schedules: [],
+        defaultChatId: "oc_persist",
+        now: () => new Date(nowMs + 60_000),
+        log: () => undefined,
+        fire: async (req) => {
+          fired2.push(req);
+          return true;
+        },
+      },
+      { guardrails: { maxConsecutiveUnattendedWakes: 2 } },
+    );
+
+    await writeFile(
+      path.join(wakesDir, "w-3.json"),
+      JSON.stringify({ at: new Date(nowMs + 59_000).toISOString(), prompt: "p3", thread_id: "om_t1" }),
+      "utf8",
+    );
+    await s2.tickOnce();
+    expect(fired2).toHaveLength(0); // remembered consecutive=2 across restart!
+    expect(s2.getGuardrailState("oc_persist", "om_t1")?.paused_reason).toBe("unattended_loop");
+
+    // Restart again, call recordHumanActivity BEFORE the first tick -> unblocks cleanly
+    const fired3: FireRequest[] = [];
+    const s3 = new BotScheduler(
+      {
+        botId: "test-bot",
+        botDir,
+        schedules: [],
+        defaultChatId: "oc_persist",
+        now: () => new Date(nowMs + 120_000),
+        log: () => undefined,
+        fire: async (req) => {
+          fired3.push(req);
+          return true;
+        },
+      },
+      { guardrails: { maxConsecutiveUnattendedWakes: 2 } },
+    );
+    s3.recordHumanActivity("oc_persist", "om_t1");
+    await s3.tickOnce();
+    expect(fired3).toHaveLength(1);
+    expect(fired3[0]?.prompt).toBe("p3");
+    expect(guardrailTargetKey("oc_persist", "om_t1")).toBe("oc_persist::om_t1");
+  });
+
+  it("does not spam logs or rewrite schedule-state.json on repeated ticks while paused or on no-op recordHumanActivity", async () => {
+    const wakesDir = path.join(botDir, "wakes");
+    await mkdir(wakesDir, { recursive: true });
+    let nowMs = Date.parse("2026-07-17T12:00:00Z");
+    const logs: string[] = [];
+
+    const scheduler = new BotScheduler(
+      {
+        botId: "test-bot",
+        botDir,
+        schedules: [],
+        defaultChatId: "oc_quiet",
+        now: () => new Date(nowMs),
+        log: (line) => logs.push(line),
+        fire: async () => true,
+      },
+      { guardrails: { maxConsecutiveUnattendedWakes: 1 } },
+    );
+
+    // No-op human activity on a clean scheduler must NOT create schedule-state.json
+    scheduler.recordHumanActivity("oc_unrelated", "om_clean");
+    await scheduler.tickOnce();
+    await expect(stat(path.join(botDir, "schedule-state.json"))).rejects.toThrow();
+
+    // Fire 1 wake, then queue wake 2 to trip the breaker
+    await writeFile(
+      path.join(wakesDir, "w1.json"),
+      JSON.stringify({ at: new Date(nowMs - 1_000).toISOString(), prompt: "p1", thread_id: "om_t" }),
+      "utf8",
+    );
+    await scheduler.tickOnce();
+
+    nowMs += 30_000;
+    await writeFile(
+      path.join(wakesDir, "w2.json"),
+      JSON.stringify({ at: new Date(nowMs - 1_000).toISOString(), prompt: "p2", thread_id: "om_t" }),
+      "utf8",
+    );
+    await scheduler.tickOnce();
+    const pausedLogsAfterTrip = logs.filter((l) => l.includes("circuit breaker PAUSED"));
+    expect(pausedLogsAfterTrip).toHaveLength(1);
+
+    // Stamp schedule-state.json mtime in the past, then run 3 more ticks while still paused
+    // plus an unrelated recordHumanActivity — neither should rewrite the file or emit logs.
+    const stateFile = path.join(botDir, "schedule-state.json");
+    const sentinelTime = new Date("2020-01-01T00:00:00Z");
+    await utimes(stateFile, sentinelTime, sentinelTime);
+
+    scheduler.recordHumanActivity("oc_other_chat", "om_other");
+    for (let i = 0; i < 3; i++) {
+      nowMs += 30_000;
+      await scheduler.tickOnce();
+    }
+
+    const st = await stat(stateFile);
+    expect(st.mtimeMs).toBe(sentinelTime.getTime());
+    expect(logs.filter((l) => l.includes("circuit breaker PAUSED"))).toHaveLength(1);
+  });
+});
+
+describe("cancelWakesForThread", () => {
+  it("removes pending wakes matching thread_id or anchor_message_id while keeping unrelated wakes and ignoring malformed/missing files", async () => {
+    const wakesDir = path.join(botDir, "wakes");
+    // Missing dir returns [] safely
+    expect(await cancelWakesForThread(wakesDir, "om_closed")).toEqual([]);
+
+    await mkdir(wakesDir, { recursive: true });
+    await writeFile(
+      path.join(wakesDir, "wake-by-thread.json"),
+      JSON.stringify({ at: "2026-07-18T00:00:00Z", prompt: "follow up", thread_id: "om_closed" }),
+      "utf8",
+    );
+    await writeFile(
+      path.join(wakesDir, "wake-by-anchor.json"),
+      JSON.stringify({ at: "2026-07-18T00:00:00Z", prompt: "anchored", anchor_message_id: "om_closed" }),
+      "utf8",
+    );
+    await writeFile(
+      path.join(wakesDir, "wake-other.json"),
+      JSON.stringify({ at: "2026-07-18T00:00:00Z", prompt: "other", thread_id: "om_open" }),
+      "utf8",
+    );
+    await writeFile(
+      path.join(wakesDir, "wake-chat-only.json"),
+      JSON.stringify({ at: "2026-07-18T00:00:00Z", prompt: "chat level", chat_id: "oc_1" }),
+      "utf8",
+    );
+    await writeFile(path.join(wakesDir, "wake-corrupt.json"), "{bad json", "utf8");
+
+    // Empty threadId never deletes anything
+    expect(await cancelWakesForThread(wakesDir, "   ")).toEqual([]);
+
+    const removed = await cancelWakesForThread(wakesDir, "om_closed");
+    expect(removed).toEqual(["wake-by-anchor.json", "wake-by-thread.json"]);
+
+    const remaining = (await readdir(wakesDir)).sort();
+    expect(remaining).toEqual(["wake-chat-only.json", "wake-corrupt.json", "wake-other.json"]);
   });
 });

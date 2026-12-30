@@ -1,15 +1,29 @@
-import { appendFile, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentStreamEvent, RunHandle, RunOptions } from "../agent/runner.js";
 import {
+  AGY_CLI_DISABLE_AUTO_UPDATE_KEY,
+  AGY_CLI_FORCE_FILE_TOKEN_STORAGE_KEY,
+  AGY_EMPTY_OUTPUT_RETRY_NOTICE,
+  AGY_NETWORK_ISSUE_ERROR,
+  AGY_STREAM_INTERRUPTED_ERROR,
   AntigravityRunner,
   AntigravityTurnDecoder,
   antigravityArgs,
+  applyAntigravityEnvGuards,
+  isAntigravityReplyBoundary,
+  isAntigravityStepTerminal,
   isRetryableStartupAuthError,
+  isRetryableTransientNetworkError,
+  probeLinuxSecretServiceAvailable,
+  stripAntigravityRetryNotices,
   type AntigravityAttempt,
+  type SecretServiceProbeExec,
 } from "./runner.js";
+import { AGY_HOOKS_REL_PATH, type AntigravitySupplementSession } from "./supplement.js";
 
 function fakeAttempt(spec: {
   pid?: number;
@@ -647,5 +661,788 @@ describe("Antigravity cold turns", () => {
       ),
     ];
     expect(kept.find((e) => e.type === "answer_snapshot")).toMatchObject({ text: standalone });
+  });
+});
+
+describe("Task 1A — Antigravity driver hardening", () => {
+  it("1A.1: treats DONE and ERROR (case-insensitive) as terminal tool states and releases openToolCount", () => {
+    expect(isAntigravityStepTerminal("DONE")).toBe(true);
+    expect(isAntigravityStepTerminal("done")).toBe(true);
+    expect(isAntigravityStepTerminal("ERROR")).toBe(true);
+    expect(isAntigravityStepTerminal("error")).toBe(true);
+    expect(isAntigravityStepTerminal("ACTIVE")).toBe(false);
+
+    const decoder = new AntigravityTurnDecoder();
+    const read = (value: unknown) => [...decoder.decodeLine(JSON.stringify(value))];
+
+    // Tool starts ACTIVE -> openToolCount === 1
+    expect(
+      read({
+        event: "step_update",
+        conversation_id: "conv-tool-err",
+        step_update: { step_index: 1, step_type: "tool", tool_name: "run_command", state: "ACTIVE" },
+      }).map((e) => e.type),
+    ).toEqual(["system_init", "tool_use"]);
+    expect(decoder.openToolCount()).toBe(1);
+
+    // Tool fails with ERROR -> emits tool_result and releases openToolCount to 0
+    expect(
+      read({
+        event: "step_update",
+        step_update: { step_index: 1, step_type: "tool", tool_name: "run_command", state: "ERROR" },
+      }).map((e) => e.type),
+    ).toEqual(["tool_result"]);
+    expect(decoder.openToolCount()).toBe(0);
+
+    // Repeated lowercase error snapshot is deduplicated
+    expect(
+      read({
+        event: "step_update",
+        step_update: { step_index: 1, step_type: "tool", tool_name: "run_command", state: "error" },
+      }),
+    ).toEqual([]);
+
+    // One-shot lowercase failed tool with tool_info.name fallback emits both tool_use and tool_result
+    expect(
+      read({
+        event: "step_update",
+        step_update: { step_index: 2, step_type: "tool", tool_info: { name: "read_file" }, state: "error" },
+      }).map((e) => e.type),
+    ).toEqual(["tool_use", "tool_result"]);
+    expect(decoder.openToolCount()).toBe(0);
+  });
+
+  it("1A.2: applies safe env guards (strips API keys, disables auto-update, forces file token storage only on headless Linux)", () => {
+    const base: NodeJS.ProcessEnv = {
+      GEMINI_API_KEY: "secret-1",
+      GOOGLE_API_KEY: "secret-2",
+      AGY_ADC_AUTH: "1",
+      PATH: "/usr/bin",
+    };
+
+    // macOS: strips keys & sets AGY_CLI_DISABLE_AUTO_UPDATE=true, does NOT force file storage
+    const darwinEnv = applyAntigravityEnvGuards({ ...base }, {
+      platform: "darwin",
+      unifiedTokenExists: () => true,
+      isSecretServiceAvailable: () => false,
+    });
+    expect(darwinEnv.GEMINI_API_KEY).toBeUndefined();
+    expect(darwinEnv.GOOGLE_API_KEY).toBeUndefined();
+    expect(darwinEnv.AGY_ADC_AUTH).toBeUndefined();
+    expect(darwinEnv[AGY_CLI_DISABLE_AUTO_UPDATE_KEY]).toBe("true");
+    expect(darwinEnv[AGY_CLI_FORCE_FILE_TOKEN_STORAGE_KEY]).toBeUndefined();
+
+    // Respects explicit user overrides for both guards
+    const overridden = applyAntigravityEnvGuards(
+      {
+        ...base,
+        [AGY_CLI_DISABLE_AUTO_UPDATE_KEY]: "false",
+        [AGY_CLI_FORCE_FILE_TOKEN_STORAGE_KEY]: "false",
+      },
+      {
+        platform: "linux",
+        unifiedTokenExists: () => true,
+        isSecretServiceAvailable: () => false,
+      },
+    );
+    expect(overridden[AGY_CLI_DISABLE_AUTO_UPDATE_KEY]).toBe("false");
+    expect(overridden[AGY_CLI_FORCE_FILE_TOKEN_STORAGE_KEY]).toBe("false");
+
+    // Linux with unified token + Secret Service unavailable -> injects AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true
+    const headlessLinux = applyAntigravityEnvGuards({ ...base }, {
+      platform: "linux",
+      unifiedTokenExists: () => true,
+      isSecretServiceAvailable: () => false,
+    });
+    expect(headlessLinux[AGY_CLI_FORCE_FILE_TOKEN_STORAGE_KEY]).toBe("true");
+
+    // Linux with unified token + Secret Service available -> does NOT force file storage
+    const desktopLinux = applyAntigravityEnvGuards({ ...base }, {
+      platform: "linux",
+      unifiedTokenExists: () => true,
+      isSecretServiceAvailable: () => true,
+    });
+    expect(desktopLinux[AGY_CLI_FORCE_FILE_TOKEN_STORAGE_KEY]).toBeUndefined();
+
+    // Linux without unified token -> does NOT force file storage
+    const noTokenLinux = applyAntigravityEnvGuards({ ...base }, {
+      platform: "linux",
+      unifiedTokenExists: () => false,
+      isSecretServiceAvailable: () => false,
+    });
+    expect(noTokenLinux[AGY_CLI_FORCE_FILE_TOKEN_STORAGE_KEY]).toBeUndefined();
+  });
+
+  it("1A.2: probes Linux org.freedesktop.secrets cleanly via injectable execProbe with zero subprocesses", () => {
+    // No session bus -> immediately false without calling probe
+    let probeCalls = 0;
+    const neverExec: SecretServiceProbeExec = () => {
+      probeCalls += 1;
+      return { ok: true, stdout: "" };
+    };
+    expect(probeLinuxSecretServiceAvailable({}, neverExec)).toBe(false);
+    expect(probeCalls).toBe(0);
+
+    const busEnv = { DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus" };
+
+    // busctl: service unowned and not activatable -> false
+    expect(
+      probeLinuxSecretServiceAvailable(busEnv, (_bin, args) => {
+        if (args.includes("NameHasOwner")) return { ok: true, stdout: "b false\n" };
+        if (args.includes("ListActivatableNames")) return { ok: true, stdout: 'as 1 "org.freedesktop.DBus"\n' };
+        return { ok: false, stdout: "" };
+      }),
+    ).toBe(false);
+
+    // busctl: owned, ReadAlias("default") == "/" and Collections lacks login -> false
+    expect(
+      probeLinuxSecretServiceAvailable(busEnv, (_bin, args) => {
+        if (args.includes("NameHasOwner")) return { ok: true, stdout: "b true\n" };
+        if (args.includes("ReadAlias")) return { ok: true, stdout: 'o "/"\n' };
+        if (args.includes("Collections")) return { ok: true, stdout: "ao 0\n" };
+        return { ok: false, stdout: "" };
+      }),
+    ).toBe(false);
+
+    // busctl: owned, ReadAlias("default") == "/" but login collection exists -> true
+    expect(
+      probeLinuxSecretServiceAvailable(busEnv, (_bin, args) => {
+        if (args.includes("NameHasOwner")) return { ok: true, stdout: "b true\n" };
+        if (args.includes("ReadAlias")) return { ok: true, stdout: 'o "/"\n' };
+        if (args.includes("Collections")) {
+          return { ok: true, stdout: 'ao 1 "/org/freedesktop/secrets/collection/login"\n' };
+        }
+        return { ok: false, stdout: "" };
+      }),
+    ).toBe(true);
+
+    // busctl timed out -> fail-safe true (never bypass working desktop keyring)
+    expect(
+      probeLinuxSecretServiceAvailable(busEnv, () => ({ ok: false, stdout: "", timedOut: true })),
+    ).toBe(true);
+
+    // dbus-send fallback when busctl is not installed
+    expect(
+      probeLinuxSecretServiceAvailable(busEnv, (bin, args) => {
+        if (bin === "busctl") return { ok: false, stdout: "", notFound: true };
+        if (args.some((a) => a.includes("NameHasOwner"))) return { ok: true, stdout: "   boolean true\n" };
+        if (args.some((a) => a.includes("ReadAlias"))) return { ok: true, stdout: '   object path "/"\n' };
+        if (args.some((a) => a.includes("Properties.Get"))) {
+          return { ok: true, stdout: "method return\n   variant array []\n" };
+        }
+        return { ok: false, stdout: "" };
+      }),
+    ).toBe(false);
+  });
+
+  it("1A.2: AntigravityRunner.run() passes guarded env into startAttempt", async () => {
+    let capturedEnv: NodeJS.ProcessEnv | undefined;
+    const runner = new AntigravityRunner({
+      envGuards: {
+        platform: "linux",
+        unifiedTokenExists: () => true,
+        isSecretServiceAvailable: () => false,
+      },
+      startAttempt: (_opts, env) => {
+        capturedEnv = env;
+        return fakeAttempt({
+          sessionId: "conv-env",
+          events: [
+            { type: "system_init", sessionId: "conv-env", raw: {} },
+            { type: "answer_snapshot", text: "ok", raw: {} },
+            { type: "result", stopReason: "SUCCESS", raw: {} },
+          ],
+        });
+      },
+    });
+
+    const handle = runner.run({ prompt: "env test" });
+    await collectEvents(handle.events);
+    await handle.done;
+
+    expect(capturedEnv?.[AGY_CLI_DISABLE_AUTO_UPDATE_KEY]).toBe("true");
+    expect(capturedEnv?.[AGY_CLI_FORCE_FILE_TOKEN_STORAGE_KEY]).toBe("true");
+    expect(capturedEnv?.GEMINI_API_KEY).toBeUndefined();
+    expect(capturedEnv?.GOOGLE_API_KEY).toBeUndefined();
+    expect(capturedEnv?.AGY_ADC_AUTH).toBeUndefined();
+  });
+
+  it("1A.3: filters out agy 1.5+ empty-output retry notices from steps and result.response", () => {
+    expect(stripAntigravityRetryNotices(`${AGY_EMPTY_OUTPUT_RETRY_NOTICE}\n\nReal answer.`)).toBe("Real answer.");
+    expect(stripAntigravityRetryNotices(AGY_EMPTY_OUTPUT_RETRY_NOTICE)).toBe("");
+
+    // Streamed retry notice step followed by valid final step
+    const decoder = new AntigravityTurnDecoder();
+    const out = [
+      ...decoder.decodeLine(JSON.stringify({ event: "init", conversation_id: "conv-retry-notice" })),
+      ...decoder.decodeLine(JSON.stringify({
+        event: "step_update",
+        step_update: { step_index: 1, step_type: "agent_response", text_delta: "⚠ Model " },
+      })),
+      ...decoder.decodeLine(JSON.stringify({
+        event: "step_update",
+        step_update: { step_index: 1, step_type: "agent_response", text_delta: "produced invalid output.", state: "DONE" },
+      })),
+      ...decoder.decodeLine(JSON.stringify({
+        event: "step_update",
+        step_update: { step_index: 2, step_type: "agent_response", text_delta: "Clean final answer.", state: "DONE" },
+      })),
+      ...decoder.decodeLine(JSON.stringify({
+        event: "result",
+        result: {
+          status: "SUCCESS",
+          conversation_id: "conv-retry-notice",
+          response: `${AGY_EMPTY_OUTPUT_RETRY_NOTICE}\n\nClean final answer.`,
+        },
+      })),
+    ];
+    expect(out.find((e) => e.type === "answer_snapshot")).toMatchObject({ text: "Clean final answer." });
+
+    // Standalone retry notice with no actual answer must never leak into answer_snapshot
+    const decoder2 = new AntigravityTurnDecoder();
+    const out2 = [
+      ...decoder2.decodeLine(JSON.stringify({ event: "init", conversation_id: "conv-only-notice" })),
+      ...decoder2.decodeLine(JSON.stringify({
+        event: "result",
+        result: {
+          status: "SUCCESS",
+          conversation_id: "conv-only-notice",
+          response: AGY_EMPTY_OUTPUT_RETRY_NOTICE,
+        },
+      })),
+    ];
+    expect(out2.find((e) => e.type === "answer_snapshot")).toBeUndefined();
+  });
+
+  it("1A.3: treats tool, subagent, system_message, user_input, and error_message as reply boundaries", () => {
+    for (const kind of ["tool", "subagent", "system_message", "user_input", "error_message"]) {
+      expect(isAntigravityReplyBoundary(kind)).toBe(true);
+    }
+    expect(isAntigravityReplyBoundary("agent_response")).toBe(false);
+    expect(isAntigravityReplyBoundary("checkpoint")).toBe(false);
+
+    for (const boundary of ["tool", "subagent", "system_message", "user_input", "error_message"]) {
+      const decoder = new AntigravityTurnDecoder();
+      const events = [
+        ...decoder.decodeLine(JSON.stringify({ event: "init", conversation_id: `conv-b-${boundary}` })),
+        ...decoder.decodeLine(JSON.stringify({
+          event: "step_update",
+          step_update: { step_index: 1, step_type: "agent_response", text_delta: "Earlier narration before boundary.", state: "DONE" },
+        })),
+        ...decoder.decodeLine(JSON.stringify({
+          event: "step_update",
+          step_update: {
+            step_index: 2,
+            step_type: boundary,
+            ...(boundary === "tool" ? { tool_name: "read_file" } : {}),
+            state: "DONE",
+          },
+        })),
+        ...decoder.decodeLine(JSON.stringify({
+          event: "step_update",
+          step_update: { step_index: 3, step_type: "agent_response", text_delta: "Done.", state: "DONE" },
+        })),
+        ...decoder.decodeLine(JSON.stringify({
+          event: "result",
+          result: {
+            status: "SUCCESS",
+            conversation_id: `conv-b-${boundary}`,
+            response: "Earlier narration before boundary.\n\nDone.",
+          },
+        })),
+      ];
+      expect(events.find((e) => e.type === "answer_snapshot")).toMatchObject({ text: "Done." });
+    }
+
+    // Superseded pre-boundary narration with NO post-boundary answer must not leak
+    const decoderNoFinal = new AntigravityTurnDecoder();
+    const noFinalEvents = [
+      ...decoderNoFinal.decodeLine(JSON.stringify({ event: "init", conversation_id: "conv-no-final" })),
+      ...decoderNoFinal.decodeLine(JSON.stringify({
+        event: "step_update",
+        step_update: { step_index: 1, step_type: "agent_response", text_delta: "Let me run a check.", state: "DONE" },
+      })),
+      ...decoderNoFinal.decodeLine(JSON.stringify({
+        event: "step_update",
+        step_update: { step_index: 2, step_type: "tool", tool_name: "run_command", state: "DONE" },
+      })),
+      ...decoderNoFinal.decodeLine(JSON.stringify({
+        event: "result",
+        result: { status: "SUCCESS", conversation_id: "conv-no-final", response: "Let me run a check." },
+      })),
+    ];
+    expect(noFinalEvents.find((e) => e.type === "answer_snapshot")).toBeUndefined();
+  });
+
+  it("1A.3: recovers agy 1.4.6+ resumed stream-interrupted residual error only when final response succeeded cleanly", () => {
+    // Cleanly settled resumed turn -> recovers cleanly
+    const decoder = new AntigravityTurnDecoder("conv-resumed");
+    const recovered = [
+      ...decoder.decodeLine(JSON.stringify({ event: "init", conversation_id: "conv-resumed" })),
+      ...decoder.decodeLine(JSON.stringify({
+        event: "step_update",
+        step_update: { step_index: 10, step_type: "user_input", state: "DONE" },
+      })),
+      ...decoder.decodeLine(JSON.stringify({
+        event: "step_update",
+        step_update: { step_index: 11, step_type: "agent_response", text_delta: "Clean resumed answer.", state: "DONE" },
+      })),
+      ...decoder.decodeLine(JSON.stringify({
+        event: "result",
+        result: {
+          status: "ERROR",
+          conversation_id: "conv-resumed",
+          error: AGY_STREAM_INTERRUPTED_ERROR,
+          response: "Clean resumed answer.",
+        },
+      })),
+    ];
+    expect(decoder.assistantError).toBeUndefined();
+    expect(decoder.recoveredResidualError).toBe(AGY_STREAM_INTERRUPTED_ERROR);
+    expect(recovered.find((e) => e.type === "answer_snapshot")).toMatchObject({ text: "Clean resumed answer." });
+    expect(recovered.find((e) => e.type === "result")).toMatchObject({ stopReason: "SUCCESS" });
+
+    // Still ACTIVE agent_response -> NOT recovered (genuinely interrupted mid-stream)
+    const activeDecoder = new AntigravityTurnDecoder("conv-active");
+    const notRecovered = [
+      ...activeDecoder.decodeLine(JSON.stringify({ event: "init", conversation_id: "conv-active" })),
+      ...activeDecoder.decodeLine(JSON.stringify({
+        event: "step_update",
+        step_update: { step_index: 10, step_type: "user_input", state: "DONE" },
+      })),
+      ...activeDecoder.decodeLine(JSON.stringify({
+        event: "step_update",
+        step_update: { step_index: 11, step_type: "agent_response", text_delta: "Partial...", state: "ACTIVE" },
+      })),
+      ...activeDecoder.decodeLine(JSON.stringify({
+        event: "result",
+        result: {
+          status: "ERROR",
+          conversation_id: "conv-active",
+          error: AGY_STREAM_INTERRUPTED_ERROR,
+          response: "Partial...",
+        },
+      })),
+    ];
+    expect(activeDecoder.assistantError).toBe(AGY_STREAM_INTERRUPTED_ERROR);
+    expect(notRecovered.find((e) => e.type === "answer_snapshot")).toBeUndefined();
+
+    // Truncation suffix attached -> NEVER recovered as clean completion
+    const truncDecoder = new AntigravityTurnDecoder("conv-trunc");
+    const truncOut = [
+      ...truncDecoder.decodeLine(JSON.stringify({ event: "init", conversation_id: "conv-trunc" })),
+      ...truncDecoder.decodeLine(JSON.stringify({
+        event: "step_update",
+        step_update: { step_index: 11, step_type: "agent_response", text_delta: "Maybe cut.", state: "DONE" },
+      })),
+      ...truncDecoder.decodeLine(JSON.stringify({
+        event: "result",
+        result: {
+          status: "ERROR",
+          conversation_id: "conv-trunc",
+          error: `${AGY_STREAM_INTERRUPTED_ERROR} (response may be truncated)`,
+          response: "Maybe cut.",
+        },
+      })),
+    ];
+    expect(truncDecoder.assistantError).toContain("response may be truncated");
+    expect(truncOut.find((e) => e.type === "answer_snapshot")).toBeUndefined();
+  });
+
+  it("1A.4: classifies and retries transient pre-answer network/truncation errors without retrying quota/auth/content-filter", async () => {
+    // Classification checks
+    expect(isRetryableTransientNetworkError(new Error(`agy provider error: ${AGY_NETWORK_ISSUE_ERROR}`))).toBe(true);
+    expect(
+      isRetryableTransientNetworkError(
+        new Error(`agy provider error: ${AGY_NETWORK_ISSUE_ERROR} (response may be truncated)`),
+      ),
+    ).toBe(true);
+    expect(
+      isRetryableTransientNetworkError(
+        new Error(
+          'agy provider error: API error (attempt 2): request failed: Post "https://cloudcode-pa.googleapis.com/v1:stream": unexpected EOF (response may be truncated)',
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      isRetryableTransientNetworkError(new Error("agy provider error: http2: client connection lost")),
+    ).toBe(true);
+
+    // Must NEVER retry quota, auth, content filter, or missing entity (even with truncation note)
+    expect(isRetryableTransientNetworkError(new Error("agy provider error: RESOURCE_EXHAUSTED: quota exceeded"))).toBe(false);
+    expect(isRetryableTransientNetworkError(new Error("agy provider error: RESOURCE_EXHAUSTED (response may be truncated)"))).toBe(false);
+    expect(isRetryableTransientNetworkError(new Error("agy provider error: authentication required"))).toBe(false);
+    expect(isRetryableTransientNetworkError(new Error("agy provider error: authentication failed or timed out"))).toBe(false);
+    expect(isRetryableTransientNetworkError(new Error("agy provider error: blocked by content filter (PROHIBITED_CONTENT)"))).toBe(false);
+    expect(isRetryableTransientNetworkError(new Error("agy provider error: 429 Too Many Requests"))).toBe(false);
+    expect(isRetryableTransientNetworkError(new Error('agy exited with code 1: conversation "abc" not found'))).toBe(false);
+
+    // Bounded pre-answer retry succeeds on attempt 2 (even when system_init arrived before the network drop)
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      let calls = 0;
+      const delays: number[] = [];
+      const runner = new AntigravityRunner({
+        authRetryDelaysMs: [],
+        networkRetryDelaysMs: [75, 150],
+        sleep: async (ms) => {
+          delays.push(ms);
+          return true;
+        },
+        startAttempt: () => {
+          calls += 1;
+          if (calls === 1) {
+            return fakeAttempt({
+              sessionId: "conv-net-1",
+              events: [
+                { type: "system_init", sessionId: "conv-net-1", raw: {} },
+                { type: "result", stopReason: "ERROR", raw: { error: AGY_NETWORK_ISSUE_ERROR } },
+              ],
+              assistantError: `${AGY_NETWORK_ISSUE_ERROR} (response may be truncated)`,
+              error: new Error(`agy provider error: ${AGY_NETWORK_ISSUE_ERROR} (response may be truncated)`),
+            });
+          }
+          return fakeAttempt({
+            sessionId: "conv-net-2",
+            events: [
+              { type: "system_init", sessionId: "conv-net-2", raw: {} },
+              { type: "answer_snapshot", text: "Recovered after network blip", raw: {} },
+              { type: "result", stopReason: "SUCCESS", raw: {} },
+            ],
+          });
+        },
+      });
+
+      const handle = runner.run({ prompt: "hello" });
+      const events = await collectEvents(handle.events);
+      const outcome = await handle.done;
+
+      expect(calls).toBe(2);
+      expect(delays).toEqual([75]);
+      expect(outcome).toEqual({ exitCode: 0, sessionId: "conv-net-2" });
+      // Failed attempt's ERROR result was suppressed; only final SUCCESS result surfaced
+      expect(events.filter((e) => e.type === "result")).toEqual([
+        { type: "result", stopReason: "SUCCESS", raw: {} },
+      ]);
+      expect(events.find((e) => e.type === "answer_snapshot")).toMatchObject({
+        text: "Recovered after network blip",
+      });
+
+      // Must NOT retry after a tool_use occurred (avoids repeating side effects)
+      let toolCalls = 0;
+      const toolRunner = new AntigravityRunner({
+        authRetryDelaysMs: [],
+        networkRetryDelaysMs: [50],
+        sleep: async () => true,
+        startAttempt: () => {
+          toolCalls += 1;
+          return fakeAttempt({
+            sessionId: "conv-post-tool",
+            events: [
+              { type: "system_init", sessionId: "conv-post-tool", raw: {} },
+              { type: "tool_use", toolName: "edit_file", toolInput: {}, raw: {} },
+              { type: "result", stopReason: "ERROR", raw: {} },
+            ],
+            assistantError: AGY_NETWORK_ISSUE_ERROR,
+            error: new Error(`agy provider error: ${AGY_NETWORK_ISSUE_ERROR}`),
+          });
+        },
+      });
+      const h2 = toolRunner.run({ prompt: "edit" });
+      await expect(Promise.all([collectEvents(h2.events), h2.done])).rejects.toThrow(/network issue/i);
+      expect(toolCalls).toBe(1);
+
+      // Must NOT retry quota errors
+      let quotaCalls = 0;
+      const quotaRunner = new AntigravityRunner({
+        authRetryDelaysMs: [],
+        networkRetryDelaysMs: [50],
+        sleep: async () => true,
+        startAttempt: () => {
+          quotaCalls += 1;
+          return fakeAttempt({
+            events: [{ type: "result", stopReason: "ERROR", raw: {} }],
+            assistantError: "RESOURCE_EXHAUSTED: quota exceeded",
+            error: new Error("agy provider error: RESOURCE_EXHAUSTED: quota exceeded"),
+          });
+        },
+      });
+      const h3 = quotaRunner.run({ prompt: "hi" });
+      await expect(Promise.all([collectEvents(h3.events), h3.done])).rejects.toThrow(/RESOURCE_EXHAUSTED/);
+      expect(quotaCalls).toBe(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
+describe("Task 1B — AntigravityRunner live steering (RunHandle.steer)", () => {
+  it("wires RunHandle.steer via PreInvocation hook, settles accepted on USER_INPUT receipt, and cleans up hooks.json", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "larkway-agy-steer-runner-"));
+    const transcriptFile = join(cwd, "transcript.jsonl");
+    await writeFile(transcriptFile, "", "utf8");
+
+    try {
+      let capturedSession: AntigravitySupplementSession | undefined;
+      let releaseTurn!: () => void;
+      const allowFinish = new Promise<void>((r) => { releaseTurn = r; });
+
+      const runner = new AntigravityRunner({
+        authRetryDelaysMs: [],
+        networkRetryDelaysMs: [],
+        transcriptTail: {
+          enabled: true,
+          silenceThresholdMs: 60_000,
+          pollIntervalMs: 60_000,
+          resolvePath: () => transcriptFile,
+        },
+        supplement: {
+          enabled: true,
+          inProcessOnly: true,
+          hookCommand: ["larkway", "agy-hook-relay"],
+          receiptTimeoutMs: 2_000,
+          onSessionCreated: (s) => { capturedSession = s; },
+        },
+        startAttempt: () => {
+          async function* gen(): AsyncGenerator<AgentStreamEvent> {
+            yield { type: "system_init", sessionId: "conv-live-1", raw: {} };
+            yield { type: "tool_use", toolName: "read_file", toolInput: {}, raw: {} };
+            await allowFinish;
+            yield {
+              type: "raw",
+              raw: {
+                event: "step_update",
+                conversation_id: "conv-live-1",
+                step_update: { step_index: 7, step_type: "user_input", state: "DONE" },
+              },
+            };
+            yield { type: "answer_snapshot", text: "Incorporated your steer.", raw: {} };
+            yield { type: "result", stopReason: "SUCCESS", raw: {} };
+          }
+          return {
+            decoder: { sessionId: "conv-live-1" },
+            handle: {
+              pid: 4242,
+              events: gen(),
+              done: allowFinish.then(() => ({ exitCode: 0, sessionId: "conv-live-1" })),
+              processExited: allowFinish,
+              kill: () => releaseTurn(),
+            },
+          };
+        },
+      });
+
+      const handle = runner.run({ prompt: "initial task", cwd });
+      expect(handle.pid).toBe(4242);
+      expect(typeof handle.steer).toBe("function");
+      expect(existsSync(join(cwd, AGY_HOOKS_REL_PATH))).toBe(true);
+
+      const eventsPromise = collectEvents(handle.events);
+      // Wait for system_init to activate the supplement session
+      await new Promise((r) => setTimeout(r, 15));
+
+      const steerPromise = handle.steer!("also verify pagination");
+
+      // Simulate agy calling the PreInvocation hook
+      const hookReply = capturedSession!.handleHookPayload({
+        conversationId: "conv-live-1",
+        hookEventName: "PreInvocation",
+        transcriptPath: transcriptFile,
+      });
+      expect(hookReply.injectSteps).toHaveLength(1);
+      const injected = hookReply.injectSteps![0]!.userMessage;
+
+      // Write USER_INPUT to transcript.jsonl and let the turn emit the user_input step_update + finish
+      await writeFile(
+        transcriptFile,
+        JSON.stringify({ step_index: 7, type: "USER_INPUT", content: injected }) + "\n",
+        "utf8",
+      );
+      releaseTurn();
+
+      const [steerRes, events, doneRes] = await Promise.all([steerPromise, eventsPromise, handle.done]);
+      expect(steerRes).toEqual({
+        status: "accepted",
+        threadId: "conv-live-1",
+        turnId: "agy-step-7",
+      });
+      expect(doneRes).toEqual({ exitCode: 0, sessionId: "conv-live-1" });
+      expect(events.find((e) => e.type === "answer_snapshot")).toMatchObject({
+        text: "Incorporated your steer.",
+      });
+      // Managed .agents/hooks.json MUST be removed on run end
+      expect(existsSync(join(cwd, AGY_HOOKS_REL_PATH))).toBe(false);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("skips hook installation and rejects steer() when workspace already has user-authored .agents/hooks.json", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "larkway-agy-byo-runner-"));
+    const hooksPath = join(cwd, AGY_HOOKS_REL_PATH);
+    const userHooks = '{"custom":{"PreInvocation":[{"type":"command","command":"./my-hook.sh"}]}}\n';
+    await mkdir(join(cwd, ".agents"), { recursive: true });
+    await writeFile(hooksPath, userHooks, "utf8");
+
+    try {
+      let releaseTurn!: () => void;
+      const allowFinish = new Promise<void>((r) => { releaseTurn = r; });
+
+      const runner = new AntigravityRunner({
+        authRetryDelaysMs: [],
+        networkRetryDelaysMs: [],
+        startAttempt: () => {
+          async function* gen(): AsyncGenerator<AgentStreamEvent> {
+            yield { type: "system_init", sessionId: "conv-byo-run", raw: {} };
+            await allowFinish;
+            yield { type: "answer_snapshot", text: "done", raw: {} };
+            yield { type: "result", stopReason: "SUCCESS", raw: {} };
+          }
+          return {
+            decoder: { sessionId: "conv-byo-run" },
+            handle: {
+              events: gen(),
+              done: allowFinish.then(() => ({ exitCode: 0, sessionId: "conv-byo-run" })),
+              processExited: allowFinish,
+              kill: () => releaseTurn(),
+            },
+          };
+        },
+      });
+
+      const handle = runner.run({ prompt: "run", cwd });
+      const eventsPromise = collectEvents(handle.events);
+      await new Promise((r) => setTimeout(r, 15));
+
+      const steerRes = await handle.steer!("follow-up");
+      expect(steerRes.status).toBe("rejected");
+      releaseTurn();
+
+      await eventsPromise;
+      await handle.done;
+      expect(await readFile(hooksPath, "utf8")).toBe(userHooks);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("settles claimed steer as 'unknown' and unclaimed steer as 'rejected' on kill(), and cleans up hooks.json", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "larkway-agy-abort-steer-"));
+    try {
+      let capturedSession: AntigravitySupplementSession | undefined;
+      let releaseTurn!: () => void;
+      const allowFinish = new Promise<void>((r) => { releaseTurn = r; });
+
+      const runner = new AntigravityRunner({
+        authRetryDelaysMs: [],
+        networkRetryDelaysMs: [],
+        supplement: {
+          enabled: true,
+          inProcessOnly: true,
+          hookCommand: ["larkway", "agy-hook-relay"],
+          receiptTimeoutMs: 5_000,
+          onSessionCreated: (s) => { capturedSession = s; },
+        },
+        startAttempt: () => {
+          async function* gen(): AsyncGenerator<AgentStreamEvent> {
+            yield { type: "system_init", sessionId: "conv-abort-steer", raw: {} };
+            await allowFinish;
+          }
+          return {
+            decoder: { sessionId: "conv-abort-steer" },
+            handle: {
+              events: gen(),
+              done: allowFinish.then(() => ({ exitCode: 1, interrupted: true, interruptionReason: "cancel" as const })),
+              processExited: allowFinish,
+              kill: () => releaseTurn(),
+            },
+          };
+        },
+      });
+
+      const handle = runner.run({ prompt: "long run", cwd });
+      const eventsPromise = collectEvents(handle.events);
+      await new Promise((r) => setTimeout(r, 15));
+
+      const claimedP = handle.steer!("claimed before abort");
+      const unclaimedP = handle.steer!("unclaimed before abort");
+      const reply = capturedSession!.handleHookPayload({
+        conversationId: "conv-abort-steer",
+        hookEventName: "PreInvocation",
+      });
+      expect(reply.injectSteps).toHaveLength(1);
+
+      handle.kill();
+      const [claimedRes, unclaimedRes] = await Promise.all([claimedP, unclaimedP, eventsPromise, handle.done]);
+      expect(claimedRes.status).toBe("unknown");
+      expect(unclaimedRes.status).toBe("rejected");
+      expect(existsSync(join(cwd, AGY_HOOKS_REL_PATH))).toBe(false);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects steer() immediately during retry backoff instead of stalling until backoff ends", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "larkway-agy-retry-steer-"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      let calls = 0;
+      let enterSleep!: () => void;
+      const sleepEntered = new Promise<void>((r) => { enterSleep = r; });
+      let releaseSleep!: () => void;
+      const sleepReleased = new Promise<boolean>((r) => { releaseSleep = () => r(true); });
+
+      const runner = new AntigravityRunner({
+        authRetryDelaysMs: [],
+        networkRetryDelaysMs: [5_000],
+        sleep: () => {
+          enterSleep();
+          return sleepReleased;
+        },
+        supplement: {
+          enabled: true,
+          inProcessOnly: true,
+          hookCommand: ["larkway", "agy-hook-relay"],
+        },
+        startAttempt: () => {
+          calls += 1;
+          if (calls === 1) {
+            return fakeAttempt({
+              sessionId: "conv-retry-1",
+              events: [
+                { type: "system_init", sessionId: "conv-retry-1", raw: {} },
+                { type: "result", stopReason: "ERROR", raw: {} },
+              ],
+              assistantError: AGY_NETWORK_ISSUE_ERROR,
+              error: new Error(`agy provider error: ${AGY_NETWORK_ISSUE_ERROR}`),
+            });
+          }
+          return fakeAttempt({
+            sessionId: "conv-retry-2",
+            events: [
+              { type: "system_init", sessionId: "conv-retry-2", raw: {} },
+              { type: "answer_snapshot", text: "ok after retry", raw: {} },
+              { type: "result", stopReason: "SUCCESS", raw: {} },
+            ],
+          });
+        },
+      });
+
+      const handle = runner.run({ prompt: "run", cwd });
+      const eventsPromise = collectEvents(handle.events);
+      await sleepEntered;
+
+      // While stuck in backoff sleep, steer() must reject immediately (before releaseSleep is called).
+      const steerRes = await handle.steer!("arrived during retry backoff");
+      expect(steerRes.status).toBe("rejected");
+
+      releaseSleep();
+      await eventsPromise;
+      await handle.done;
+      expect(calls).toBe(2);
+    } finally {
+      warn.mockRestore();
+      await rm(cwd, { recursive: true, force: true });
+    }
   });
 });

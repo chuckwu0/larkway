@@ -51,6 +51,14 @@ describe("classifyPlannerResponse", () => {
     });
     expect(explicitMarker.hasExplicitAnswerMarker).toBe(true);
     expect(explicitMarker.isSubstantiveFinal).toBe(true);
+
+    const retryNotice = classifyPlannerResponse({
+      step_index: 32,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      content: "⚠ Model produced invalid output.",
+    });
+    expect(retryNotice.isSubstantiveFinal).toBe(false);
   });
 });
 

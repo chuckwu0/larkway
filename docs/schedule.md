@@ -49,13 +49,32 @@ cron 为标准 5 段(分 时 日 月 周),支持 `*` `,` `-` `*/n`,vixie 语义(
 ```bash
 larkway wake <botId> --at "2026-07-18T09:00:00+08:00" \
   --note "任务 d459 到期" \
+  --thread om_example_topic_root \
   --prompt "任务 guid d459 到了截止时间,去看板核实状态并处理。"
 
 larkway wake <botId> --at +30m --prompt "..."   # 相对时间
-larkway wake <botId> --list                      # 列出未触发的
+larkway wake <botId> --list                      # 列出未触发的（含 thread_id；支持 --json）
 ```
 
 实现是目录队列:每个闹钟一个 JSON 文件,落在 `<LARKWAY_HOME>/<botId>/wakes/`。CLI 只创建文件、bridge 触发成功后删除文件,两个写者永不竞争,无需锁;bridge 下个 tick(≤30s)接手,注册时 bridge 挂没挂都行。取消 = 删文件。
+
+- **话题绑定（`--thread` / `--thread-id`）**：传入已有飞书话题根消息 ID（如 `om_...`）时，JSON 写入 `thread_id`；到点后直接续接该话题而不另起重复顶层话题，同时按 `(chat_id, thread_id)` 独立计算熔断计数。
+- **话题结案自动清理**：当该话题在 bridge 中收敛到 `lifecycle: "closed"` 时，bridge 自动调用 `cancelWakesForThread` 机械删除 `wakes/` 中绑定该 `thread_id` 的所有待触发一次性闹钟，避免已完结话题再被过期提醒唤醒。
+- 其他可选标志：`--anchor <om_...>`（复用已有消息作锚点不重发镜像贴）、`--display-text "<摘要>"`（控制镜像贴对外展示文本）、`--silent-triage`（静默前置研判，无风险 0 发消息）。
+
+## 防自激护栏与熔断（仍是哑闹钟）
+
+为防止 Agent 在无人值守场景反复给自己挂 `larkway wake` 或误配高频定时任务形成自激循环，scheduler 内置机械护栏。**红线不变：护栏只依据触发次数与真实人类活动时间计数，永远不读取任务看板、仓库或聊天内容来判断业务状态。**
+
+状态按目标 `(chatId, threadId?)` 独立持久化在 `<LARKWAY_HOME>/<botId>/schedule-state.json` 的 `guardrails` 字段中（进程重启不丢失）：
+
+| 护栏 | 默认阈值 | 作用范围与行为 |
+|---|---|---|
+| `maxConsecutiveUnattendedWakes` | `5` | 同一目标连续触发 5 次**一次性闹钟**（`wakes/*.json`）且期间无真实人类活动 → 暂停后续一次性闹钟。**常驻周期 `schedules`（cron）刻意豁免**，避免常规早报/定时巡检因无人回复而误暂停 |
+| `maxFiresPerHour` | `12` | 同一目标在 1 小时滚动窗口内累计触发 12 次（cron + 一次性闹钟合计）→ 暂停自动唤醒，兜底失控高频循环 |
+
+- **单次熔断通知**：目标首次进入暂停态时仅发**一条**飞书提示（有合法 `om_` 话题 ID 则发在该话题内，否则发往目标群），后续 tick 保持静默且不重复写盘。
+- **人工活动自动重置**：同一群或话题内收到真实人类消息或卡片交互（排除系统/定时合成事件）时，bridge 调用 `recordHumanActivity(chatId, threadId)` 清零无人值守计数并解除 `unattended_loop` 暂停；`rate_limit` 暂停在滚动窗口滑出后自动恢复。
 
 ## 错过策略(睡眠/宕机恢复)
 

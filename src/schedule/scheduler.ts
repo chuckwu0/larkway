@@ -44,6 +44,9 @@ import { parseCron, nextFireAfter, type CronSpec } from "./cron.js";
 
 const DEFAULT_TICK_MS = 30_000;
 const DEFAULT_MISFIRE_GRACE_MINUTES = 10;
+const DEFAULT_MAX_CONSECUTIVE_UNATTENDED_WAKES = 5;
+const DEFAULT_MAX_FIRES_PER_HOUR = 12;
+const DEFAULT_RATE_WINDOW_MS = 3_600_000;
 
 // ---------------------------------------------------------------------------
 // Config + persisted shapes
@@ -61,11 +64,29 @@ export interface BotScheduleConfig {
   misfire_grace_minutes?: number;
 }
 
-/** Persisted cron fire-state — bridge-owned, never touched by the CLI. */
+export type CircuitBreakerReason = "unattended_loop" | "rate_limit";
+
+/** Persisted per-target `(chatId, threadId?)` circuit-breaker telemetry. */
+export interface TargetGuardrailState {
+  /** Epoch ms timestamps of recent successful automatic wake fires within the rolling window. */
+  recent_fires_ms: number[];
+  /** Consecutive one-shot wakes fired without human activity on this target. */
+  consecutive_unattended_oneshots: number;
+  /** Active pause reason while the circuit breaker is open. */
+  paused_reason?: CircuitBreakerReason;
+  /** ISO instant when the breaker opened. */
+  paused_at?: string;
+  /** Ensures the single-shot pause notice fires at most once per pause episode. */
+  pause_notified?: boolean;
+}
+
+/** Persisted cron fire-state + guardrail counters — bridge-owned, never touched by the CLI. */
 interface ScheduleStateFile {
   version: 1;
   /** key = stable id of the schedule entry → ISO next fire time. */
   cron: Record<string, { next_fire_at: string; last_fired_at?: string }>;
+  /** key = guardrailTargetKey(chatId, threadId) → rolling fire & unattended counters. */
+  guardrails?: Record<string, TargetGuardrailState>;
 }
 
 /** One-shot wake file dropped into wakes/ by `larkway wake`. */
@@ -75,6 +96,12 @@ export interface OneShotWake {
   prompt: string;
   note?: string;
   chat_id?: string;
+  /**
+   * Optional Larkway thread/session id this wake belongs to. Enables
+   * per-thread self-excitation circuit-breaker isolation and automatic
+   * pending-wake cleanup when that topic closes.
+   */
+  thread_id?: string;
   /**
    * Optional real Feishu message id (`om_...`) already posted in `chat_id` to
    * reuse as the wake anchor. When set, the scheduler skips posting a separate
@@ -105,6 +132,8 @@ export interface FireRequest {
   prompt: string;
   note?: string;
   chatId: string;
+  /** Optional Larkway thread/session id bound to this wake (`wake.thread_id`). */
+  threadId?: string;
   source: "cron" | "oneshot";
   /** Stable id — cron entry key or wake filename — for logs/idempotency. */
   id: string;
@@ -124,6 +153,44 @@ export interface FireRequest {
   silentTriage?: boolean;
 }
 
+export interface CircuitBreakerPauseEvent {
+  botId: string;
+  chatId: string;
+  threadId?: string;
+  source: "cron" | "oneshot";
+  reason: CircuitBreakerReason;
+  firesInWindow: number;
+  consecutiveUnattended: number;
+  maxFiresPerHour: number;
+  maxConsecutiveUnattendedWakes: number;
+  pausedAt: string;
+  /** Concise human-readable Chinese notice for a single pause alert. */
+  noticeText: string;
+}
+
+export interface SchedulerGuardrailOptions {
+  /**
+   * Max consecutive one-shot wakes (`wakes/*.json`) on the same target without
+   * human activity before pausing further one-shot wakes. Standing cron jobs
+   * are intentionally exempt so normal daily/interval schedules keep running.
+   * Set to `0` or `Infinity` to disable.
+   * @default 5
+   */
+  maxConsecutiveUnattendedWakes?: number;
+  /**
+   * Max automatic wake fires (cron + one-shot) for the same target within the
+   * rolling window (default 1 hour) before pausing runaway schedules/wakes.
+   * Set to `0` or `Infinity` to disable.
+   * @default 12
+   */
+  maxFiresPerHour?: number;
+  /**
+   * Rolling window duration (ms) for `maxFiresPerHour`.
+   * @default 3_600_000
+   */
+  rateWindowMs?: number;
+}
+
 export interface BotSchedulerDeps {
   botId: string;
   /** `<LARKWAY_HOME>/<botId>` — state file + wakes/ live under here. */
@@ -133,6 +200,11 @@ export interface BotSchedulerDeps {
   defaultChatId?: string;
   /** Mirror + local dispatch. Resolves true when the wake turn was dispatched. */
   fire: (req: FireRequest) => Promise<boolean>;
+  /**
+   * Optional single-shot callback fired ONCE when a target transitions into a
+   * circuit-breaker paused state. Exceptions are caught and logged.
+   */
+  onCircuitBreakerPause?: (event: CircuitBreakerPauseEvent) => Promise<void> | void;
   /**
    * Hot-reload poll (docs/schedule.md): called at the top of every tick.
    * Resolve to a fresh config slice when the bot yaml's schedules changed,
@@ -153,6 +225,8 @@ export interface BotSchedulerDeps {
 export interface BotSchedulerOptions {
   /** @default 30_000 */
   tickMs?: number;
+  /** Self-excitation and runaway fire-rate circuit breaker settings. */
+  guardrails?: SchedulerGuardrailOptions;
 }
 
 // ---------------------------------------------------------------------------
@@ -204,6 +278,79 @@ export function decideOneShotDue(wake: OneShotWake, now: Date): OneShotDecision 
   return { kind: "fire" };
 }
 
+/** Stable map key for per-target `(chatId, threadId?)` guardrail tracking. */
+export function guardrailTargetKey(chatId: string, threadId?: string): string {
+  const trimmedThread = threadId?.trim();
+  return trimmedThread ? `${chatId}::${trimmedThread}` : chatId;
+}
+
+/**
+ * Remove pending one-shot wake files under `wakesDir` bound to a closed topic
+ * (`thread_id` or `anchor_message_id` equals `threadId`). Ignores missing dirs,
+ * malformed files, and concurrent-unlink races safely.
+ *
+ * Returns the sorted list of removed filenames.
+ */
+export async function cancelWakesForThread(
+  wakesDir: string,
+  threadId: string,
+): Promise<string[]> {
+  const target = threadId.trim();
+  if (!target) return [];
+
+  let files: string[];
+  try {
+    files = (await readdir(wakesDir)).filter((f) => f.endsWith(".json")).sort();
+  } catch {
+    return [];
+  }
+
+  const removed: string[] = [];
+  for (const file of files) {
+    const full = path.join(wakesDir, file);
+    let parsed: Record<string, unknown>;
+    try {
+      const raw = JSON.parse(await readFile(full, "utf8")) as unknown;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      parsed = raw as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+
+    const wakeThreadId =
+      typeof parsed["thread_id"] === "string" ? parsed["thread_id"].trim() : "";
+    const anchorMessageId =
+      typeof parsed["anchor_message_id"] === "string"
+        ? parsed["anchor_message_id"].trim()
+        : "";
+    if (wakeThreadId !== target && anchorMessageId !== target) continue;
+
+    try {
+      await unlink(full);
+      removed.push(file);
+    } catch {
+      /* concurrent consumption or already gone — ignore safely */
+    }
+  }
+  return removed;
+}
+
+function normalizeLimit(value: number | undefined, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (!Number.isFinite(value) || value <= 0) return 0; // disabled
+  return Math.floor(value);
+}
+
+function cloneGuardrailState(s: TargetGuardrailState): TargetGuardrailState {
+  return {
+    recent_fires_ms: [...s.recent_fires_ms],
+    consecutive_unattended_oneshots: s.consecutive_unattended_oneshots,
+    ...(s.paused_reason ? { paused_reason: s.paused_reason } : {}),
+    ...(s.paused_at ? { paused_at: s.paused_at } : {}),
+    ...(s.pause_notified ? { pause_notified: true } : {}),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Scheduler
 // ---------------------------------------------------------------------------
@@ -211,12 +358,20 @@ export function decideOneShotDue(wake: OneShotWake, now: Date): OneShotDecision 
 export class BotScheduler {
   readonly #deps: BotSchedulerDeps;
   readonly #tickMs: number;
+  readonly #maxConsecutiveUnattendedWakes: number;
+  readonly #maxFiresPerHour: number;
+  readonly #rateWindowMs: number;
   readonly #statePath: string;
   readonly #wakesDir: string;
   #cron: Array<{ key: string; entry: BotScheduleConfig; spec: CronSpec }> = [];
   #defaultChatId: string | undefined;
   /** Fingerprint of the applied config — reload no-ops (and stays silent) when unchanged. */
   #configFingerprint: string;
+  #guardrails = new Map<string, TargetGuardrailState>();
+  #guardrailsLoaded = false;
+  #guardrailsDirty = false;
+  /** Targets reset by `recordHumanActivity` before the initial state-file hydration. */
+  #pendingHumanResets = new Set<string>();
   #timer: ReturnType<typeof setInterval> | undefined;
   #running = false;
   /** Awaitable current cycle — same M1 shutdown-drain shape as CommentPoller. */
@@ -225,6 +380,18 @@ export class BotScheduler {
   constructor(deps: BotSchedulerDeps, opts?: BotSchedulerOptions) {
     this.#deps = deps;
     this.#tickMs = opts?.tickMs ?? DEFAULT_TICK_MS;
+    this.#maxConsecutiveUnattendedWakes = normalizeLimit(
+      opts?.guardrails?.maxConsecutiveUnattendedWakes,
+      DEFAULT_MAX_CONSECUTIVE_UNATTENDED_WAKES,
+    );
+    this.#maxFiresPerHour = normalizeLimit(
+      opts?.guardrails?.maxFiresPerHour,
+      DEFAULT_MAX_FIRES_PER_HOUR,
+    );
+    this.#rateWindowMs =
+      opts?.guardrails?.rateWindowMs && opts.guardrails.rateWindowMs > 0
+        ? opts.guardrails.rateWindowMs
+        : DEFAULT_RATE_WINDOW_MS;
     this.#statePath = path.join(deps.botDir, "schedule-state.json");
     this.#wakesDir = path.join(deps.botDir, "wakes");
     this.#defaultChatId = deps.defaultChatId;
@@ -259,6 +426,236 @@ export class BotScheduler {
   /** Number of active cron entries (post-parse). Exposed for startup logging. */
   get cronCount(): number {
     return this.#cron.length;
+  }
+
+  /**
+   * Notify the scheduler that a human sent a message in `(chatId, threadId?)`.
+   * Resets the consecutive-unattended one-shot counter and lifts any
+   * `unattended_loop` circuit-breaker pause for that target (and chat-level
+   * target when `threadId` is provided). Synchronous so inbound message
+   * handlers can invoke it without awaiting I/O.
+   */
+  recordHumanActivity(chatId: string, threadId?: string): void {
+    const trimmedChat = chatId.trim();
+    if (!trimmedChat) return;
+    const keys = [guardrailTargetKey(trimmedChat, threadId)];
+    if (threadId?.trim()) {
+      keys.push(guardrailTargetKey(trimmedChat));
+    }
+    let changed = false;
+    for (const key of keys) {
+      if (this.#resetUnattendedForKey(key)) {
+        changed = true;
+      }
+      if (!this.#guardrailsLoaded) {
+        this.#pendingHumanResets.add(key);
+      }
+    }
+    if (changed) {
+      this.#guardrailsDirty = true;
+    }
+  }
+
+  /**
+   * Cancel pending one-shot wakes bound to a closed topic under this bot's
+   * `wakes/` directory. Convenience wrapper around {@link cancelWakesForThread}.
+   */
+  async cancelWakesForThread(threadId: string): Promise<string[]> {
+    return cancelWakesForThread(this.#wakesDir, threadId);
+  }
+
+  /** Snapshot current in-memory guardrail state for `(chatId, threadId?)`. */
+  getGuardrailState(chatId: string, threadId?: string): TargetGuardrailState | undefined {
+    const entry = this.#guardrails.get(guardrailTargetKey(chatId, threadId));
+    return entry ? cloneGuardrailState(entry) : undefined;
+  }
+
+  #resetUnattendedForKey(key: string): boolean {
+    const existing = this.#guardrails.get(key);
+    if (!existing) return false;
+    let changed = false;
+    if (existing.consecutive_unattended_oneshots !== 0) {
+      existing.consecutive_unattended_oneshots = 0;
+      changed = true;
+    }
+    if (existing.paused_reason === "unattended_loop") {
+      delete existing.paused_reason;
+      delete existing.paused_at;
+      delete existing.pause_notified;
+      changed = true;
+    }
+    return changed;
+  }
+
+  #hydrateGuardrails(state: ScheduleStateFile): void {
+    if (this.#guardrailsLoaded) return;
+    if (state.guardrails && typeof state.guardrails === "object") {
+      for (const [key, raw] of Object.entries(state.guardrails)) {
+        if (!raw || typeof raw !== "object") continue;
+        const fires = Array.isArray(raw.recent_fires_ms)
+          ? raw.recent_fires_ms.filter((n): n is number => typeof n === "number" && Number.isFinite(n))
+          : [];
+        const consecutive =
+          typeof raw.consecutive_unattended_oneshots === "number" &&
+          Number.isFinite(raw.consecutive_unattended_oneshots) &&
+          raw.consecutive_unattended_oneshots >= 0
+            ? Math.floor(raw.consecutive_unattended_oneshots)
+            : 0;
+        this.#guardrails.set(key, {
+          recent_fires_ms: fires,
+          consecutive_unattended_oneshots: consecutive,
+          ...(raw.paused_reason === "unattended_loop" || raw.paused_reason === "rate_limit"
+            ? { paused_reason: raw.paused_reason }
+            : {}),
+          ...(typeof raw.paused_at === "string" ? { paused_at: raw.paused_at } : {}),
+          ...(raw.pause_notified === true ? { pause_notified: true } : {}),
+        });
+      }
+    }
+    this.#guardrailsLoaded = true;
+    for (const key of this.#pendingHumanResets) {
+      if (this.#resetUnattendedForKey(key)) {
+        this.#guardrailsDirty = true;
+      }
+    }
+    this.#pendingHumanResets.clear();
+  }
+
+  #getOrCreateGuardrail(key: string): TargetGuardrailState {
+    let entry = this.#guardrails.get(key);
+    if (!entry) {
+      entry = { recent_fires_ms: [], consecutive_unattended_oneshots: 0 };
+      this.#guardrails.set(key, entry);
+    }
+    return entry;
+  }
+
+  #pruneGuardrailWindow(entry: TargetGuardrailState, nowMs: number): void {
+    const cutoff = nowMs - this.#rateWindowMs;
+    const kept = entry.recent_fires_ms.filter((ts) => ts > cutoff && ts <= nowMs + 60_000);
+    if (kept.length !== entry.recent_fires_ms.length) {
+      entry.recent_fires_ms = kept;
+      this.#guardrailsDirty = true;
+    }
+    // Auto-lift rate_limit pause once the rolling window drops below the cap.
+    if (
+      entry.paused_reason === "rate_limit" &&
+      (this.#maxFiresPerHour === 0 || entry.recent_fires_ms.length < this.#maxFiresPerHour)
+    ) {
+      delete entry.paused_reason;
+      delete entry.paused_at;
+      delete entry.pause_notified;
+      this.#guardrailsDirty = true;
+    }
+  }
+
+  #serializeGuardrails(nowMs: number): Record<string, TargetGuardrailState> | undefined {
+    const out: Record<string, TargetGuardrailState> = {};
+    for (const [key, entry] of this.#guardrails.entries()) {
+      this.#pruneGuardrailWindow(entry, nowMs);
+      if (
+        entry.recent_fires_ms.length === 0 &&
+        entry.consecutive_unattended_oneshots === 0 &&
+        !entry.paused_reason
+      ) {
+        this.#guardrails.delete(key);
+        continue;
+      }
+      out[key] = cloneGuardrailState(entry);
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  }
+
+  async #checkCircuitBreaker(opts: {
+    chatId: string;
+    threadId?: string;
+    source: "cron" | "oneshot";
+    now: Date;
+    label: string;
+  }): Promise<boolean> {
+    const key = guardrailTargetKey(opts.chatId, opts.threadId);
+    const entry = this.#getOrCreateGuardrail(key);
+    this.#pruneGuardrailWindow(entry, opts.now.getTime());
+
+    let tripReason: CircuitBreakerReason | undefined;
+    if (
+      opts.source === "oneshot" &&
+      this.#maxConsecutiveUnattendedWakes > 0 &&
+      entry.consecutive_unattended_oneshots >= this.#maxConsecutiveUnattendedWakes
+    ) {
+      tripReason = "unattended_loop";
+    } else if (
+      this.#maxFiresPerHour > 0 &&
+      entry.recent_fires_ms.length >= this.#maxFiresPerHour
+    ) {
+      tripReason = "rate_limit";
+    }
+
+    if (!tripReason) return true;
+
+    const alreadyPausedSameReason = entry.paused_reason === tripReason;
+    const alreadyNotified = alreadyPausedSameReason && entry.pause_notified === true;
+    if (alreadyPausedSameReason && alreadyNotified) {
+      // Already paused and logged/notified for this reason — avoid 30s disk/log spam.
+      return false;
+    }
+
+    entry.paused_reason = tripReason;
+    if (!alreadyPausedSameReason || !entry.paused_at) {
+      entry.paused_at = opts.now.toISOString();
+    }
+    entry.pause_notified = true;
+    this.#guardrailsDirty = true;
+
+    const scopeLabel = opts.threadId ? `chat=${opts.chatId} thread=${opts.threadId}` : `chat=${opts.chatId}`;
+    this.#log(
+      `circuit breaker PAUSED ${opts.source} "${opts.label}" for ${scopeLabel} ` +
+        `(reason=${tripReason}, consecutiveUnattended=${entry.consecutive_unattended_oneshots}/${this.#maxConsecutiveUnattendedWakes}, ` +
+        `firesInWindow=${entry.recent_fires_ms.length}/${this.#maxFiresPerHour})`,
+    );
+
+    if (this.#deps.onCircuitBreakerPause) {
+      const noticeText =
+        tripReason === "unattended_loop"
+          ? `⚠️ 已自动暂停该话题的连续定时唤醒（已连续无人响应触发 ${entry.consecutive_unattended_oneshots} 次，超过上限 ${this.#maxConsecutiveUnattendedWakes} 次）。回复任意消息后将自动恢复。`
+          : `⚠️ 已自动暂停高频自动唤醒（近 1 小时内已触发 ${entry.recent_fires_ms.length} 次，达到上限 ${this.#maxFiresPerHour} 次）。待窗口冷却后自动恢复，请核查定时配置是否存在自激循环。`;
+      const event: CircuitBreakerPauseEvent = {
+        botId: this.#deps.botId,
+        chatId: opts.chatId,
+        ...(opts.threadId ? { threadId: opts.threadId } : {}),
+        source: opts.source,
+        reason: tripReason,
+        firesInWindow: entry.recent_fires_ms.length,
+        consecutiveUnattended: entry.consecutive_unattended_oneshots,
+        maxFiresPerHour: this.#maxFiresPerHour,
+        maxConsecutiveUnattendedWakes: this.#maxConsecutiveUnattendedWakes,
+        pausedAt: entry.paused_at,
+        noticeText,
+      };
+      try {
+        await this.#deps.onCircuitBreakerPause(event);
+      } catch (err) {
+        this.#log(`onCircuitBreakerPause callback failed: ${String(err)}`);
+      }
+    }
+
+    return false;
+  }
+
+  #recordSuccessfulFire(opts: {
+    chatId: string;
+    threadId?: string;
+    source: "cron" | "oneshot";
+    now: Date;
+  }): void {
+    const key = guardrailTargetKey(opts.chatId, opts.threadId);
+    const entry = this.#getOrCreateGuardrail(key);
+    this.#pruneGuardrailWindow(entry, opts.now.getTime());
+    entry.recent_fires_ms.push(opts.now.getTime());
+    if (opts.source === "oneshot") {
+      entry.consecutive_unattended_oneshots += 1;
+    }
+    this.#guardrailsDirty = true;
   }
 
   start(): void {
@@ -327,15 +724,30 @@ export class BotScheduler {
     } catch (err) {
       this.#log(`config reload failed (keeping current schedules): ${String(err)}`);
     }
+    const now = this.#now();
+    const state = await this.#readState();
+    this.#hydrateGuardrails(state);
+    let stateDirty = false;
     try {
-      await this.#tickCron();
+      stateDirty = (await this.#tickCron(state, now)) || stateDirty;
     } catch (err) {
       this.#log(`cron tick failed (next tick retries): ${String(err)}`);
     }
     try {
-      await this.#tickOneShots();
+      await this.#tickOneShots(now);
     } catch (err) {
       this.#log(`one-shot tick failed (next tick retries): ${String(err)}`);
+    }
+    if (stateDirty || this.#guardrailsDirty) {
+      const serialized = this.#serializeGuardrails(now.getTime());
+      if (serialized) state.guardrails = serialized;
+      else delete state.guardrails;
+      try {
+        await this.#writeState(state);
+        this.#guardrailsDirty = false;
+      } catch (err) {
+        this.#log(`schedule state write failed (next tick retries): ${String(err)}`);
+      }
     }
   }
 
@@ -354,10 +766,8 @@ export class BotScheduler {
     );
   }
 
-  async #tickCron(): Promise<void> {
-    if (this.#cron.length === 0) return;
-    const now = this.#now();
-    const state = await this.#readState();
+  async #tickCron(state: ScheduleStateFile, now: Date): Promise<boolean> {
+    if (this.#cron.length === 0) return false;
     let dirty = false;
 
     for (const { key, entry, spec } of this.#cron) {
@@ -390,20 +800,31 @@ export class BotScheduler {
         if (!chatId) {
           this.#log(`cron "${entry.cron}" due but no chat_id/schedule_chat_id — skipped`);
         } else {
-          const ok = await this.#deps.fire({
-            prompt: entry.prompt,
-            note: entry.note,
+          const allowed = await this.#checkCircuitBreaker({
             chatId,
             source: "cron",
-            id: key,
-            occurrence: nextFireAt.toISOString(),
+            now,
+            label: entry.note ?? entry.cron,
           });
-          this.#log(
-            `cron "${entry.cron}" fired (${entry.note ?? "no note"}): ` +
-              (ok ? "dispatched" : "mirror/dispatch failed — advancing anyway"),
-          );
-          const cur = state.cron[key];
-          if (cur) cur.last_fired_at = now.toISOString();
+          if (allowed) {
+            const ok = await this.#deps.fire({
+              prompt: entry.prompt,
+              note: entry.note,
+              chatId,
+              source: "cron",
+              id: key,
+              occurrence: nextFireAt.toISOString(),
+            });
+            if (ok) {
+              this.#recordSuccessfulFire({ chatId, source: "cron", now });
+            }
+            this.#log(
+              `cron "${entry.cron}" fired (${entry.note ?? "no note"}): ` +
+                (ok ? "dispatched" : "mirror/dispatch failed — advancing anyway"),
+            );
+            const cur = state.cron[key];
+            if (cur) cur.last_fired_at = now.toISOString();
+          }
         }
       }
       state.cron[key] = {
@@ -421,10 +842,10 @@ export class BotScheduler {
       }
     }
 
-    if (dirty) await this.#writeState(state);
+    return dirty;
   }
 
-  async #tickOneShots(): Promise<void> {
+  async #tickOneShots(now: Date): Promise<void> {
     let files: string[];
     try {
       files = (await readdir(this.#wakesDir)).filter((f) => f.endsWith(".json"));
@@ -432,7 +853,6 @@ export class BotScheduler {
       return; // wakes/ doesn't exist yet — nothing queued
     }
     if (files.length === 0) return;
-    const now = this.#now();
 
     for (const file of files.sort()) {
       const full = path.join(this.#wakesDir, file);
@@ -464,6 +884,10 @@ export class BotScheduler {
         await unlink(full).catch(() => undefined);
         continue;
       }
+      const wakeThreadId =
+        typeof wake.thread_id === "string" && wake.thread_id.trim()
+          ? wake.thread_id.trim()
+          : undefined;
       const anchorMessageId =
         typeof wake.anchor_message_id === "string" && wake.anchor_message_id.trim()
           ? wake.anchor_message_id.trim()
@@ -473,10 +897,26 @@ export class BotScheduler {
           ? wake.display_text.trim()
           : undefined;
       const silentTriage = wake.silent_triage === true;
+      const breakerThreadId = wakeThreadId ?? anchorMessageId;
+
+      const allowed = await this.#checkCircuitBreaker({
+        chatId,
+        threadId: breakerThreadId,
+        source: "oneshot",
+        now,
+        label: wake.note ?? file,
+      });
+      if (!allowed) {
+        // Keep queued while paused so human activity or window cooldown can
+        // resume it (or `expire_after` can naturally drop stale wakes).
+        continue;
+      }
+
       const ok = await this.#deps.fire({
         prompt: wake.prompt,
         note: wake.note,
         chatId,
+        ...(wakeThreadId ? { threadId: wakeThreadId } : {}),
         source: "oneshot",
         id: file,
         occurrence: wake.at,
@@ -485,6 +925,12 @@ export class BotScheduler {
         ...(silentTriage ? { silentTriage: true } : {}),
       });
       if (ok) {
+        this.#recordSuccessfulFire({
+          chatId,
+          threadId: breakerThreadId,
+          source: "oneshot",
+          now,
+        });
         await unlink(full).catch(() => undefined);
         this.#log(`wake ${file} fired (${wake.note ?? "no note"})`);
       } else {

@@ -30,6 +30,22 @@ Larkway makes that bot trivially installable and persistent: one `larkway start`
 
 ---
 
+## When to use Larkway — and when not to
+
+**Use Larkway when:**
+
+- Your team already lives in **Feishu / Lark** and wants a native **topic = session** workflow (plus an in-app `📢 Group Announcement` board for focused mission groups) without adopting another web tracker or account system.
+- You want to reuse existing local coding CLIs and subscriptions (**Claude Code, Codex, Antigravity/Gemini**, or BYO models via **`pi`**) directly against your real repositories, `AGENTS.md` / `CLAUDE.md`, and skills.
+- You want source code, workspaces, and credentials to stay on **your own machine or VPC** behind an outbound-only WebSocket (no public webhook endpoint).
+
+**Do NOT use Larkway when:**
+
+- You want a **standalone Linear- or Jira-style web issue tracker**, sprint board, or separate multi-org SaaS workspace — Larkway intentionally stays inside Feishu instead of becoming a second collaboration app.
+- You want a **single-vendor closed cloud IDE or turnkey multi-tenant cloud sandbox** — Larkway is a thin bridge running local CLIs as the bridge host user; OS/container/VM sandboxing is your responsibility (see [docs/security-model.md](docs/security-model.md)).
+- You want **bridge-orchestrated deterministic workflows** — Larkway never embeds repo or approval workflows in bridge code; behavior lives in your agent's instructions, skills, and tools.
+
+---
+
 ## How it works
 
 ```
@@ -169,6 +185,11 @@ not enforcement.
   identity configuration isolation, not an OS sandbox; full-access agents
   can still read files permitted to the host user.
 
+For the full threat model — recommended OS user / container / VM isolation
+tiers, Feishu app-identity (`tenant_access_token`) boundary, subscription key
+stripping, per-backend permission-mode matrix, and BYO workspace guarantees —
+read **[docs/security-model.md](docs/security-model.md)**.
+
 ---
 
 ## Defining a bot (three layers)
@@ -274,6 +295,7 @@ platform-fact writeups: [docs/task-handle.md](docs/task-handle.md).
 
 | Topic | File |
 |---|---|
+| Security model (execution, identity, permissions, BYO) | [docs/security-model.md](docs/security-model.md) |
 | Architecture diagram + module I/O | [docs/architecture.md](docs/architecture.md) |
 | Agent capability model (L0–L3) | [docs/agent-capability-model.md](docs/agent-capability-model.md) |
 | Agent workspace runtime (v0.3) | [docs/agent-workspace.md](docs/agent-workspace.md) |

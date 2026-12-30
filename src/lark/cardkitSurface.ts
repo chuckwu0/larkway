@@ -1,14 +1,26 @@
-import type { Choice, ContentBlock, ImageBlock } from "./card.js";
+import { sanitizeOperatorMarkdown, type Choice, type ContentBlock, type ImageBlock } from "./card.js";
 import { decisionVersion } from "./decisionVersion.js";
+import {
+  buildQuestionFormElement,
+  formatQuestionFormFallbackText,
+  QUESTION_FORM_DEFAULT_HEADER_TITLE,
+  questionFormElementCount,
+  resolveQuestionFormInput,
+  type QuestionFormSpec,
+  type QuestionFormSpecInput,
+  type QuestionItemInput,
+} from "../bridge/questionForm.js";
 
 export const CARDKIT_FINAL_ELEMENT_ID = "final_md";
 export const CARDKIT_FOOTER_ELEMENT_ID = "footer_md";
 export const CARDKIT_CHOICES_ELEMENT_ID = "choices_slot";
+export const CARDKIT_QUESTION_FORM_ELEMENT_ID = "question_form";
 /** COT-in-card (方案 B): the collapsible reasoning panel and its inner markdown. */
 export const CARDKIT_COT_PANEL_ELEMENT_ID = "cot_panel";
 export const CARDKIT_COT_INNER_ELEMENT_ID = "cot_inner_md";
 
 export const MAX_CARD_BYTES = 30 * 1024;
+const MAX_CARD_ELEMENTS = 50;
 const FINAL_BUDGET_CHARS = 22_000;
 const OVERFLOW_SUFFIX = "\n\n_（内容较长，后续部分见下方续发消息或本地 session 产物）_";
 const HARD_FALLBACK_CONTENT = "_内容过长，已截断。完整内容请查看下方续发消息或本地 session 产物。_";
@@ -42,6 +54,12 @@ export interface BuildCardKitFinalCardOpts {
   mentions?: CardKitMentionTarget[];
   choices?: Choice[];
   choicePrompt?: string;
+  /** Optional multi-question confirmation form spec (renders native CardKit 2.0 `form`). */
+  questionForm?: QuestionFormSpecInput;
+  /** Shorthand array of multi-question items (normalized into a `QuestionFormSpec`). */
+  questions?: QuestionItemInput[];
+  /** Optional explicit token for the question form submit callback (defaults to content hash). */
+  questionFormToken?: string;
   imageBlocks?: ImageBlock[];
   contentBlocks?: ContentBlock[];
   /**
@@ -156,7 +174,11 @@ function binarySearchAnswerFit(
 function fitCardToBudget(
   card: Record<string, unknown>,
   fullContent: string,
-  meta?: { choicePromptIndex?: number; choicePromptText?: string },
+  meta?: {
+    choicePromptIndex?: number;
+    choicePromptText?: string;
+    questionFormSpec?: QuestionFormSpec;
+  },
 ): { card: Record<string, unknown>; overflowText?: string } {
   if (cardByteLength(card) <= MAX_CARD_BYTES) {
     return { card };
@@ -209,7 +231,7 @@ function fitCardToBudget(
 
   // If optional elements (like a huge choicePrompt or COT panel) ate the entire
   // card budget so even 0 chars of answer fit, shed those optional elements and
-  // re-evaluate so both the answer and the choice buttons stay intact.
+  // re-evaluate so both the answer and interactive controls stay intact.
   if (best === 0) {
     if (cotPanelIndex >= 0) {
       elements.splice(cotPanelIndex, 1);
@@ -242,14 +264,21 @@ function fitCardToBudget(
   }
 
   // 3. Hard fallback: replace answer and shed optional elements until strictly <= MAX_CARD_BYTES.
+  // Shed non-interactive elements (images, dividers, extra markdown, COT panel) BEFORE
+  // touching the interactive form / choice row so user controls survive budget pressure.
   tryShedChoicePrompt();
   finalElement["content"] = HARD_FALLBACK_CONTENT;
   const fallbackParts: string[] = [...(fullContent ? [fullContent] : []), ...extraOverflowParts];
 
+  const isProtectedInteractive = (el: Record<string, unknown>): boolean =>
+    el["tag"] === "form" ||
+    el["element_id"] === CARDKIT_QUESTION_FORM_ELEMENT_ID ||
+    el["element_id"] === CARDKIT_CHOICES_ELEMENT_ID;
+
   if (cardByteLength(cloned) > MAX_CARD_BYTES) {
     for (let i = elements.length - 1; i >= 0 && cardByteLength(cloned) > MAX_CARD_BYTES; i -= 1) {
       const el = elements[i]!;
-      if (el === finalElement) continue;
+      if (el === finalElement || isProtectedInteractive(el)) continue;
       elements.splice(i, 1);
       if (
         el["tag"] === "markdown" &&
@@ -257,6 +286,19 @@ function fitCardToBudget(
         el["content"] !== CHOICE_PROMPT_OVERFLOW_PLACEHOLDER
       ) {
         fallbackParts.push(el["content"]);
+      }
+    }
+  }
+
+  // Last-resort pass: if even the interactive element alone exceeds MAX_CARD_BYTES,
+  // shed it and preserve a plain-text summary in overflowText so the card never rejects.
+  if (cardByteLength(cloned) > MAX_CARD_BYTES) {
+    for (let i = elements.length - 1; i >= 0 && cardByteLength(cloned) > MAX_CARD_BYTES; i -= 1) {
+      const el = elements[i]!;
+      if (el === finalElement) continue;
+      elements.splice(i, 1);
+      if (el["tag"] === "form" && meta?.questionFormSpec) {
+        fallbackParts.push(formatQuestionFormFallbackText(meta.questionFormSpec));
       }
     }
   }
@@ -365,6 +407,15 @@ export function buildCardKitFinalCardWithOverflow(
   opts: BuildCardKitFinalCardOpts,
 ): BuiltCardKitFinalCard {
   const elements: unknown[] = [];
+  const resolvedQuestionForm = resolveQuestionFormInput(
+    opts.questionForm,
+    opts.questions,
+    opts.choicePrompt,
+  );
+  const questionFormPrompt = resolvedQuestionForm
+    ? (opts.choicePrompt ?? resolvedQuestionForm.prompt)?.trim() || undefined
+    : undefined;
+
   // Collapsed reasoning panel sits ABOVE the answer (matches its streaming
   // position). Embedded here so the full-card rebuild keeps it (collapsed).
   if (opts.cotPanel) {
@@ -386,20 +437,66 @@ export function buildCardKitFinalCardWithOverflow(
   } else if (opts.imageBlocks?.length) {
     images.push(...opts.imageBlocks);
   }
+
+  // Respect CardKit 2.0's 50-component cap: reserve space for the interactive
+  // form / choices tail before appending optional image elements.
+  const reservedTailElements = resolvedQuestionForm
+    ? 1 + (questionFormPrompt ? 1 : 0) + questionFormElementCount(resolvedQuestionForm)
+    : opts.choices?.length
+      ? 3 + opts.choices.length * 2 + (opts.choicePrompt ? 1 : 0)
+      : 0;
+  const currentComponentCount = (): number =>
+    elements.reduce<number>((acc, el) => {
+      const rec = el as Record<string, unknown>;
+      const nested = Array.isArray(rec["elements"]) ? rec["elements"].length : 0;
+      return acc + 1 + nested;
+    }, 0);
+
   if (images.length) {
-    elements.push({ tag: "hr" });
-    for (const image of images) elements.push(buildImageElement(image));
+    const allowedImages = Math.max(
+      0,
+      MAX_CARD_ELEMENTS - currentComponentCount() - reservedTailElements - 1,
+    );
+    const boundedImages = images.slice(0, allowedImages);
+    if (boundedImages.length) {
+      elements.push({ tag: "hr" });
+      for (const image of boundedImages) elements.push(buildImageElement(image));
+    }
   }
+
   let choicePromptIndex: number | undefined;
-  if (opts.choices?.length) {
+  let choicePromptText: string | undefined;
+  if (resolvedQuestionForm) {
+    elements.push({ tag: "hr" });
+    if (questionFormPrompt) {
+      choicePromptIndex = elements.length;
+      choicePromptText = sanitizeOperatorMarkdown(questionFormPrompt);
+      elements.push(markdown(choicePromptText));
+    }
+    elements.push(
+      buildQuestionFormElement({
+        spec: resolvedQuestionForm,
+        prompt: questionFormPrompt,
+        token: opts.questionFormToken,
+        threadId: opts.threadId,
+        chatType: opts.chatType,
+        elementId: CARDKIT_QUESTION_FORM_ELEMENT_ID,
+        sanitizeText: sanitizeOperatorMarkdown,
+      }),
+    );
+  } else if (opts.choices?.length) {
     elements.push({ tag: "hr" });
     if (opts.choicePrompt) {
       choicePromptIndex = elements.length;
+      choicePromptText = opts.choicePrompt;
       elements.push(markdown(opts.choicePrompt));
     }
     elements.push(markdown(buildChoiceLegend(opts.choices)));
     elements.push(buildChoiceRow(opts.choices, opts.choicePrompt, opts.threadId, opts.chatType));
   }
+
+  const effectiveHeaderTitle =
+    opts.headerTitle ?? (resolvedQuestionForm ? QUESTION_FORM_DEFAULT_HEADER_TITLE : undefined);
   const cardSkeleton: Record<string, unknown> = {
     schema: "2.0",
     config: {
@@ -407,10 +504,10 @@ export function buildCardKitFinalCardWithOverflow(
       streaming_mode: false,
       summary: { content: truncateChars(opts.finalText.replace(/\s+/g, " ").trim(), 50, "...") },
     },
-    ...(opts.headerTitle
+    ...(effectiveHeaderTitle
       ? {
           header: {
-            title: plainText(opts.headerTitle),
+            title: plainText(effectiveHeaderTitle),
             template: opts.headerTemplate ?? "orange",
           },
         }
@@ -420,7 +517,12 @@ export function buildCardKitFinalCardWithOverflow(
   return fitCardToBudget(
     cardSkeleton,
     fullContent,
-    choicePromptIndex !== undefined ? { choicePromptIndex, choicePromptText: opts.choicePrompt } : undefined,
+    choicePromptIndex !== undefined || resolvedQuestionForm
+      ? {
+          ...(choicePromptIndex !== undefined ? { choicePromptIndex, choicePromptText } : {}),
+          ...(resolvedQuestionForm ? { questionFormSpec: resolvedQuestionForm } : {}),
+        }
+      : undefined,
   );
 }
 

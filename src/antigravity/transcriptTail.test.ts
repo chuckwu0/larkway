@@ -361,4 +361,42 @@ describe("AntigravityTranscriptTailer", () => {
     expect(resumedEvents).toHaveLength(0);
     resumedTailer.stop();
   });
+
+  it("releases openTailTools on GENERIC ERROR, reports USER_INPUT <= watermark, and ignores empty-output retry notices", async () => {
+    const file = await makeTempTranscript([]);
+    const events: AgentStreamEvent[] = [];
+    const seenUserInputs: Array<{ content: string; stepIndex?: number }> = [];
+
+    const tailer = new AntigravityTranscriptTailer({
+      conversationId: "conv-hardening",
+      skipSeed: true,
+      getStdoutWatermark: () => 5,
+      onUserInput: (content, stepIndex) => seenUserInputs.push({ content, stepIndex }),
+      resolvePath: () => file,
+      isStdoutSilent: () => true,
+      onEvent: (ev) => events.push(ev),
+    });
+
+    await appendFile(
+      file,
+      [
+        JSON.stringify({ step_index: 4, type: "USER_INPUT", content: "[larkway-steer:abcd1234]\ncheck error" }),
+        JSON.stringify({ step_index: 6, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [{ name: "run_command", args: {} }] }),
+        JSON.stringify({ step_index: 7, type: "GENERIC", status: "ERROR", content: "exit code 1" }),
+        JSON.stringify({ step_index: 8, type: "PLANNER_RESPONSE", status: "DONE", content: "⚠ Model produced invalid output." }),
+        JSON.stringify({ step_index: 9, type: "ERROR_MESSAGE", content: "transient error" }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    await tailer.pollOnce();
+    // USER_INPUT <= watermark still notified receipt observer
+    expect(seenUserInputs).toEqual([{ content: "[larkway-steer:abcd1234]\ncheck error", stepIndex: 4 }]);
+    // GENERIC ERROR properly released openTailTools and emitted tool_result
+    expect(events.map((e) => e.type)).toEqual(["tool_use", "tool_result", "raw"]);
+    expect(tailer.getExitStallSnapshot().openTailTools).toBe(0);
+    // Retry notice and ERROR_MESSAGE never produce a substantive final planner snapshot
+    expect(tailer.getExitStallSnapshot().finalPlanner).toBeUndefined();
+    tailer.stop();
+  });
 });

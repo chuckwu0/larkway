@@ -18,7 +18,12 @@
 
 ## 运行中输入
 
-支持输入能力的 `RunHandle` 提供可选 `steer(prompt)`。当前 Codex 冷启动与热池实现原生 `turn/steer`，使用当前原生 thread 和 expectedTurnId，不另开 turn、session 或子进程。原轮次的总预算不重置。
+支持输入能力的 `RunHandle` 提供可选 `steer(prompt)`，不重置原轮次的总预算：
+
+- **Codex**：冷启动与热池实现原生 `turn/steer`，使用当前原生 thread 和 `expectedTurnId`，不另开 turn、session 或子进程。
+- **Antigravity（`agy`）**：`agy` 非交互 `stream-json` 模式仅从 stdin 读取初始 prompt；Larkway 启动每轮独立的随机 token 保护本机回环 HTTP 服务（`127.0.0.1:0`），在 `cwd` 下不存在 `.agents/hooks.json`（或仅含 Larkway 托管标记）时临时写入并按引用计数复用托管 `.agents/hooks.json`（权限 `0600`，`PreInvocation` 调用隐藏子命令 `agy-hook-relay` 注入追加步骤，仅匹配当前 `conversationId`，子 agent 调用不会截获父轮次输入），并在最后一个活跃轮次结束、中止或退出后自动清理。
+  - **BYO 工作区安全边界**：若 `cwd` 已存在用户自建或软链的 `.agents/hooks.json`（或在运行期间被用户改动），Larkway 严格不覆盖、不修改、不删除，`steer()` 返回 `rejected` 并回退为常规串行排队（详见 [安全模型](security-model.md)）。
+  - **严格送达回执**：每条追加消息附带唯一随机标记 `[larkway-steer:<hex>]`，仅当 `agy` 事件流或会话 transcript 确认出现携带该精确标记的 `user_input` / `USER_INPUT` 记录时才结算为 `accepted`；轮次结束前未被 hook 领取的结算为 `rejected`（安全转入队列）；已被领取但在确认窗口（默认 15s）或轮次结束前未看到标记回执的严格结算为 `unknown`（绝不误判为 `accepted`，也不自动重发）。
 
 入站继续经过原有 transport 的身份/触发/去重规则。handler 在工作并发槽之外按 session 顺序交付补充消息；只有同 bot、相同 canonical session 和 chat 的活跃 handle 可以接收。quote reply 的 queue key 可能宽于 session key，不能只凭 queue key 插话。
 
@@ -80,13 +85,19 @@ bridge 只接受 `message_id` 与当前主卡触发消息精确匹配的声明�
 
 最终答复仍以原生 final 通道或已有答案 marker 为准；卡片交付不代表飞书任务已验收。需要人工确认时结论准确说明未决事项，不自动勾完任务。
 
-已有原生会话升级时，仅补发一次新输出契约，保留原 session/history，不重开会话；后续继续增量 prompt。其他后端尚无运行中输入能力时仍按原队列处理，不宣称已具备 Codex 的实时插话能力。
+已有原生会话升级时，仅补发一次新输出契约，保留原 session/history，不重开会话；后续继续增量 prompt。尚未提供 `steer` 能力的后端（如 Claude / pi）仍按原队列处理，不宣称具备实时插话能力。
 
 CardKit `firstVisibleReplyAt` 记录首次成功提交可见正文的时间，`firstAnswerAt` 仍只表示最终答案事件；普通消息的实际送达需要独立回读，不能用原生输入 accepted 替代回复送达。
 
 ## 选择与状态
 
 新生成的选择按钮携带 question/options 的稳定版本。handler 在最终卡片发布前保存本 session 的 `decision.json`；旧版本或已经没有有效选择的按钮被拒绝，提示查看最新回复。解释 A/B 不等于已选择；仍声明的相同问题可以跨轮次保留。
+
+除单选 `choices`（100% 保持兼容）外，Agent 还可在 `.larkway/state.json` 中声明结构化多题确认表单 `questions`（1–10 题，每题 2–8 个选项，可标 `recommended: true` 显示 `⭐ 推荐`，默认 `allow_skip: true`）或完整 `question_form`（可额外指定 `prompt`、默认开启的 `allow_note` 自由补充框与 `submit_label`）：
+
+- 终卡渲染橙色 `⏸ 等待确认` 头部与飞书 CardKit 2.0 原生 `form` 容器（`select_static` + 可选 `input` + `form_action_type: "submit"` 提交按钮，附带 `larkway_thread_id` / `larkway_chat_type` 跨重启路由元数据）。
+- handler 在发卡前将规范化表单及确定性 SHA-256 `token` 原子写入本 session 的 `decision.json`（与既有 `choices` 记录兼容；损坏或过期文件按失效安全拒绝）。由于飞书长连接异步回调不返回前端弹窗 toast，校验反馈与确认回执统一以**话题内回复提示**呈现：空提交（未选择任何项且未填备注）、漏填必选题（`allow_skip: false`）或非法选项均以话题内提示拒绝，**不消耗 token、不触发新轮次**，且放行用户补填后重新提交；有效提交**原子消耗 token**，非阻塞地在话题内回显纯文本确认回执（`✅ 已提交确认`，列出已选项/已跳过项与备注），同时将确定性答案摘要送入下一轮，重复或过期提交一律拒绝。
+- **跳过题安全契约**：只要提交包含已跳过的问题，回传给 Agent 的 prompt 会显式附带约定——跳过项允许 Agent 结合上下文自行判断，但**「跳过」绝不构成对高风险或不可逆操作（如生产变更、删除数据、外发消息、权限扩张等）的批准**，涉及此类操作仍须再次明确请用户确认。
 
 普通最终卡片不添加“本轮已结束”等执行状态标题，也不添加“本轮结果”等分区。Agent 的业务内容、自定义标题及需要人行动的异常仍保留。业务验收状态由 Agent 或任务工作流提供，bridge 不根据 exitCode 0、choice 存在或文字措辞推断。飞书原生进度气泡的固定系统文案可能仍显示“任务已完成”，主卡不再重复一份执行完成提示。
 

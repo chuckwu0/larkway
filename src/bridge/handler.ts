@@ -144,6 +144,25 @@ import {
 import type { OutboundCotClient } from "../lark/channelCotClient.js";
 import type { RuntimeEventPatch } from "./eventLog.js";
 import { decisionVersion } from "../lark/decisionVersion.js";
+import {
+  classifyFailure,
+  extractErrorMessage,
+  formatFailureCardBody,
+  sanitizeRawError,
+  UnconfirmedCleanupGuard,
+  type ClassifiedFailure,
+} from "./failureTaxonomy.js";
+import {
+  formatQuestionFormSubmission,
+  QUESTION_FORM_CALLBACK_KIND,
+  questionFormToken,
+  resolveQuestionFormInput,
+  type QuestionFormSpec,
+} from "./questionForm.js";
+import {
+  recordSilentPatrolCheckin,
+  resolveLobbyPatrolHealthPath,
+} from "./patrolCheckin.js";
 import { InputDeliveryStore, renderSteeringInput, type InputDeliveryRecord } from "./inputDelivery.js";
 import { TaskCardProgress } from "./taskCardProgress.js";
 import {
@@ -638,6 +657,93 @@ export interface BridgeHandlerDeps {
    * message without restarting the bridge or interrupting in-flight turns.
    */
   reloadRuntimeConfig?: () => Promise<BotRuntimeConfigSlice | null>;
+  /**
+   * Optional human-activity hook (wired in `main.ts` to
+   * `scheduler.recordHumanActivity`) so real human messages reset per-target
+   * unattended one-shot wake circuit-breaker counters.
+   */
+  onHumanActivity?: (chatId: string, threadId?: string) => void;
+  /**
+   * Optional hook invoked when a topic settles to `lifecycle === "closed"` to
+   * mechanically withdraw pending one-shot wakes bound to that thread.
+   */
+  onTopicClosed?: (threadId: string) => Promise<string[] | void> | void;
+  /**
+   * Optional shared `UnconfirmedCleanupGuard` instance for blocking overlapping
+   * turns after an unconfirmed runner exit. Defaults to a per-handler instance.
+   */
+  cleanupGuard?: UnconfirmedCleanupGuard;
+}
+
+/**
+ * Persisted `<session>/.larkway/decision.json` record backing atomic
+ * single-use validation for both legacy `choices` buttons and multi-question
+ * CardKit 2.0 `question_form` submissions.
+ */
+export interface DecisionFileRecord {
+  version: string | null;
+  kind?: "choices" | "question_form";
+  questionForm?: QuestionFormSpec;
+  choicePrompt?: string;
+  consumedAt?: string;
+}
+
+let decisionTmpSeq = 0;
+
+async function writeDecisionFileAtomic(
+  decisionPath: string,
+  record: DecisionFileRecord,
+): Promise<void> {
+  await fs.mkdir(path.dirname(decisionPath), { recursive: true });
+  const tmpPath = `${decisionPath}.${process.pid}.${Date.now()}.${decisionTmpSeq++}.tmp`;
+  try {
+    await fs.writeFile(tmpPath, JSON.stringify(record), "utf8");
+    await fs.rename(tmpPath, decisionPath);
+  } catch (err) {
+    await fs.unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+}
+
+async function readDecisionFileSafe(
+  decisionPath: string,
+): Promise<{ record?: DecisionFileRecord; corrupt?: boolean }> {
+  let raw: string;
+  try {
+    raw = await fs.readFile(decisionPath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw err;
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { corrupt: true };
+    }
+    return { record: parsed as DecisionFileRecord };
+  } catch {
+    console.warn(`[bridge.handler] corrupt decision.json at ${decisionPath}; treating as expired`);
+    return { corrupt: true };
+  }
+}
+
+/**
+ * Redact secrets, CLI long flags, and local filesystem paths from an unknown
+ * agent-reported error string before placing it on a legacy Feishu card footer,
+ * while preserving clean short operator-facing errors (e.g. "编译失败").
+ */
+function sanitizeCardErrorSnippet(raw: string): string {
+  const cleaned = sanitizeRawError(raw)
+    .replace(/(?:^|\s)--[a-z0-9][a-z0-9-]*(?:=\S+)?/gi, " ")
+    .replace(/(^|[\s"'`(,=:])[A-Za-z]:\\[^\s"'`,;)\]]+/g, "$1[LOCAL_PATH]")
+    .replace(
+      /(^|[\s"'`(,=:])(?:~|\/(?:Users|home|private|var|tmp|etc|opt|root|usr|srv|Volumes|mnt|Library))\/[^\s"'`,;)\]]+/g,
+      "$1[LOCAL_PATH]",
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length <= 240) return cleaned;
+  return `${cleaned.slice(0, 239)}…`;
 }
 
 // ---------------------------------------------------------------------------
@@ -721,6 +827,8 @@ export class BridgeHandler {
     sessionId?: string;
     done: boolean;
   }>();
+  private readonly cleanupGuard: UnconfirmedCleanupGuard;
+  private cleanupLockSeq = 0;
 
   /**
    * v3.2 交接断链检测 (docs/task-handle.md §13, revision 2): per-thread "most
@@ -814,9 +922,15 @@ export class BridgeHandler {
 
   constructor(deps: BridgeHandlerDeps) {
     this.deps = deps;
+    this.cleanupGuard = deps.cleanupGuard ?? new UnconfirmedCleanupGuard();
     this.inputDeliveries = new InputDeliveryStore(path.join(
       deps.conventions.workspaceSessionsDir ?? deps.conventions.worktreesDir, "_input-deliveries", deps.botConfig?.id ?? "default",
     ));
+  }
+
+  /** Expose the handler's unconfirmed-cleanup guard for inspection or manual clear. */
+  getCleanupGuard(): UnconfirmedCleanupGuard {
+    return this.cleanupGuard;
   }
 
   /**
@@ -1246,6 +1360,25 @@ export class BridgeHandler {
       // the newly opened topic while turn 1 is still running strictly wait for
       // turn 1 instead of racing on the same session.
       const extraQueueKey = mainChatQuote && sessionKey !== key ? sessionKey : undefined;
+      // Record real human activity for scheduler self-excitation guardrails
+      // (before control-command short-circuits so /stop or card replies also
+      // count as human presence on this chat/thread).
+      const senderTypeLower =
+        typeof event.sender_type === "string" ? event.sender_type.toLowerCase() : "";
+      const isHumanInbound =
+        (event.larkway_trigger_type == null || event.larkway_trigger_type === "card_action") &&
+        senderTypeLower !== "app" &&
+        senderTypeLower !== "bot" &&
+        typeof event.chat_id === "string" &&
+        event.chat_id.length > 0;
+      if (isHumanInbound && this.deps.onHumanActivity) {
+        const activityThreadId = isSyntheticSessionKey(sessionKey) ? undefined : sessionKey;
+        try {
+          this.deps.onHumanActivity(event.chat_id, activityThreadId);
+        } catch (err) {
+          console.warn("[bridge.handler] onHumanActivity hook failed (continuing):", err);
+        }
+      }
       // BL-42 /stop: a bare "/stop" is a channel-level control command (the
       // Feishu COT card's ⏹ button auto-sends `@bot /stop`), NOT a prompt for
       // the agent. Handled here, out of band: kill the in-flight turn on this
@@ -1390,50 +1523,108 @@ export class BridgeHandler {
       const prevRouting = routing.get(key) ?? Promise.resolve();
       const route = prevRouting.catch(() => {}).then(async () => {
         if (epoch !== (stopEpoch.get(key) ?? 0)) { this.deps.client.markHandled?.(event.message_id); return; }
+        let routedEvent = event;
         if (event.larkway_trigger_type === "card_action") {
           const dir = path.join(this.deps.conventions.workspaceSessionsDir ?? this.deps.conventions.worktreesDir, sessionKey, ".larkway");
           const decisionPath = path.join(dir, "decision.json");
-          let current: { version: string | null } | undefined;
-          try { current = JSON.parse(await fs.readFile(decisionPath, "utf8")) as { version: string | null }; }
-          catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
-          if (current && (!current.version || event.larkway_decision_version !== current.version)) {
-            this.deps.client.markHandled?.(event.message_id);
-            await this.inputReceipt(event, "这个选择按钮已处理或已失效，请查看最新回复中的进展，或直接在话题中说明决定。");
-            return;
-          }
-          if (current?.version) {
-            // Atomically consume the decision token immediately upon admission so
-            // rapid double-clicks or concurrent clicks by teammates cannot re-fire.
-            await fs
-              .writeFile(
-                decisionPath,
-                JSON.stringify({
-                  version: null,
-                  consumedAt: new Date().toISOString(),
-                }),
-              )
-              .catch(() => {});
+          const { record: current, corrupt } = await readDecisionFileSafe(decisionPath);
+          const isQuestionFormAction =
+            event["larkway_card_action_kind"] === QUESTION_FORM_CALLBACK_KIND;
+          if (isQuestionFormAction) {
+            const incomingToken =
+              typeof event["larkway_question_form_token"] === "string"
+                ? (event["larkway_question_form_token"] as string)
+                : typeof event["larkway_decision_version"] === "string"
+                  ? (event["larkway_decision_version"] as string)
+                  : undefined;
+            if (
+              corrupt ||
+              !current ||
+              !current.version ||
+              current.kind !== "question_form" ||
+              !current.questionForm ||
+              !incomingToken ||
+              incomingToken !== current.version
+            ) {
+              this.deps.client.markHandled?.(event.message_id);
+              await this.inputReceipt(
+                event,
+                "这个确认表单已提交或已失效，请查看最新回复中的进展，或直接在话题中补充说明。",
+              );
+              return;
+            }
+            const rawFormValue =
+              event["larkway_form_value"] &&
+              typeof event["larkway_form_value"] === "object" &&
+              !Array.isArray(event["larkway_form_value"])
+                ? (event["larkway_form_value"] as Record<string, unknown>)
+                : {};
+            const submission = formatQuestionFormSubmission(current.questionForm, rawFormValue);
+            if (!submission.ok) {
+              // Validation failed (empty / missing required / invalid option):
+              // do NOT consume the token and do NOT trigger an agent turn so
+              // the operator can adjust selections and resubmit cleanly.
+              console.log(
+                `[bridge.handler] question_form rejected (${submission.reason}) ` +
+                  `session=${sessionKey}: ${submission.toast}`,
+              );
+              this.deps.client.markHandled?.(event.message_id);
+              await this.inputReceipt(event, submission.toast);
+              return;
+            }
+            await writeDecisionFileAtomic(decisionPath, {
+              version: null,
+              kind: "question_form",
+              consumedAt: new Date().toISOString(),
+            }).catch((writeErr) => {
+              console.warn("[bridge.handler] failed to consume question_form decision.json:", writeErr);
+            });
+            // Surface a best-effort, non-blocking plain-text confirmation
+            // summary in-thread so the operator and teammates immediately see
+            // what was submitted (CardKit 2.0 WS callbacks do not mutate the
+            // form card inline). Post failure must never block the turn.
+            void this.inputReceipt(event, submission.plainSummary).catch(() => {});
+            routedEvent = {
+              ...event,
+              content: JSON.stringify({ text: submission.prompt }),
+            };
+          } else {
+            if (corrupt || (current && (!current.version || event.larkway_decision_version !== current.version))) {
+              this.deps.client.markHandled?.(event.message_id);
+              await this.inputReceipt(event, "这个选择按钮已处理或已失效，请查看最新回复中的进展，或直接在话题中说明决定。");
+              return;
+            }
+            if (current?.version) {
+              // Atomically consume the decision token immediately upon admission so
+              // rapid double-clicks or concurrent clicks by teammates cannot re-fire.
+              await writeDecisionFileAtomic(decisionPath, {
+                version: null,
+                consumedAt: new Date().toISOString(),
+              }).catch((writeErr) => {
+                console.warn("[bridge.handler] failed to consume choice decision.json:", writeErr);
+              });
+            }
           }
         }
-        const consumed = await this.deliverToActiveTurn(event, sessionKey);
+        const consumed = await this.deliverToActiveTurn(routedEvent, sessionKey);
         if (consumed) return;
         if (epoch !== (stopEpoch.get(key) ?? 0)) { this.deps.client.markHandled?.(event.message_id); return; }
         const isDeferredLobbyQueue =
           (isGroupLobbySessionKey(sessionKey) &&
             !(
-              Array.isArray(event.mentions) &&
+              Array.isArray(routedEvent.mentions) &&
               (this.deps.botConfig?.bot_open_id
-                ? event.mentions.some((m) => m?.id?.open_id === this.deps.botConfig?.bot_open_id)
-                : event.mentions.length > 0)
+                ? routedEvent.mentions.some((m) => m?.id?.open_id === this.deps.botConfig?.bot_open_id)
+                : routedEvent.mentions.length > 0)
             )) ||
-          (event.larkway_silent_triage === true && !event.message_id.startsWith("om_"));
+          (routedEvent.larkway_silent_triage === true && !routedEvent.message_id.startsWith("om_"));
         const isQueuedBehindThread =
           threadQueues.has(key) || (extraQueueKey !== undefined && threadQueues.has(extraQueueKey));
         const isQueuedBehindConcurrency = running >= maxConcurrent();
         if (!isDeferredLobbyQueue && (isQueuedBehindThread || isQueuedBehindConcurrency)) {
-          void this.deps.client.addProcessingReaction?.(event.message_id).catch((err: unknown) => console.warn("[bridge.handler] input reaction failed:", err));
+          void this.deps.client.addProcessingReaction?.(routedEvent.message_id).catch((err: unknown) => console.warn("[bridge.handler] input reaction failed:", err));
         }
-        enqueue(event, key, keyOpts, extraQueueKey, isDeferredLobbyQueue);
+        enqueue(routedEvent, key, keyOpts, extraQueueKey, isDeferredLobbyQueue);
       }).catch(async (err: unknown) => {
         console.error("[bridge.handler] input routing failed; held for reconciliation:", err);
         // Fail closed: a durable send might already have happened.
@@ -1527,9 +1718,22 @@ export class BridgeHandler {
       );
       stop();
     } else {
+      let clearedCleanupLocks = 0;
+      for (const candidate of candidates) {
+        clearedCleanupLocks += this.cleanupGuard.manualClear({
+          botId: this.deps.botConfig?.id,
+          sessionKey: candidate,
+        });
+        for (const lifetime of [...this.coldProcessLifetimes]) {
+          if (lifetime.done && lifetime.threadId === candidate) {
+            this.coldProcessLifetimes.delete(lifetime);
+          }
+        }
+      }
       console.log(
         `[bridge.handler] /stop on thread ${candidates.join("/")}: no in-flight turn` +
-          (droppedCount > 0 ? `; dropped ${droppedCount} queued message(s)` : " (nothing to do)"),
+          (droppedCount > 0 ? `; dropped ${droppedCount} queued message(s)` : "") +
+          (clearedCleanupLocks > 0 ? `; cleared ${clearedCleanupLocks} cleanup lock(s)` : droppedCount > 0 ? "" : " (nothing to do)"),
       );
     }
   }
@@ -2016,6 +2220,12 @@ export class BridgeHandler {
     let progressDrain: Promise<void> | undefined;
     // A fail-closed process-liveness refusal is terminal, not a replay request.
     let processLivenessRefused = false;
+    // Track turn-start persisted `lifecycle: "processing"` so an exception exit
+    // reverts sessionStore to its prior lifecycle instead of leaving the topic
+    // permanently stuck in "进行中".
+    let turnStartProcessingRecord: import("../claude/sessionStore.js").SessionRecord | undefined;
+    let turnStartPriorLifecycle: SessionLifecycle | undefined;
+    let normalSessionWriteSettled = false;
     // COT (思维链) side channel — declared at function scope so the finally
     // safety net below can see it on any exit path. Created once per turn
     // inside the try, fed every event, finalized on success/error; the
@@ -3606,6 +3816,7 @@ export class BridgeHandler {
       // Step 4b–4f: spawn + stream + finalize, with one stale-session retry.
       // `currentExisting` may be reset to undefined on retry (ghost session cleared).
       let currentExisting = existing;
+      const priorLifecycleBeforeTurn: SessionLifecycle | undefined = existing?.lifecycle;
       let resolvedFeishuTopicId: string | undefined =
         realTopicThreadId(parsed.raw.thread_id) ?? existing?.feishuThreadId;
       let resolvedTopicLink: string | undefined =
@@ -3638,6 +3849,32 @@ export class BridgeHandler {
           }),
           ...(resolvedTopicLink ? { topicLink: resolvedTopicLink } : {}),
         });
+        if (
+          this.deps.statusBoard?.isEnabledForChat(parsed.chatId) &&
+          currentExisting !== undefined &&
+          currentExisting.sessionId &&
+          currentExisting.lifecycle !== "processing"
+        ) {
+          const priorLife = currentExisting.lifecycle;
+          const processingRec = {
+            ...currentExisting,
+            lifecycle: "processing" as const,
+            lastActiveTs: Date.now(),
+          };
+          await this.deps.sessionStore
+            .put(processingRec)
+            .then(() => {
+              turnStartPriorLifecycle = priorLife;
+              turnStartProcessingRecord = processingRec;
+            })
+            .catch((err) => {
+              console.warn(
+                "[bridge.handler] turn-start processing lifecycle write failed (continuing):",
+                err,
+              );
+            });
+          currentExisting = processingRec;
+        }
       }
       let attempt = 0;
       // WP-10: a /stop that came while a stale-session retry waited for the
@@ -4135,12 +4372,32 @@ export class BridgeHandler {
 
         const resumeSessionId = forceFreshSession || incompatibleSession
           ? undefined : currentExisting?.sessionId || undefined;
-        if ([...this.coldProcessLifetimes].some((prior) => prior.done && (
-          prior.threadId === threadId ||
-          (prior.backend === backend && prior.cwd === runCwd && resumeSessionId !== undefined && prior.sessionId === resumeSessionId)
-        ))) {
+        const cleanupCheck = this.cleanupGuard.checkBlocked({
+          botId,
+          sessionKey: threadId,
+          workspacePath: worktreePath,
+        });
+        if (
+          cleanupCheck.blocked ||
+          [...this.coldProcessLifetimes].some((prior) => prior.done && (
+            prior.threadId === threadId ||
+            (prior.backend === backend && prior.cwd === runCwd && resumeSessionId !== undefined && prior.sessionId === resumeSessionId)
+          ))
+        ) {
           processLivenessRefused = true;
-          throw new Error("上一个 runner 进程尚未确认退出，本轮未启动；为避免同一 session 出现两个写者，请等待进程退出后再发送。不会自动重试或新建 session。");
+          const refusalMsg =
+            "上一个 runner 进程尚未确认退出，本轮未启动；为避免同一 session 出现两个写者，请等待进程退出后再发送。不会自动重试或新建 session。";
+          const refusalErr = new Error(refusalMsg) as Error & {
+            classifiedFailure?: ClassifiedFailure;
+          };
+          refusalErr.classifiedFailure =
+            cleanupCheck.failure ??
+            classifyFailure({
+              cleanupBlocked: true,
+              backend,
+              error: refusalMsg,
+            });
+          throw refusalErr;
         }
         turnPerf.mark("runnerRunAt");
         const handle = createRunner(runnerKey).run({
@@ -4194,18 +4451,41 @@ export class BridgeHandler {
         } : undefined;
         let coldPidCleanup: Promise<unknown> = Promise.resolve();
         if (coldLifetime) {
+          let exitConfirmed = false;
+          const coldGuardKey = `cold:${botId ?? "default"}:${threadId}:${messageId}:${attempt}:${++this.cleanupLockSeq}`;
           this.coldProcessLifetimes.add(coldLifetime);
+          const markPendingExitGuard = () => {
+            if (exitConfirmed) return;
+            this.cleanupGuard.markUnconfirmed({
+              key: coldGuardKey,
+              botId,
+              sessionKey: threadId,
+              workspacePath: worktreePath,
+              pid: handle.pid,
+              reason: "上一个 runner 进程尚未确认退出",
+            });
+          };
           void handle.done.then((result) => {
             coldLifetime.done = true;
             coldLifetime.sessionId = result.sessionId ?? coldLifetime.sessionId;
-          }, () => { coldLifetime.done = true; });
+            markPendingExitGuard();
+          }, () => {
+            coldLifetime.done = true;
+            markPendingExitGuard();
+          });
           void handle.processExited!.then(async () => {
             // Keep replacement blocked through this session's PID cleanup;
             // otherwise an old read-then-remove could erase the new PID.
             await coldPidCleanup;
+            exitConfirmed = true;
             this.coldProcessLifetimes.delete(coldLifetime);
+            // Scope confirmation strictly to THIS attempt's unique key so a
+            // late-exiting zombie from an earlier /stop-cleared turn can never
+            // erase a newer turn's live unconfirmed-cleanup lock.
+            this.cleanupGuard.confirmProcessExit({ key: coldGuardKey });
           }, () => {
             // No death confirmation means fail closed, never assume success.
+            markPendingExitGuard();
           });
         }
 
@@ -4882,16 +5162,33 @@ export class BridgeHandler {
           // the claim it records. Never rejects (both hooks swallow).
           const declaredTaskHandle = reportedState?.task_handle;
           const declaredLifecycle = reportedState?.lifecycle;
+          const resolvedQuestionForm = resolveQuestionFormInput(
+            reportedState?.question_form,
+            reportedState?.questions,
+            reportedState?.choice_prompt,
+          );
+          const effectiveQuestionFormToken = resolvedQuestionForm
+            ? questionFormToken(
+                resolvedQuestionForm,
+                reportedState?.choice_prompt ?? resolvedQuestionForm.prompt,
+              )
+            : undefined;
           const inferredSuspendedFromReason =
             declaredLifecycle === undefined &&
             reportedState?.status === "ready" &&
             typeof reportedState.blocking_reason === "string" &&
             reportedState.blocking_reason.trim().length > 0;
+          const inferredSuspendedFromQuestions =
+            declaredLifecycle === undefined &&
+            reportedState?.status !== "failed" &&
+            resolvedQuestionForm !== null;
           const isDeclaredSuspended =
             !stoppedByUser &&
             !result.interrupted &&
             reportedState?.status !== "failed" &&
-            (declaredLifecycle === "suspended" || inferredSuspendedFromReason);
+            (declaredLifecycle === "suspended" ||
+              inferredSuspendedFromReason ||
+              inferredSuspendedFromQuestions);
           // Track A (non-proactive group): when a topic finishes in `suspended`
           // with a `blocking_reason` and already has a bound Feishu Task, route
           // `blocking_reason` to the task's followers via blocked comment
@@ -5334,13 +5631,33 @@ export class BridgeHandler {
           const isGroupTopicTurn = !isLobbySession && parsed.raw.chat_type === "group";
           const effectiveTopicTitle =
             reportedState?.title ?? currentExisting?.title;
+          // If the agent only wrote bare/progress-only `status: "in_progress"`
+          // mid-turn (without declaring `lifecycle`, `last_message`,
+          // `card_title`, `choices`, or `questionForm`) and then delivered a
+          // complete final answer with zero pending background tasks, do NOT
+          // leave the finished topic stuck in `processing` / `⏳ 进行中`.
+          const isProgressOnlyInProgressState =
+            reportedStatus === "in_progress" &&
+            reportedState?.lifecycle === undefined &&
+            reportedState?.last_message === undefined &&
+            reportedState?.card_title === undefined &&
+            !reportedState?.choices?.length &&
+            resolvedQuestionForm === null &&
+            (result.backgroundTasksPending ?? 0) === 0 &&
+            trustedAnswerText.trim().length > 0;
           const workStillRunningEarly =
             success &&
             !failureReason &&
             reportedStatus !== "ready" &&
+            !isProgressOnlyInProgressState &&
             ((result.backgroundTasksPending ?? 0) > 0 || reportedStatus === "in_progress");
-          let nextLifecycle: SessionLifecycle | undefined = currentExisting?.lifecycle;
-          if (success && !stoppedByUser) {
+          let nextLifecycle: SessionLifecycle | undefined =
+            currentExisting?.lifecycle === "processing" &&
+            priorLifecycleBeforeTurn !== "processing" &&
+            (!success || stoppedByUser)
+              ? priorLifecycleBeforeTurn
+              : currentExisting?.lifecycle;
+          if (success && !stoppedByUser && !failureReason) {
             if (isDeclaredSuspended) {
               nextLifecycle = "suspended";
             } else if (declaredLifecycle) {
@@ -5349,10 +5666,7 @@ export class BridgeHandler {
               nextLifecycle = "closed";
             } else if (workStillRunningEarly) {
               nextLifecycle = "processing";
-            } else if (
-              currentExisting?.lifecycle === "suspended" ||
-              currentExisting?.lifecycle === "processing"
-            ) {
+            } else {
               nextLifecycle = isGroupTopicTurn ? "closed" : "active";
             }
           }
@@ -5393,6 +5707,8 @@ export class BridgeHandler {
             });
             const rawReason =
               nextBlockingReason ||
+              reportedState?.choice_prompt ||
+              resolvedQuestionForm?.prompt ||
               (reportedState?.last_message ?? trustedAnswerText)
                 .replace(/\s+/g, " ")
                 .trim()
@@ -5602,14 +5918,36 @@ export class BridgeHandler {
             // to leave (turnCount is likewise preserved by the spread, so the
             // history-limit trigger also re-fires). Next turn retries the
             // reseed instead of resuming the stale session.
-            await this.deps.sessionStore.put({
+            const fallbackRec = {
               ...currentExisting,
               lastActiveTs: forceFreshSession ? currentExisting.lastActiveTs : now,
               consecutiveStuckCount: nextStuckCount,
-            });
+              ...(nextLifecycle !== undefined ? { lifecycle: nextLifecycle } : {}),
+            };
+            if (nextLifecycle === undefined) {
+              delete fallbackRec.lifecycle;
+            }
+            await this.deps.sessionStore.put(fallbackRec);
           }
+          normalSessionWriteSettled = true;
           if (isGroupTopicTurn) {
             this.deps.statusBoard?.settleTopicTurn(parsed.chatId, threadId);
+          }
+          if (
+            nextLifecycle === "closed" &&
+            !isSyntheticSessionKey(threadId) &&
+            this.deps.onTopicClosed
+          ) {
+            try {
+              const cancelled = await this.deps.onTopicClosed(threadId);
+              if (Array.isArray(cancelled) && cancelled.length > 0) {
+                console.log(
+                  `[bridge.handler] topic ${threadId} closed → cancelled ${cancelled.length} pending wake(s): ${cancelled.join(", ")}`,
+                );
+              }
+            } catch (err) {
+              console.warn("[bridge.handler] onTopicClosed wake cleanup failed (continuing):", err);
+            }
           }
 
           // Step 4f: finalize card.
@@ -5679,12 +6017,51 @@ export class BridgeHandler {
           // loop-inducing "再 @ 我一次重试" (which just reproduced the same
           // failure — e.g. a bot that keeps writing a state.json the schema
           // rejects). 2026-07-02 排障 fix #3.
+          const classifiedTurnFailure =
+            !success && !stoppedByUser
+              ? classifyFailure({
+                  error: reportedError ?? failureReason,
+                  exitCode: result.exitCode,
+                  timedOut: budgetExhausted,
+                  streamStalled: cardKitTimeoutFailure || idleHangObserved,
+                  backend,
+                  emptyOutput:
+                    !willShowBodyText &&
+                    result.exitCode === 0 &&
+                    !(reportedStatus === "failed" && Boolean(reportedError)),
+                })
+              : undefined;
+          if (classifiedTurnFailure) {
+            await recordEvent({
+              status: "running",
+              appendPath: `错误分类:${classifiedTurnFailure.code}`,
+              reason: classifiedTurnFailure.rawError ?? classifiedTurnFailure.userSummary,
+            });
+          }
+          // Safe user-facing failureReason for legacy cards when the agent
+          // reported `status: "failed"` with a raw provider/CLI error string
+          // (never override explicit budget/stop/idle interruption copy, and
+          // never leak API keys, CLI flags, or local paths into cards).
+          const cardDisplayFailureReason =
+            classifiedTurnFailure &&
+            !budgetExhausted &&
+            !stoppedByUser &&
+            !cardKitTimeoutFailure &&
+            !result.interrupted &&
+            !idleHangObserved &&
+            reportedStatus === "failed"
+              ? classifiedTurnFailure.code !== "unknown"
+                ? `${classifiedTurnFailure.userSummary} (${classifiedTurnFailure.code})`
+                : (failureReason ? sanitizeCardErrorSnippet(failureReason) : undefined) ||
+                  classifiedTurnFailure.userSummary
+              : failureReason;
           const noOutputFallback =
             "⚠️ 本轮 agent 没有产出正文，也没有写入有效状态(state.json)。\n" +
             (result.exitCode !== 0
               ? `agent 进程异常退出(exit code ${result.exitCode})。\n`
               : "") +
-            "下一步：换个说法重试，或新开一个话题继续；若反复如此，请让维护者查看该 session 日志。";
+            "下一步：换个说法重试，或新开一个话题继续；若反复如此，请让维护者查看该 session 日志。" +
+            (classifiedTurnFailure ? `\n错误分类：\`${classifiedTurnFailure.code}\`` : "");
           const cardBody =
             budgetExhausted
               ? `⚠️ ${budgetFailureReason}本话题 session 保留；是否继续由用户决定。`
@@ -5730,6 +6107,11 @@ export class BridgeHandler {
                   // time (independent review, round 3).
                   ? `⚠️ 本轮长时间没有输出（静默 ${formatSilence(idleObservedSilenceMs)}）后结束，没有产出正文。\n` +
                     idleThresholdHint(idleTimeoutMs, idleKillAfterMs)
+                : classifiedTurnFailure &&
+                    reportedStatus === "failed" &&
+                    !reportedState?.last_message &&
+                    !fallbackAnswer
+                  ? formatFailureCardBody(classifiedTurnFailure)
                 : (success && (backend === "pi" || backend === "antigravity") ? trustedAnswerText.trim() : "") ||
                   (reportedState?.last_message ??
                     (fallbackAnswer ? fallbackAnswer : taskCardProgress?.hasProgress ? taskCardProgress.latestText : noOutputFallback));
@@ -6022,11 +6404,7 @@ export class BridgeHandler {
           // agent process (pooled claude: background shells / Agent forks), or
           // the agent itself said it isn't done. "✅ 完成" would be a false
           // claim; ready/failed from the agent still win.
-          const workStillRunning =
-            success &&
-            !failureReason &&
-            reportedStatus !== "ready" &&
-            ((result.backgroundTasksPending ?? 0) > 0 || reportedStatus === "in_progress");
+          const workStillRunning = workStillRunningEarly;
           const neutralTitle =
             nextLifecycle === "suspended" && success && !failureReason
               ? "⏸ 等待确认"
@@ -6034,10 +6412,26 @@ export class BridgeHandler {
                 ? "⏳ 进行中"
                 : undefined;
 
-          await fs.mkdir(path.join(worktreePath, ".larkway"), { recursive: true });
-          await fs.writeFile(path.join(worktreePath, ".larkway", "decision.json"), JSON.stringify({
-            version: reportedState?.choices?.length ? decisionVersion(reportedState.choices, reportedState.choice_prompt) : null,
-          }));
+          const decisionRecord: DecisionFileRecord =
+            resolvedQuestionForm && effectiveQuestionFormToken
+              ? {
+                  version: effectiveQuestionFormToken,
+                  kind: "question_form",
+                  questionForm: resolvedQuestionForm,
+                  ...(reportedState?.choice_prompt
+                    ? { choicePrompt: reportedState.choice_prompt }
+                    : {}),
+                }
+              : {
+                  version: reportedState?.choices?.length
+                    ? decisionVersion(reportedState.choices, reportedState.choice_prompt)
+                    : null,
+                  ...(reportedState?.choices?.length ? { kind: "choices" } : {}),
+                };
+          await writeDecisionFileAtomic(
+            path.join(worktreePath, ".larkway", "decision.json"),
+            decisionRecord,
+          );
           // Thin-channel Feishu Cloud Doc (`docx`) overflow safeguard (`BL-58.3`):
           // triggers ONLY near Feishu CardKit's 30KB physical limit (default
           // `24,000` chars) or when explicitly requested via `deliverable_doc` /
@@ -6106,16 +6500,18 @@ export class BridgeHandler {
           const baseCardPayload = {
             finalText: effectiveCardBodyWithTail,
             success,
-            failureReason,
+            failureReason: cardDisplayFailureReason,
             titleOverride: resolvedCardTitleOverride,
             colorOverride:
               budgetExhausted ? undefined : stoppedByUser ? "neutral" : result.interrupted || cardKitTimeoutFailure ? undefined :
                 reportedState?.card_color ?? (neutralTitle ? "neutral" : undefined),
-            // V2 dynamic-choice buttons — agent-declared, rendered verbatim.
-            // reportedState is null when state.json wasn't freshly written
-            // (stale-guard), so stale leftover choices never reappear.
-            choices: reportedState?.choices,
-            choicePrompt: reportedState?.choice_prompt,
+            // V2 dynamic-choice buttons / multi-question form — agent-declared,
+            // rendered verbatim. reportedState is null when state.json wasn't
+            // freshly written (stale-guard), so stale leftover controls never reappear.
+            choices: resolvedQuestionForm ? undefined : reportedState?.choices,
+            choicePrompt: reportedState?.choice_prompt ?? resolvedQuestionForm?.prompt,
+            questionForm: resolvedQuestionForm ?? undefined,
+            questionFormToken: effectiveQuestionFormToken,
             threadId,
             chatType: parsed.raw.chat_type,
             imageBlocks: reportedState?.image_blocks,
@@ -6129,11 +6525,36 @@ export class BridgeHandler {
             if (isSilentTriage) {
               await removeProcessingReactionPreRunner();
               if (isLobbyConfiguredChat) {
+                if (isSilentTriageSuppressed) {
+                  const sessionsRoot =
+                    this.deps.conventions.workspaceSessionsDir ??
+                    this.deps.conventions.worktreesDir;
+                  const patrolNote =
+                    reportedState?.patrol_note?.trim() || "静默研判正常，无异常";
+                  await recordSilentPatrolCheckin(
+                    resolveLobbyPatrolHealthPath(sessionsRoot, parsed.chatId),
+                    {
+                      note: patrolNote,
+                      ok: success && !failureReason,
+                      incrementSilentFiltered: true,
+                    },
+                  ).catch((err) => {
+                    console.warn(
+                      "[bridge.handler] recordSilentPatrolCheckin failed (continuing):",
+                      err,
+                    );
+                  });
+                }
                 void this.deps.statusBoard?.notePatrolHeartbeat({
                   chatId: parsed.chatId,
                   silentSuppressed: isSilentTriageSuppressed,
-                  ...(isSilentTriageSuppressed ? {} : { summary: effectiveSanitizedBody }),
+                  ...(isSilentTriageSuppressed
+                    ? (reportedState?.patrol_note
+                        ? { summary: reportedState.patrol_note }
+                        : {})
+                    : { summary: effectiveSanitizedBody }),
                 });
+                this.deps.statusBoard?.scheduleRefresh(parsed.chatId);
               }
               if (isSilentTriageSuppressed) {
                 await recordEvent({
@@ -6244,6 +6665,8 @@ export class BridgeHandler {
                   mentions,
                   choices: baseCardPayload.choices,
                   choicePrompt: baseCardPayload.choicePrompt,
+                  questionForm: baseCardPayload.questionForm,
+                  questionFormToken: baseCardPayload.questionFormToken,
                   imageBlocks: baseCardPayload.imageBlocks,
                   contentBlocks: baseCardPayload.contentBlocks,
                 });
@@ -6756,18 +7179,55 @@ export class BridgeHandler {
       // can leave the task-signal chain running. Its claim precedes the failed
       // writeback, and its running-status events precede the terminal record.
       if (taskSignalsSettled) await taskSignalsSettled;
+      // Revert turn-start persisted `lifecycle: "processing"` so an exception
+      // exit never leaves a previously `closed` or `suspended` topic stuck in
+      // "进行中" (or missing from the orange "待拍板" spotlight) on the board.
+      if (turnStartProcessingRecord && !normalSessionWriteSettled) {
+        const revertedRec = {
+          ...turnStartProcessingRecord,
+          ...(turnStartPriorLifecycle !== undefined ? { lifecycle: turnStartPriorLifecycle } : {}),
+        };
+        if (turnStartPriorLifecycle === undefined) {
+          delete revertedRec.lifecycle;
+        }
+        await this.deps.sessionStore.put(revertedRec).catch((revertErr) => {
+          console.warn(
+            "[bridge.handler] failed to revert turn-start processing lifecycle on exception (continuing):",
+            revertErr,
+          );
+        });
+      }
+      if (!isLobbySession && parsed.raw.chat_type === "group") {
+        this.deps.statusBoard?.settleTopicTurn(parsed.chatId, threadId);
+      }
+      const preClassified =
+        err && typeof err === "object" && "classifiedFailure" in err
+          ? (err as { classifiedFailure?: ClassifiedFailure }).classifiedFailure
+          : undefined;
+      const rawErrMsg = extractErrorMessage(err);
+      const classifiedHardFailure =
+        preClassified ??
+        classifyFailure({
+          error: rawErrMsg,
+          backend: this.deps.botConfig?.backend,
+          cleanupBlocked: processLivenessRefused,
+        });
+      const safeDiagnosticReason = `[${classifiedHardFailure.code}] ${classifiedHardFailure.rawError ?? sanitizeRawError(rawErrMsg)}`;
       turnTerminalRecorded = true;
       await recordEvent(
         {
           status: "failed",
           finishedAt: new Date().toISOString(),
           durationMs: Date.now() - eventStartedAt,
-          appendPath: "异常",
-          reason: String(err),
+          appendPath: `异常:${classifiedHardFailure.code}`,
+          reason: safeDiagnosticReason,
         },
         { sync: true },
       );
-      await invokeTaskHandleLifecycle({ status: "failed", failureReason: String(err) });
+      await invokeTaskHandleLifecycle({
+        status: "failed",
+        failureReason: `${classifiedHardFailure.userSummary} (${classifiedHardFailure.code})`,
+      });
 
       // Terminal FAILURE/ABORT: release the message from in-flight WITHOUT
       // marking it seen, so the next gap-fill window can re-dispatch it. This is
@@ -6786,8 +7246,11 @@ export class BridgeHandler {
       // so every mirror already sent is named here; a failure before them
       // (runner, setup) names none.
       await taskCardProgress?.finish();
-      const failureText = withHandoffSentNote(`执行失败: ${String(err)}`, handoffsSentTo);
-      const hardFailureText = failureText;
+      const handoffNoteText =
+        handoffsSentTo.length > 0 ? `已交接给 ${handoffsSentTo.join("、")}` : undefined;
+      const hardFailureText = formatFailureCardBody(classifiedHardFailure, {
+        handoffNote: handoffNoteText,
+      });
       const createHardFailurePostFallback = async (failureReason: string) => {
         const fallback = await createOnlyPostFallback({
           postClient: this.deps.postClient,
@@ -6844,7 +7307,11 @@ export class BridgeHandler {
         try {
           await card.finalize({
             success: false,
-            failureReason: withHandoffSentNote(String(err), handoffsSentTo),
+            finalText: formatFailureCardBody(classifiedHardFailure),
+            failureReason: withHandoffSentNote(
+              `${classifiedHardFailure.userSummary} (${classifiedHardFailure.code})`,
+              handoffsSentTo,
+            ),
             // No choices on the hard-crash path: reportedState isn't in scope
             // here, and a crashed turn offering pick-an-option buttons is wrong.
           });

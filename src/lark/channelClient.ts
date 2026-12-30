@@ -58,6 +58,10 @@ import {
 import { extractText, isStopCommand } from "./message.js";
 import type { OutboundCardClient } from "./outboundCardClient.js";
 import type { OutboundPostClient } from "./outboundPostClient.js";
+import {
+  QUESTION_FORM_CALLBACK_KIND,
+  QUESTION_FORM_SUBMIT_NAME,
+} from "../bridge/questionForm.js";
 
 const execFile = promisify(execFileCallback);
 
@@ -499,12 +503,27 @@ export function isBotSentMessage(m: Record<string, unknown>, botOpenId: string):
   return false;
 }
 
-/** A card-button click delivered by the SDK (raw `card.action.trigger`). */
+/** A card-button click or form submission delivered by the SDK (raw `card.action.trigger`). */
 export interface ChannelCardAction {
   messageId: string;
   chatId: string;
   operator: { openId: string; userId?: string; name?: string };
-  action: { value: unknown; tag: string; name?: string; option?: string };
+  action: {
+    value: unknown;
+    tag: string;
+    name?: string;
+    option?: string;
+    /** Feishu CardKit 2.0 form submission map (`event.action.form_value`). */
+    form_value?: Record<string, unknown>;
+    /** Optional camelCase alias from newer SDKs or fixtures. */
+    formValue?: Record<string, unknown>;
+  };
+  /**
+   * Raw `card.action.trigger` event body preserved when `includeRawEvent: true`.
+   * Needed on `@larksuiteoapi/node-sdk@1.76.0`, whose `normalizeCardAction` does
+   * not project `event.action.form_value` onto `evt.action`.
+   */
+  raw?: unknown;
 }
 
 // LarkChannel extends OutboundLarkChannel so the same handle can be bound into
@@ -565,8 +584,77 @@ function cardActionChoice(value: unknown): string | null {
   return null;
 }
 
+function asPlainRecord(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
+}
+
 /**
- * Pure synthesis: card-button click → LarkMessageEvent (or null = safe no-op).
+ * Extract `action.form_value` from a `ChannelCardAction`, checking both
+ * normalized `evt.action.form_value` / `formValue` and raw `card.action.trigger`
+ * envelopes (`evt.raw.action.form_value` and `evt.raw.event.action.form_value`).
+ *
+ * Necessary because `@larksuiteoapi/node-sdk@1.76.0`'s `normalizeCardAction`
+ * drops `event.action.form_value` from `evt.action` while retaining the full
+ * payload in `evt.raw` (since `ChannelClient` enables `includeRawEvent: true`).
+ */
+export function extractCardActionFormValue(
+  evt: ChannelCardAction,
+): Record<string, unknown> | undefined {
+  const fromAction =
+    asPlainRecord(evt.action?.form_value) ?? asPlainRecord(evt.action?.formValue);
+  if (fromAction) return { ...fromAction };
+
+  const raw = asPlainRecord(evt.raw);
+  if (!raw) return undefined;
+  const rawAction = asPlainRecord(raw["action"]);
+  const fromFlatRaw = asPlainRecord(rawAction?.["form_value"]);
+  if (fromFlatRaw) return { ...fromFlatRaw };
+
+  const nestedEvent = asPlainRecord(raw["event"]);
+  const nestedAction = asPlainRecord(nestedEvent?.["action"]);
+  const fromNestedRaw = asPlainRecord(nestedAction?.["form_value"]);
+  if (fromNestedRaw) return { ...fromNestedRaw };
+
+  return undefined;
+}
+
+/**
+ * Return a normalized `ChannelCardAction` that preserves `action.form_value`
+ * whenever Feishu delivered a CardKit 2.0 form submission. Existing button
+ * clicks without `form_value` are returned untouched.
+ */
+export function normalizeChannelCardAction(evt: ChannelCardAction): ChannelCardAction {
+  const formValue = extractCardActionFormValue(evt);
+  if (!formValue) return evt;
+  return {
+    ...evt,
+    action: {
+      ...evt.action,
+      form_value: formValue,
+    },
+  };
+}
+
+function extractCardActionEventId(evt: ChannelCardAction): string | undefined {
+  const raw = asPlainRecord(evt.raw);
+  if (!raw) return undefined;
+  const flat = nonEmptyStringField(raw, "event_id");
+  if (flat) return flat;
+  const header = asPlainRecord(raw["header"]);
+  return nonEmptyStringField(header, "event_id");
+}
+
+function cardActionQuestionForm(value: unknown): { token?: string } | null {
+  const rec = asPlainRecord(value);
+  if (!rec || rec["kind"] !== QUESTION_FORM_CALLBACK_KIND) return null;
+  const rawToken = rec["token"];
+  const token = typeof rawToken === "string" && rawToken.length > 0 ? rawToken : undefined;
+  return { token };
+}
+
+/**
+ * Pure synthesis: card-button click or form submission → LarkMessageEvent (or null = safe no-op).
  *
  * THREAD SAFETY (critical): the cardAction event carries only the clicked
  * card's messageId — NOT a thread id. The thread is resolved by looking up
@@ -580,20 +668,21 @@ function cardActionChoice(value: unknown): string | null {
  * anchor so parseMessage resumes the right session. content is the same lark
  * TEXT JSON shape message.ts parses (see channelMsgToLarkEvent's fallback).
  *
- * The turn text is the AGENT-DECLARED choice value verbatim (recovered from
- * `value.larkway_choice` via {@link cardActionChoice}) — the bridge holds NO
- * map of button names to meanings. The agent makes `value` a self-describing
- * instruction, so the text it gets back IS its own task statement.
+ * For legacy `choices` clicks, the turn text is the AGENT-DECLARED choice value
+ * verbatim (recovered from `value.larkway_choice` via {@link cardActionChoice}).
+ * For CardKit 2.0 `question_form` submissions, `event.action.form_value` is
+ * preserved verbatim on `larkway_form_value` (with `larkway_card_action_kind:
+ * "question_form"`, `larkway_question_form_token`, and `larkway_decision_version`)
+ * so the bridge handler can validate/format against the stored form spec.
  */
 export function synthesizeCardActionEvent(
   evt: ChannelCardAction,
   cardThreads: ReadonlyMap<string, string>,
 ): LarkMessageEvent | null {
+  const valueRec = asPlainRecord(evt.action?.value);
   const embeddedThread =
-    evt.action?.value &&
-    typeof evt.action.value === "object" &&
-    typeof (evt.action.value as Record<string, unknown>)["larkway_thread_id"] === "string"
-      ? ((evt.action.value as Record<string, unknown>)["larkway_thread_id"] as string)
+    valueRec && typeof valueRec["larkway_thread_id"] === "string"
+      ? (valueRec["larkway_thread_id"] as string)
       : undefined;
   const safeEmbeddedThread =
     embeddedThread && /^(?:om_|omt_|lobby-oc_|p2p-oc_)[A-Za-z0-9_-]+$/.test(embeddedThread)
@@ -601,16 +690,26 @@ export function synthesizeCardActionEvent(
       : undefined;
   const threadId = cardThreads.get(evt.messageId) ?? safeEmbeddedThread;
   if (!threadId) return null; // unresolvable thread → safe no-op (never wrong-route)
+
+  const formValue = extractCardActionFormValue(evt);
   const choice = cardActionChoice(evt.action?.value);
-  if (choice === null) return null; // unusable action value → no-op
+  const questionFormMeta = choice === null ? cardActionQuestionForm(evt.action?.value) : null;
+  const isFormSubmission = questionFormMeta !== null || (choice === null && formValue !== undefined);
+
+  if (choice === null && !isFormSubmission) return null; // unusable action value → no-op
+
   const embeddedChatType =
-    evt.action?.value &&
-    typeof evt.action.value === "object" &&
-    typeof (evt.action.value as Record<string, unknown>)["larkway_chat_type"] === "string"
-      ? ((evt.action.value as Record<string, unknown>)["larkway_chat_type"] as string)
+    valueRec && typeof valueRec["larkway_chat_type"] === "string"
+      ? (valueRec["larkway_chat_type"] as string)
       : undefined;
   const isP2pThread = threadId.startsWith("p2p-") || embeddedChatType === "p2p";
   const isLobbyThread = threadId.startsWith("lobby-");
+
+  const decisionVer =
+    valueRec && typeof valueRec["larkway_decision_version"] === "string" && valueRec["larkway_decision_version"].length > 0
+      ? (valueRec["larkway_decision_version"] as string)
+      : questionFormMeta?.token;
+
   return {
     message_id: evt.messageId,
     chat_id: evt.chatId,
@@ -618,10 +717,18 @@ export function synthesizeCardActionEvent(
     thread_id: threadId,
     ...(threadId.startsWith("p2p-") || isLobbyThread ? {} : { root_id: threadId }),
     larkway_trigger_type: "card_action",
-    ...(evt.action.value && typeof evt.action.value === "object" && typeof (evt.action.value as Record<string, unknown>).larkway_decision_version === "string"
-      ? { larkway_decision_version: (evt.action.value as Record<string, unknown>).larkway_decision_version } : {}),
+    ...(decisionVer ? { larkway_decision_version: decisionVer } : {}),
+    ...(isFormSubmission
+      ? {
+          larkway_card_action_kind: QUESTION_FORM_CALLBACK_KIND,
+          ...(questionFormMeta?.token ? { larkway_question_form_token: questionFormMeta.token } : {}),
+          larkway_form_value: formValue ?? {},
+        }
+      : formValue
+        ? { larkway_form_value: formValue }
+        : {}),
     sender_id: evt.operator.openId,
-    content: JSON.stringify({ text: choice }),
+    content: JSON.stringify({ text: choice ?? "" }),
     create_time: String(Date.now()),
   };
 }
@@ -988,6 +1095,53 @@ export function installInboundBatchSplit(
   return true;
 }
 
+interface SdkSeenCache {
+  has(id: string): Promise<boolean>;
+  add(id: string): Promise<void>;
+}
+
+function isQuestionFormActionSeenKey(id: string): boolean {
+  return (
+    id.startsWith("card:") &&
+    (id.includes(QUESTION_FORM_SUBMIT_NAME) ||
+      id.includes(`"kind":"${QUESTION_FORM_CALLBACK_KIND}"`))
+  );
+}
+
+/**
+ * `@larksuiteoapi/node-sdk@1.76.0` hashes cardAction dedup keys strictly from
+ * `(messageId, operator, tag, name, option, value)` without `form_value`.
+ * If an operator accidentally clicks Submit on an empty form (rejected with a
+ * toast without consuming `decision.json`), then selects answers and clicks
+ * Submit again on the same card, the SDK's 12h SeenCache would silently drop
+ * the retry. Bypassing the value-only SDK SeenCache for question_form submit
+ * clicks (while deduplicating exact WS redeliveries by raw `event_id` in
+ * `handleCardAction`) keeps retries working reliably. Returns false without
+ * changes if the SDK's internal shape differs.
+ */
+export function installQuestionFormResubmitAllowance(channel: unknown): boolean {
+  const seenCache = (channel as { safety?: { seenCache?: Partial<SdkSeenCache> } } | null)
+    ?.safety?.seenCache;
+  if (
+    !seenCache ||
+    typeof seenCache.has !== "function" ||
+    typeof seenCache.add !== "function"
+  ) {
+    return false;
+  }
+  const origHas = seenCache.has.bind(seenCache);
+  const origAdd = seenCache.add.bind(seenCache);
+  seenCache.has = async (id: string) => {
+    if (isQuestionFormActionSeenKey(id)) return false;
+    return origHas(id);
+  };
+  seenCache.add = async (id: string) => {
+    if (isQuestionFormActionSeenKey(id)) return;
+    return origAdd(id);
+  };
+  return true;
+}
+
 // ---------------------------------------------------------------------------
 // ChannelClient
 // ---------------------------------------------------------------------------
@@ -995,6 +1149,7 @@ export function installInboundBatchSplit(
 export class ChannelClient {
   private readonly opts: LarkClientOptions;
   private readonly queue = new AsyncQueue<LarkMessageEvent>();
+  private readonly seenCardActionEventIds = new Set<string>();
   private channel: LarkChannel | null = null;
   private connected = false;
   private closed = false;
@@ -1491,6 +1646,7 @@ export class ChannelClient {
           "messages in one chat inside the SDK debounce window may be merged into a single turn",
       );
     }
+    installQuestionFormResubmitAllowance(channel);
 
     channel.on("message", (msg) => {
       if (this.closed) return;
@@ -1908,7 +2064,20 @@ export class ChannelClient {
    * we log and do NOT push.
    */
   private handleCardAction(evt: ChannelCardAction, log: (s: string) => void): void {
-    const ev = synthesizeCardActionEvent(evt, this.cardThreads);
+    const rawEventId = extractCardActionEventId(evt);
+    if (rawEventId) {
+      if (this.seenCardActionEventIds.has(rawEventId)) {
+        log(`cardAction deduped (duplicate event_id=${rawEventId}): messageId=${evt.messageId}`);
+        return;
+      }
+      this.seenCardActionEventIds.add(rawEventId);
+      if (this.seenCardActionEventIds.size > SEEN_MESSAGES_LIMIT) {
+        const oldest = this.seenCardActionEventIds.values().next().value;
+        if (oldest !== undefined) this.seenCardActionEventIds.delete(oldest);
+      }
+    }
+    const normalized = normalizeChannelCardAction(evt);
+    const ev = synthesizeCardActionEvent(normalized, this.cardThreads);
     if (!ev) {
       log(
         `cardAction dropped (no-op): messageId=${evt.messageId} ` +
@@ -1916,7 +2085,14 @@ export class ChannelClient {
       );
       return;
     }
-    log(`cardAction → synthesized turn: value=${JSON.stringify(evt.action?.value)} thread=${ev.thread_id ?? "?"}`);
+    const formKeys =
+      ev["larkway_form_value"] && typeof ev["larkway_form_value"] === "object"
+        ? Object.keys(ev["larkway_form_value"] as Record<string, unknown>)
+        : undefined;
+    log(
+      `cardAction → synthesized turn: value=${JSON.stringify(evt.action?.value)} ` +
+        `${formKeys ? `formKeys=${JSON.stringify(formKeys)} ` : ""}thread=${ev.thread_id ?? "?"}`,
+    );
     this.queue.push(ev);
   }
 

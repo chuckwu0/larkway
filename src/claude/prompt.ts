@@ -232,7 +232,7 @@ function renderStateContract(input: RenderPromptInput, full: boolean): string[] 
     "需要单独回复运行中追加输入时，可用lark-cli以bot身份回复该message_id；重要补充或真实@人也发普通消息(带 --reply-in-thread 与稳定 --idempotency-key，at标签，仅回复当前话题自身 thread_id/message_id 禁跨楼回群主区其他om_以免劈空话题，勿重复写进主卡；不确定先核对勿盲发)。",
     `纯文字回答不用写 state.json。需要结构化卡片时可写 ${target}。`,
     "state.json: {status:\"ready\"|\"in_progress\"|\"failed\", lifecycle?:\"processing\"|\"suspended\"|\"active\"|\"closed\", title?, waiting_on?, blocking_reason?, last_message?:正文, error?:错误, updated_at?:ISO时间};原子替换,勿沿用旧时间。需人拍板/补充设 lifecycle:\"suspended\"(可配choices按钮);status指任务结果,单次工具错误不等于任务失败。",
-    "可选字段: choices:[{label,value}](最多5个,单选按钮,value逐字回传),choice_prompt;deliverable_doc_title?:云文档标题(>=24k兜底或显式声明转云文档,deliverable_doc:false禁用);content_blocks:[{type:\"markdown\",content}|{type:\"image\",img_key,alt?}](最多12块/4图,非空覆盖正文,img_key须已上传)。",
+    "可选字段: choices:[{label,value}](最多5个,value逐字回传),choice_prompt,questions:[{id,prompt,options}](多题表单);deliverable_doc_title?:云文档(>=24k或显式转,deliverable_doc:false禁用);content_blocks:[{type:\"markdown\",content}|{type:\"image\",img_key,alt?}](最多12块/4图,覆盖正文)。",
     (input.peers?.length ?? 0) > 0
       ? "可选交互: response_surface:{post:{mentions:[{user_id}]}} 仅视觉@;handoffs:[{to,text}](最多3条,to为peer名,text自包含)由bridge发真实post并直递本地peer。"
       : "可选交互: response_surface:{post:{mentions:[{user_id}]}} 仅视觉@。",
@@ -242,7 +242,7 @@ function renderStateContract(input: RenderPromptInput, full: boolean): string[] 
     ...(input.stickySessionKey?.startsWith("lobby-") ? [
       "群主区控制: 无需插话且未派发话题时写 suppress_reply:true 或仅输出 [SILENT](绝对0出卡;严禁发『已静默』提示语); react_emoji:\"OK\"(仅点表情); topic_dispatches:[{anchor_message_id:\"om_...\",prompt}](开启或续接独立话题会话:派发话题时务必就地给出一句自然回复,bridge会自动附上直达话题链接,勿设suppress_reply;汇报本群话题/任务进展时也必须附上 sessions.json 中的 topicLink 或任务链接,绝不让用户翻群找话题或任务)。",
     ] : []),
-    "bridge 管理卡片更新,不要自行 PATCH/PUT。业务链接直接放正文;无需固定格式、任务卡或文档导出。",
+    "bridge 管理卡片更新,不要自行 PATCH/PUT。业务链接直接放正文;无需固定格式或额外任务卡,是否主动建云文档由自身技能/规范决定。",
   ]);
 }
 
@@ -431,7 +431,7 @@ export async function renderPrompt(input: RenderPromptInput): Promise<string> {
       : []),
     ...(isSilentTriage
       ? [
-          "silent_triage:    yes (后台静默研判:确认无风险/误报/无需打扰时写suppress_reply:true或仅输出[SILENT]保持0消息;确认真风险/需人工知晓时直接输出精炼结论,bridge会自动发往群主区;如需开专项话题将topic_dispatches[].anchor_message_id设为\"self\")",
+          "silent_triage:    yes (后台静默研判:确认无风险/误报/无需打扰时写suppress_reply:true或仅输出[SILENT]保持0消息,可选patrol_note:\"简短巡检备注\"写入看板;确认真风险/需人工知晓时直接输出精炼结论,bridge会自动发往群主区;如需开专项话题将topic_dispatches[].anchor_message_id设为\"self\")",
         ]
       : []),
   ];

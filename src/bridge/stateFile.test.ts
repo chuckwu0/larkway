@@ -1037,3 +1037,77 @@ describe("StateFileSchema — group lobby two-stage presence & topic_dispatches"
     expect(StateFileSchema.safeParse({ status: "bogus_unknown_state" }).success).toBe(false);
   });
 });
+
+describe("StateFileSchema — questions, question_form, and patrol_note (soft-fail)", () => {
+  it("parses valid questions shorthand, question_form, and patrol_note while preserving choices compatibility", () => {
+    const parsed = StateFileSchema.safeParse({
+      status: "ready",
+      last_message: "请确认以下配置",
+      choice_prompt: "提交后我立刻执行",
+      choices: [{ label: "单选A", value: "选A" }],
+      questions: [
+        {
+          id: "env",
+          prompt: "目标环境",
+          options: [
+            { label: "测试", value: "staging", recommended: true },
+            { label: "预发", value: "pre" },
+          ],
+        },
+      ],
+      question_form: {
+        prompt: "发布前确认",
+        allow_note: false,
+        submit_label: "确认发布",
+        questions: [
+          {
+            id: "rollout",
+            prompt: "发布比例",
+            allow_skip: false,
+            options: [{ label: "10%" }, { label: "100%" }],
+          },
+        ],
+      },
+      patrol_note: "  错误率为 0%，无需告警  ",
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.choices?.[0]?.value).toBe("选A");
+    expect(parsed.data.questions?.[0]?.allow_skip).toBe(true);
+    expect(parsed.data.question_form?.allow_note).toBe(false);
+    expect(parsed.data.question_form?.submit_label).toBe("确认发布");
+    expect(parsed.data.patrol_note).toBe("错误率为 0%，无需告警");
+  });
+
+  it("soft-fails invalid optional questions, question_form, and patrol_note without discarding valid sibling fields", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "larkway-state-qform-"));
+    try {
+      await mkdir(join(dir, ".larkway"), { recursive: true });
+      await writeFile(
+        join(dir, ".larkway", "state.json"),
+        JSON.stringify({
+          status: "ready",
+          last_message: "核心结论必须保留",
+          choices: [{ label: "继续", value: "go" }],
+          questions: [{ id: "bad", prompt: "只有一个选项", options: [{ label: "唯一" }] }],
+          question_form: { questions: [] },
+          patrol_note: "超".repeat(250),
+        }),
+        "utf8",
+      );
+      const { state, diagnostics } = await readStateFileDetailed(dir);
+      expect(state).not.toBeNull();
+      expect(state?.status).toBe("ready");
+      expect(state?.last_message).toBe("核心结论必须保留");
+      expect(state?.choices).toEqual([{ label: "继续", value: "go" }]);
+      expect(state?.questions).toBeUndefined();
+      expect(state?.question_form).toBeUndefined();
+      expect(state?.patrol_note).toBeUndefined();
+      expect(diagnostics.some((d) => d.includes("questions ignored"))).toBe(true);
+      expect(diagnostics.some((d) => d.includes("question_form ignored"))).toBe(true);
+      expect(diagnostics.some((d) => d.includes("patrol_note ignored"))).toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

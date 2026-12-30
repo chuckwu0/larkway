@@ -983,3 +983,155 @@ describe("sanitizeOperatorMarkdown — local file:// paths & malformed bold clea
     );
   });
 });
+
+describe("CardRenderer — multi-question confirmation form (CardKit 2.0 native form)", () => {
+  it("finalize with questionForm renders orange ⏸ 等待确认 header and native tag:form with select_static, input, and submit button", async () => {
+    const { CardRenderer } = await import("./card.js");
+    const fake = new FakeOutbound();
+    const renderer = new CardRenderer({ outbound: fake, patchIntervalMs: 10_000, botName: "DeployBot" });
+    const handle = await renderer.start("om_user_msg");
+
+    await handle.finalize({
+      success: true,
+      finalText: "部署前请确认以下两项配置：",
+      choicePrompt: "请勾选后点击提交（抄送 @Carol(ou_test_user_5678) ）",
+      threadId: "om_root_100",
+      chatType: "p2p",
+      questionForm: {
+        questions: [
+          {
+            id: "env",
+            prompt: "目标环境",
+            allow_skip: false,
+            options: [
+              { label: "测试环境", value: "staging", recommended: true },
+              { label: "预发环境", value: "pre" },
+            ],
+          },
+          {
+            id: "notify",
+            prompt: "是否发送通知",
+            options: [{ label: "是" }, { label: "否" }],
+          },
+        ],
+      },
+    });
+
+    const card = lastPatchedCard(fake) as unknown as {
+      schema: string;
+      header: { title: { tag: string; content: string }; template: string };
+      body: { elements: Array<Record<string, unknown>> };
+    };
+    expect(card.schema).toBe("2.0");
+    expect(card.header).toEqual({
+      title: { tag: "plain_text", content: "⏸ 等待确认" },
+      template: "orange",
+    });
+
+    // Prompt above form is sanitized for raw open_id
+    const promptEl = card.body.elements.find(
+      (el) => el["tag"] === "markdown" && String(el["content"]).includes("请勾选后点击提交"),
+    );
+    expect(promptEl?.["content"]).toBe("请勾选后点击提交（抄送 @Carol ）");
+
+    // Native Card 2.0 form element sits directly under body.elements
+    const formEl = card.body.elements.find((el) => el["tag"] === "form");
+    expect(formEl).toBeDefined();
+    expect(formEl!["name"]).toBe("larkway_question_form");
+
+    const formChildren = formEl!["elements"] as Array<Record<string, unknown>>;
+    const selects = formChildren.filter((el) => el["tag"] === "select_static");
+    expect(selects).toHaveLength(2);
+    expect(selects[0]!["name"]).toBe("q_env");
+    expect(selects[0]!["required"]).toBe(true);
+    expect(JSON.stringify(selects[0]!["options"])).toContain("⭐ 推荐");
+    expect(JSON.stringify(selects[0]!["options"])).not.toContain("__larkway_skip__");
+
+    expect(selects[1]!["name"]).toBe("q_notify");
+    expect(selects[1]!["required"]).toBe(false);
+    expect(JSON.stringify(selects[1]!["options"])).toContain("跳过此题");
+    expect(JSON.stringify(selects[1]!["options"])).toContain("__larkway_skip__");
+
+    const noteInput = formChildren.find((el) => el["tag"] === "input");
+    expect(noteInput).toMatchObject({
+      tag: "input",
+      name: "extra_note",
+      placeholder: { tag: "plain_text", content: "补充说明（可选）" },
+    });
+
+    const submitBtn = formChildren.find((el) => el["tag"] === "button");
+    expect(submitBtn).toMatchObject({
+      tag: "button",
+      name: "larkway_question_form_submit",
+      type: "primary",
+      form_action_type: "submit",
+      text: { tag: "plain_text", content: "提交确认" },
+      behaviors: [
+        {
+          type: "callback",
+          value: {
+            kind: "question_form",
+            token: expect.stringMatching(/^[0-9a-f]{24}$/),
+            larkway_thread_id: "om_root_100",
+            larkway_chat_type: "p2p",
+          },
+        },
+      ],
+    });
+
+    // Legacy choices column_set is NOT rendered
+    expect(card.body.elements.some((el) => el["tag"] === "column_set")).toBe(false);
+  });
+
+  it("preserves the form element and stays within 50 total components even with huge markdown bodies", async () => {
+    const { _buildCardJson } = await import("./card.js");
+    const veryLong = Array.from({ length: 80 }, (_, i) => `row-${i} ${"a".repeat(2800)}`).join("\n");
+    const questions = Array.from({ length: 10 }, (_, i) => ({
+      id: `q${i + 1}`,
+      prompt: `问题 ${i + 1}`,
+      options: [{ label: "选项A" }, { label: "选项B" }],
+    }));
+
+    const card = JSON.parse(
+      _buildCardJson({
+        bodyText: veryLong,
+        toolLines: [],
+        showToolSummary: false,
+        status: "success",
+        hideTools: true,
+        choicePrompt: "请确认 10 个问题",
+        questions,
+      }),
+    ) as { body: { elements: Array<Record<string, unknown>> } };
+
+    const formEl = card.body.elements.find((el) => el["tag"] === "form");
+    expect(formEl).toBeDefined();
+    const totalComponents = card.body.elements.reduce((acc, el) => {
+      const nested = Array.isArray(el["elements"]) ? el["elements"].length : 0;
+      return acc + 1 + nested;
+    }, 0);
+    expect(totalComponents).toBeLessThanOrEqual(50);
+  });
+
+  it("keeps existing choices rendering 100% unchanged when questions is empty", async () => {
+    const { CardRenderer } = await import("./card.js");
+    const fake = new FakeOutbound();
+    const renderer = new CardRenderer({ outbound: fake, patchIntervalMs: 10_000 });
+    const handle = await renderer.start("om_user_msg");
+
+    await handle.finalize({
+      success: true,
+      finalText: "普通单选",
+      choices: [{ label: "确认", value: "确认执行" }],
+      questions: [],
+    });
+
+    const card = lastPatchedCard(fake) as unknown as {
+      header?: unknown;
+      body: { elements: Array<Record<string, unknown>> };
+    };
+    expect(card.header).toBeUndefined();
+    expect(card.body.elements.some((el) => el["tag"] === "form")).toBe(false);
+    expect(card.body.elements.some((el) => el["tag"] === "column_set")).toBe(true);
+  });
+});

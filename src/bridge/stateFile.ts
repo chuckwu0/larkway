@@ -18,6 +18,10 @@ import path from "node:path";
 import { z } from "zod";
 import { CardProgressSchema } from "./taskCardProgress.js";
 import {
+  QuestionFormSpecSchema,
+  QuestionItemsArraySchema,
+} from "./questionForm.js";
+import {
   ResponseSurfaceStateSchema,
   parseResponseSurfaceState,
 } from "../responseSurface.js";
@@ -322,9 +326,46 @@ const BaseStateFileSchema = z.object({
   content_blocks: ContentBlocksSchema.optional(),
   /**
    * Optional one-line prompt rendered above the choice buttons (e.g. "选哪个方案?").
-   * Rendered VERBATIM, bridge-opaque. Only meaningful alongside `choices`.
+   * Rendered VERBATIM, bridge-opaque. Only meaningful alongside `choices` or `questions`.
    */
   choice_prompt: z.string().optional(),
+  /**
+   * Multi-question confirmation form shorthand (1..10 structured questions).
+   * Soft-failed: invalid `questions` degrades to `undefined` without discarding
+   * valid sibling fields (`status`, `last_message`, `choices`, `task_handle`, etc.).
+   */
+  questions: z.preprocess(
+    (v) => {
+      if (v === undefined || v === null) return undefined;
+      const parsed = QuestionItemsArraySchema.safeParse(v);
+      return parsed.success ? parsed.data : undefined;
+    },
+    QuestionItemsArraySchema.optional(),
+  ),
+  /**
+   * Full multi-question confirmation form spec (`{ prompt?, questions, allow_note?, submit_label? }`).
+   * Soft-failed: invalid `question_form` degrades to `undefined` without discarding
+   * valid sibling fields.
+   */
+  question_form: z.preprocess(
+    (v) => {
+      if (v === undefined || v === null) return undefined;
+      const parsed = QuestionFormSpecSchema.safeParse(v);
+      return parsed.success ? parsed.data : undefined;
+    },
+    QuestionFormSpecSchema.optional(),
+  ),
+  /**
+   * Optional concise check-in note (max 240 chars) for `silent_triage` background
+   * patrols, recorded into `patrol-health.json` so Group Announcement Area 4
+   * updates in place with zero group messages. Soft-failed.
+   */
+  patrol_note: z
+    .preprocess(
+      (v) => (typeof v === "string" && v.trim() === "" ? undefined : v),
+      z.string().trim().min(1).max(240).optional(),
+    )
+    .catch(undefined),
   /**
    * 批G G6 (P1): OPTIONAL human-readable notes about memory changes this turn
    * (e.g. "把部署纪律速记进了知识库 inbox"). Pure annotation — the card's
@@ -673,15 +714,58 @@ function summarizeRejectedTopFields(error: z.ZodError): string {
 
 function diagnoseStateFile(parsed: unknown, state: StateFile): string[] {
   if (parsed === null || typeof parsed !== "object") return [];
-  if (!Object.prototype.hasOwnProperty.call(parsed, "response_surface")) return [];
-  const rawSurface = (parsed as { response_surface?: unknown }).response_surface;
-  if (rawSurface === undefined || state.response_surface !== undefined) return [];
-  const parsedSurface = parseResponseSurfaceState(rawSurface);
-  const details =
-    parsedSurface.diagnostics.length > 0
-      ? parsedSurface.diagnostics.join("; ")
-      : "unknown parse failure";
-  return [`response_surface ignored: ${details}`];
+  const rec = parsed as Record<string, unknown>;
+  const diagnostics: string[] = [];
+
+  if (Object.prototype.hasOwnProperty.call(rec, "response_surface")) {
+    const rawSurface = rec["response_surface"];
+    if (rawSurface !== undefined && state.response_surface === undefined) {
+      const parsedSurface = parseResponseSurfaceState(rawSurface);
+      const details =
+        parsedSurface.diagnostics.length > 0
+          ? parsedSurface.diagnostics.join("; ")
+          : "unknown parse failure";
+      diagnostics.push(`response_surface ignored: ${details}`);
+    }
+  }
+
+  if (
+    Object.prototype.hasOwnProperty.call(rec, "questions") &&
+    rec["questions"] !== undefined &&
+    rec["questions"] !== null &&
+    state.questions === undefined
+  ) {
+    const res = QuestionItemsArraySchema.safeParse(rec["questions"]);
+    const detail = res.success
+      ? "unknown parse failure"
+      : res.error.issues.map((i) => i.message).join("; ");
+    diagnostics.push(`questions ignored: ${detail}`);
+  }
+
+  if (
+    Object.prototype.hasOwnProperty.call(rec, "question_form") &&
+    rec["question_form"] !== undefined &&
+    rec["question_form"] !== null &&
+    state.question_form === undefined
+  ) {
+    const res = QuestionFormSpecSchema.safeParse(rec["question_form"]);
+    const detail = res.success
+      ? "unknown parse failure"
+      : res.error.issues.map((i) => i.message).join("; ");
+    diagnostics.push(`question_form ignored: ${detail}`);
+  }
+
+  if (
+    Object.prototype.hasOwnProperty.call(rec, "patrol_note") &&
+    rec["patrol_note"] !== undefined &&
+    rec["patrol_note"] !== null &&
+    !(typeof rec["patrol_note"] === "string" && rec["patrol_note"].trim() === "") &&
+    state.patrol_note === undefined
+  ) {
+    diagnostics.push("patrol_note ignored: expected non-empty string (max 240 chars)");
+  }
+
+  return diagnostics;
 }
 
 // ---------------------------------------------------------------------------

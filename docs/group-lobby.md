@@ -68,10 +68,10 @@ flowchart LR
 Agent 可在话题 `.larkway/state.json` 中声明软失败扩展字段（详见 [Prompt 与状态契约](prompt-contract.md)）：
 
 - **`lifecycle` 四态**：
-  - `processing`：正在执行（主卡与看板实时展示工具计数或高层级步骤 `2/4`）；
+  - `processing`：正在执行（话题开跑即持久化并在主卡/看板实时展示工具计数或高层级步骤 `2/4`；异常或 `/stop` 回退原态）；
   - `suspended`：**等待人工确认/授权/拍板**（主卡头部切换为橙色 `⏸ 等待确认`，携带 `pending_human_open_id` 与 `pending_question`；主动群自动浮现看板焦点提醒并幂等发送 1 条带 `omt_*` 深链的主群 `@` 提醒；后续人工回复自动恢复并在结案时回落）；
   - `active`：阶段性交付待继续跟进；
-  - `closed`：已完结归档。
+  - `closed`：已完结归档（群话题交付完整终稿且无挂起后台任务、未显式声明持续中或挂起时自动收敛至此，即便中途写过裸 `status: "in_progress"` 或 `card_progress` 进展心跳也不会卡在 `processing`；结案同时自动清理绑定该话题的待触发一次性闹钟）。
 - **运行中步骤清单（`plan_steps`）**：运行期间从原生 CLI 规划事件或 `state.json` 提取最多 6 步高层级清单展示于卡片临时进度区；回合 `finalize` 收尾时**自动清除**，确保终态卡片只保留干净结论。
 
 ---
@@ -101,10 +101,11 @@ Agent 可在话题 `.larkway/state.json` 中声明软失败扩展字段（详见
 
 - **0ms 机械避让与防撞车**：未 `@bot` 但显式 `@其他真人`（或回复其他真人点名楼层）直接 0ms 跳过；用户先发未 `@` 消息紧接着在 15 秒内补发 `@bot` 时，Bridge 自动调用预筛 `/supersede` 合并为单次执行，杜绝双卡撞车。
 - **可信告警机器人白名单（`allowed_bot_senders`）**：默认忽略所有机器人消息；可显式放行指定外部监控/告警机器人的 `open_id` 或 `app_id` 进入预筛，Bridge 内部强制剔除自身 ID 严防自激循环。
-- **定时巡检静默前置分诊（`silent_triage: true`）**：定时调度或本地 `wakes/*.json` 启用 `silent_triage: true` 时，先零噪声后台唤醒 Agent 核查日志与群记忆；属误报或已知白名单时 0 出卡 0 `@人` 静默结束，仅确认真实风险才直发精炼主群摘要并可锚定自身开专项话题。
+- **定时巡检静默前置分诊（`silent_triage: true`）与无消息签到（`patrol_note`）**：定时调度或本地 `wakes/*.json` 启用 `silent_triage: true` 时，先零噪声后台唤醒 Agent 核查日志与群记忆；属误报或已知白名单时 0 出卡 0 `@人` 静默结束，并可在 `.larkway/state.json` 附带简短 `patrol_note`（最多 240 字符）——Bridge 自动将其原子写入 `sessions/lobby-<chat_id>/.larkway/patrol-health.json`（原地更新巡检备注、时间戳与 `silentFilteredCount` 且不重复计数）并触发群公告 **区域 4** 静默刷新；仅确认真实风险才直发精炼主群摘要并可锚定自身开专项话题。
 - **个人自助免打扰、群记忆透明镜与隐式校准样本**：群成员发 `@bot /ambient off|on|status` 零 Token 即时切换个人免主动打扰；发 `@bot /charter [refresh]` 零 Token 即时回显本群完整 `summary.md` 目标契约、待消化 `context-inbox.md` 条目与后台巡检快照（`refresh` 还会立即重刷群公告看板）；预筛漏接（`drop` 后 `120s` 内补 `@bot`）与误接（主动回复被点 `THUMBSDOWN` 踩表情）自动记入 `<bot-id>/ambient-feedback.jsonl` 供阈值校准。
 - **引用回复与合并转发一级拆包 + 超长卡片云文档物理兜底**：触发消息带 `parent_id`（引用历史文本/富文本/卡片/图片）或 `merge_forward`（合并转发聊天记录）时，Bridge 自动通过 `<referenced-messages>` 首轮直喂拆包内容；常规云文档创作、SVG 画板与精炼卡片摘要交由 Agent 自身技能负责，仅当专项话题产出接近飞书 30KB 卡片上限（默认 `>= 24,000` 字）或显式声明 `deliverable_doc_title`、且应用具备 `docx:document`、`docx:document.block:convert` 与 `drive:drive` 权限时，Bridge 才极薄透传飞书官方 `blocks/convert` + `descendant` 自动兜底建档并静默授予本群协作编辑权限（`edit`），卡片保留无孤立标题截断的精炼预览与文档链接。
-- **`⏸ 等待确认` 卡片一键按钮拍板**：当 Agent 写入 `lifecycle: "suspended"` 并附带 `choices` 选项时，卡片渲染橙色 `⏸ 等待确认` 头部与原生交互按钮（需在飞书开放平台开启长连接接收 `card.action.trigger` 回调），支持跨进程重启路由与单次点击原子防重锁。
+- **`⏸ 等待确认` 单选按钮与多题表单拍板**：当 Agent 写入 `lifecycle: "suspended"` 并附带 `choices` 单选按钮，或声明结构化多题表单 `questions` / `question_form`（1–10 题原生 CardKit 2.0 `form` 下拉选单 + `⭐ 推荐` 标 + 可选补充说明框 + `提交确认` 按钮）时，卡片渲染橙色 `⏸ 等待确认` 头部（需开启长连接接收 `card.action.trigger` 回调），并自动联动主群提醒与群公告焦点舱。支持跨进程重启路由与 `decision.json` 原子防重锁：空提交或漏填必选题仅发**话题内回复提示**拒绝且不消耗 token（可补填重提）；有效提交原子消耗 token 后，非阻塞地在话题内回显纯文本确认回执（`✅ 已提交确认`）并启动下一轮；已跳过题目回传时显式附带「跳过不构成高风险/不可逆操作批准」安全契约（详见 [实时协作](live-collaboration.md) 与 [Prompt 与状态契约](prompt-contract.md)）。
+- **标准化用户侧故障分类与卡片脱敏**：运行器、进程与上游模型异常统一经两层故障分类器（平台层如 `agent_timeout`、`cleanup_blocked`、`stream_stalled`，与模型提供方层如 `provider_quota_limit`、`provider_auth_or_access`、`context_overflow` 等）映射为克制、可行动的中文提示与下一步建议（例如 `context_overflow` 明确引导操作而不静默清空原生会话；未确认退出的冷进程以 `cleanup_blocked` 锁定该会话防踩踏，待进程退出或用户 `/stop` 解除）。原始 `stderr`、堆栈、CLI 参数、本机路径与密钥均被脱敏留在本地日志，不向飞书卡片泄漏。
 
 ---
 
@@ -126,13 +127,15 @@ Agent 可在话题 `.larkway/state.json` 中声明软失败扩展字段（详见
 4. **区域 4 · 值守与定时巡检竖线轨**：紧凑单行展示绑定到本群的 `schedules` 周期任务以及外部巡检健康快照。
 5. **区域 5 · 快捷指令与用法速查轨**：紧凑单行展示 `@bot /charter`、`@bot /ambient`、`@bot /effort`（及按底座自适应的 `/swarm` `/goal`）、话题内裸 `/stop` 与待确认按钮拍板提示，免去群成员记忆命令成本。
 
-### 3. 外部巡检健康快照协议（可选 `patrol-health.json`）
+### 3. 巡检健康快照与静默签到协议（可选 `patrol-health.json`）
 
-若 Agent 在 `workspace/ops/` 下维护独立的系统级定时巡检脚本，可将每次巡检结果原子写入 `sessions/lobby-<chat_id>/.larkway/patrol-health.json`，看板会在下次刷新时自动合并展示（当 `ok: false` 时自动点亮顶部红色数据源异常警示）：
+`sessions/lobby-<chat_id>/.larkway/patrol-health.json` 同时承接两类写入：Bridge 内置 `silent_triage` 静默巡检收口时会自动将 `patrol_note`（或默认正常备注）原子合并写入并累加 `silentFilteredCount`；若 Agent 在 `workspace/ops/` 下维护独立的系统级定时巡检脚本，也可按相同结构原子写入该文件。看板在下次刷新时原地合并展示于区域 4（不重复计数；当 `ok: false` 时自动点亮顶部红色数据源异常警示）：
 
 ```json
 {
-  "updatedAt": "2026-12-29T01:40:00+08:00",
+  "updated_at": "2026-12-29T01:40:00+08:00",
+  "summary": "网关指标与慢查询水位正常",
+  "silentFilteredCount": 4,
   "sources": [
     { "name": "GatewayLog", "ok": true, "detail": "水位 01:40" }
   ],

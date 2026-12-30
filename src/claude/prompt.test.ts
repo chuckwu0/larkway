@@ -887,4 +887,26 @@ describe("production-shape wrapper budget", () => {
       expect(p2p).toContain(`${WS}/sessions/${P2P_KEY}/.larkway/state.json`);
     }
   });
+
+  it("documents questions only in full state-contract and patrol_note only on silent_triage turns", async () => {
+    const full = await renderPrompt(makeInput({ isNewThread: true }));
+    const delta = await renderPrompt(makeInput({ isNewThread: false }));
+    expect(between(full, "state-contract")).toContain("questions:[{id,prompt,options}]");
+    expect(delta).not.toContain("questions:[");
+    expect(full).not.toContain("patrol_note");
+
+    const silentTriage = await renderPrompt(
+      makeInput({
+        isNewThread: false,
+        stickySessionKey: "lobby-oc_chat001",
+        parsed: makeParsed({
+          raw: {
+            ...makeParsed().raw,
+            larkway_silent_triage: true,
+          },
+        }),
+      }),
+    );
+    expect(between(silentTriage, "thread-context")).toContain("patrol_note");
+  });
 });
