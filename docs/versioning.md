@@ -123,7 +123,8 @@
 | v0.3.116 | v0.3.116 | patch / 已发布 | status-board: automatic legacy doc (im.v1) group announcement rendering for pre-docx chats & topic title open_id sanitization |
 | v0.3.117 | v0.3.117 | patch / 已发布 | group announcement usage cheat sheet, 1-tap suspended card approval, quote/merge-forward unpack, /charter, and long-report Cloud Doc publishing |
 | v0.3.118 | v0.3.118 | patch / 已发布 | Thin-channel Cloud Doc overflow via official Feishu blocks/convert + descendant (24k threshold, edit perm, non-generic titles & orphan-free summaries), Antigravity multi-wakeup step slicing, waiting_user/blocked state aliases, P2P card_action routing, ambient Typing skip & concurrency queue visibility |
-| v0.3.119 | v0.3.119 | 当前 patch / 已发布 | Antigravity driver hardening & hook-based live steering, standardized failure taxonomy & cleanup guards, CardKit 2.0 multi-question Form cards, active-group lifecycle convergence, scheduler circuit breakers & closed-topic wake cleanup, silent patrol check-ins, and security model doc |
+| v0.3.119 | v0.3.119 | patch / 已发布 | Antigravity driver hardening & hook-based live steering, standardized failure taxonomy & cleanup guards, CardKit 2.0 multi-question Form cards, active-group lifecycle convergence, scheduler circuit breakers & closed-topic wake cleanup, silent patrol check-ins, and security model doc |
+| v0.3.120 | v0.3.120 | 当前 patch / 已发布 | classify provider geo-restriction and eligibility EOF errors accurately instead of process_failure; skip invalid post-reply fallback on silent_triage synthetic wakes |
 
 ## 使用原则
 
@@ -254,4 +255,5 @@ v0.3.116      = status-board: automatic legacy doc (im.v1) group announcement re
 v0.3.117      = group announcement usage cheat sheet, 1-tap suspended card approval, quote/merge-forward unpack, /charter, and long-report Cloud Doc publishing
 v0.3.118      = Thin-channel Cloud Doc overflow via official Feishu blocks/convert + descendant (24k threshold, edit perm, non-generic titles & orphan-free summaries), Antigravity multi-wakeup step slicing, waiting_user/blocked state aliases, P2P card_action routing, ambient Typing skip & concurrency queue visibility
 v0.3.119      = Antigravity driver hardening & hook-based live steering, standardized failure taxonomy & cleanup guards, CardKit 2.0 multi-question Form cards, active-group lifecycle convergence, scheduler circuit breakers & closed-topic wake cleanup, silent patrol check-ins, and security model doc
+v0.3.120      = classify provider geo-restriction and eligibility EOF errors accurately instead of process_failure; skip invalid post-reply fallback on silent_triage synthetic wakes
 ```
