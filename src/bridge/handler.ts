@@ -7251,7 +7251,15 @@ export class BridgeHandler {
       const hardFailureText = formatFailureCardBody(classifiedHardFailure, {
         handoffNote: handoffNoteText,
       });
+      const hasValidFeishuReplyAnchor = !isSilentTriage && replyAnchorId.startsWith("om_");
       const createHardFailurePostFallback = async (failureReason: string) => {
+        if (!hasValidFeishuReplyAnchor) {
+          console.warn(
+            `[bridge.handler] skipping hard-failure post fallback for non-Feishu/silent-triage anchor ` +
+              `(thread=${threadId} anchor=${replyAnchorId} code=${classifiedHardFailure.code}): ${failureReason}`,
+          );
+          return undefined;
+        }
         const fallback = await createOnlyPostFallback({
           postClient: this.deps.postClient,
           replyToMessageId: replyAnchorId,
@@ -7285,14 +7293,16 @@ export class BridgeHandler {
             "[bridge.handler] CardKit failure finalize failed; creating card fallback:",
             cardKitFinalizeErr,
           );
-          try {
-            card = await this.deps.cardRenderer.start(replyAnchorId, { replyInThread, threadId });
-          } catch (cardStartErr) {
-            console.error("[bridge.handler] failure card start also failed:", cardStartErr);
-            await createHardFailurePostFallback(
-              `CardKit failure finalize failed: ${String(cardKitFinalizeErr)}; ` +
-              `legacy visible card fallback also failed: ${String(cardStartErr)}`,
-            );
+          if (hasValidFeishuReplyAnchor) {
+            try {
+              card = await this.deps.cardRenderer.start(replyAnchorId, { replyInThread, threadId });
+            } catch (cardStartErr) {
+              console.error("[bridge.handler] failure card start also failed:", cardStartErr);
+              await createHardFailurePostFallback(
+                `CardKit failure finalize failed: ${String(cardKitFinalizeErr)}; ` +
+                `legacy visible card fallback also failed: ${String(cardStartErr)}`,
+              );
+            }
           }
         }
       }

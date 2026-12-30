@@ -358,6 +358,33 @@ describe("classifyFailure — provider / model tier & strict retryability", () =
       category: "provider",
       retryable: true,
     });
+    expect(
+      classifyFailure({
+        error:
+          'agy exited with code 1: Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF',
+        backend: "antigravity",
+      }),
+    ).toMatchObject({
+      code: "provider_network",
+      category: "provider",
+      retryable: true,
+    });
+  });
+
+  it("classifies Antigravity/provider geo-restriction errors as non-retryable provider_auth_or_access instead of process_failure", () => {
+    const geo = classifyFailure({
+      error:
+        'agy exited with code 3: This feature is not available in your location.\nAGY_ERROR: {"short_error":"FAILED_PRECONDITION (code 400): User location is not supported for the API use.","error_code":400}',
+      backend: "antigravity",
+    });
+    expect(geo).toMatchObject({
+      code: "provider_auth_or_access",
+      category: "provider",
+      retryable: false,
+      sessionPoisoned: false,
+    });
+    expect(geo.userSummary).toContain("地区受限");
+    expect(geo.nextStep).toContain("代理节点");
     expect(classifyFailure({ error: "The stream was interrupted." })).toMatchObject({
       code: "provider_network",
       category: "provider",

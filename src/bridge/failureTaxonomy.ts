@@ -347,6 +347,16 @@ function isCapacityOrRateLimitError(text: string): boolean {
   );
 }
 
+function isLocationUnsupportedError(text: string): boolean {
+  return (
+    /user location is not supported/i.test(text) ||
+    /not available in your (?:location|country|region)/i.test(text) ||
+    /\b(?:country|region|location)\s+(?:is\s+)?not\s+supported\b/i.test(text) ||
+    /\bunsupported\s+(?:country|region|location)\b/i.test(text) ||
+    /地区不受支持|当前地区不可用|出口地区受限/.test(text)
+  );
+}
+
 function isPersistentAuthError(text: string): boolean {
   return (
     hasHttpStatus(text, "401|403") ||
@@ -431,6 +441,10 @@ function isProviderNetworkError(text: string): boolean {
     /\bconnection\s+(?:reset|refused|closed|aborted|dropped|timed out)\b/i.test(text) ||
     /\bstream\s+(?:was\s+)?interrupted\b/i.test(text) ||
     /\bunexpected\s+eof\b/i.test(text) ||
+    /\beligibility check failed\b.*(?:\beof\b|timeout|timed?\s*out|reset|refused|closed|broken pipe|handshake|network)/i.test(
+      text,
+    ) ||
+    /(?:Post|Get|Head|Put|Delete)\s+"https?:\/\/[^"]+"\s*:\s*EOF\b/i.test(text) ||
     /\bpremature\s+close\b/i.test(text) ||
     /\bdns\s+lookup\s+failed\b/i.test(text) ||
     /\bproxy\s+(?:error|connection|timeout)\b/i.test(text) ||
@@ -668,7 +682,16 @@ export function classifyFailure(input: ClassifyFailureInput): ClassifiedFailure 
     });
   }
 
-  // 9. Persistent provider auth / access failure (NEVER auto-retry)
+  // 9. Persistent provider auth / access / geo-restriction failure (NEVER auto-retry)
+  if (raw && isLocationUnsupportedError(raw)) {
+    return makeResult("provider_auth_or_access", {
+      retryable: false,
+      userSummary: `模型服务${backendLabel}拒绝了当前出口地区的访问请求（地区受限）。`,
+      nextStep: "系统不会自动重试。请联系运维切换宿主机代理节点或核查出口地区后再重新发起。",
+      rawError: sanitizedRaw,
+    });
+  }
+
   if (raw && isPersistentAuthError(raw)) {
     return makeResult("provider_auth_or_access", {
       retryable: false,

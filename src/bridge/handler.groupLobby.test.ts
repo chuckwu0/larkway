@@ -1811,6 +1811,95 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
     ]);
   });
 
+  it("skips createPostReply hard-failure fallback when a silent_triage synthetic wake crashes before any card", async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), "larkway-silent-triage-fail-"));
+    const workspacePath = join(rootDir, "ws");
+    const sessionsDir = join(rootDir, "sessions");
+    const reposDir = join(workspacePath, "repos");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+
+    const runnerKey = `test-silent-triage-fail-${Date.now()}`;
+    registerRunner(runnerKey, () => ({
+      run() {
+        const events = (async function* () {})();
+        return {
+          events,
+          done: Promise.reject(
+            new Error(
+              'agy exited with code 3: This feature is not available in your location.\nAGY_ERROR: {"short_error":"FAILED_PRECONDITION (code 400): User location is not supported for the API use."}',
+            ),
+          ),
+          kill: () => {},
+        };
+      },
+    }));
+
+    const wakeCrash: LarkMessageEvent = {
+      message_id: "synthetic-wake-lw-deadbeef",
+      chat_id: "oc_ops",
+      chat_type: "group",
+      larkway_trigger_type: "schedule",
+      larkway_silent_triage: true,
+      sender_id: "larkway-scheduler",
+      content: JSON.stringify({ text: "Check anomaly #crash" }),
+      create_time: String(Date.now()),
+    };
+
+    const { client, queue } = makeQueueClient([wakeCrash]);
+    queue.close();
+    const { cardRenderer, starts } = makeTrackingCards();
+    const replyCalls: string[] = [];
+    const postClient = {
+      createPost: async () => ({ messageId: "om_unused_post" }),
+      createPostReply: async (anchorId: string) => {
+        replyCalls.push(anchorId);
+        throw new Error(`invalid open_message_id: ${anchorId}`);
+      },
+      updatePost: async () => ({ messageId: "om_upd_unused" }),
+    };
+    const store = await SessionStore.load(join(rootDir, "sessions_triage_fail.json"));
+
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      postClient,
+      sessionStore: store,
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: join(rootDir, "wt_triage_fail"),
+        agentWorkspacePath: workspacePath,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3100,
+        readOnly: false,
+      },
+      botConfig: {
+        id: "ops-agent",
+        name: "OpsAgent",
+        bot_open_id: "ou_bot",
+        backend: "antigravity",
+        runnerKey,
+        runtime: "agent_workspace",
+        model: "gemini-4-neon",
+        effort: "high",
+        group_lobby: {
+          chats: ["oc_ops"],
+          model: "gemini-4-neon",
+          effort: "medium",
+          ambient: true,
+        },
+      },
+    });
+
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+    expect(starts).toEqual([]);
+    expect(replyCalls).toEqual([]);
+  });
+
   it("handles /ambient off|status|on out-of-band without invoking the model", async () => {
     const { createServer } = await import("node:http");
     const optOuts = new Map<string, boolean>();
