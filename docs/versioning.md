@@ -125,7 +125,8 @@
 | v0.3.118 | v0.3.118 | patch / 已发布 | Thin-channel Cloud Doc overflow via official Feishu blocks/convert + descendant (24k threshold, edit perm, non-generic titles & orphan-free summaries), Antigravity multi-wakeup step slicing, waiting_user/blocked state aliases, P2P card_action routing, ambient Typing skip & concurrency queue visibility |
 | v0.3.119 | v0.3.119 | patch / 已发布 | Antigravity driver hardening & hook-based live steering, standardized failure taxonomy & cleanup guards, CardKit 2.0 multi-question Form cards, active-group lifecycle convergence, scheduler circuit breakers & closed-topic wake cleanup, silent patrol check-ins, and security model doc |
 | v0.3.120 | v0.3.120 | patch / 已发布 | classify provider geo-restriction and eligibility EOF errors accurately instead of process_failure; skip invalid post-reply fallback on silent_triage synthetic wakes |
-| v0.3.121 | v0.3.121 | 当前 patch / 已发布 | exempt silent_triage one-shot patrols from unattended_loop circuit breaker (keep maxFiresPerHour rate limit) and distinguish chat vs topic pause notice copy |
+| v0.3.121 | v0.3.121 | patch / 已发布 | exempt silent_triage one-shot patrols from unattended_loop circuit breaker (keep maxFiresPerHour rate limit) and distinguish chat vs topic pause notice copy |
+| v0.3.122 | v0.3.122 | 当前 patch / 已发布 | fix Codex cold-start idle-reap race, split 45s startup ready timeout from 15s RPC timeout, and classify startup timeouts |
 
 ## 使用原则
 
@@ -258,4 +259,5 @@ v0.3.118      = Thin-channel Cloud Doc overflow via official Feishu blocks/conve
 v0.3.119      = Antigravity driver hardening & hook-based live steering, standardized failure taxonomy & cleanup guards, CardKit 2.0 multi-question Form cards, active-group lifecycle convergence, scheduler circuit breakers & closed-topic wake cleanup, silent patrol check-ins, and security model doc
 v0.3.120      = classify provider geo-restriction and eligibility EOF errors accurately instead of process_failure; skip invalid post-reply fallback on silent_triage synthetic wakes
 v0.3.121      = exempt silent_triage one-shot patrols from unattended_loop circuit breaker (keep maxFiresPerHour rate limit) and distinguish chat vs topic pause notice copy
+v0.3.122      = fix Codex cold-start idle-reap race, split 45s startup ready timeout from 15s RPC timeout, and classify startup timeouts
 ```
