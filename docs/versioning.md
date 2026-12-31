@@ -126,7 +126,8 @@
 | v0.3.119 | v0.3.119 | patch / 已发布 | Antigravity driver hardening & hook-based live steering, standardized failure taxonomy & cleanup guards, CardKit 2.0 multi-question Form cards, active-group lifecycle convergence, scheduler circuit breakers & closed-topic wake cleanup, silent patrol check-ins, and security model doc |
 | v0.3.120 | v0.3.120 | patch / 已发布 | classify provider geo-restriction and eligibility EOF errors accurately instead of process_failure; skip invalid post-reply fallback on silent_triage synthetic wakes |
 | v0.3.121 | v0.3.121 | patch / 已发布 | exempt silent_triage one-shot patrols from unattended_loop circuit breaker (keep maxFiresPerHour rate limit) and distinguish chat vs topic pause notice copy |
-| v0.3.122 | v0.3.122 | 当前 patch / 已发布 | fix Codex cold-start idle-reap race, split 45s startup ready timeout from 15s RPC timeout, and classify startup timeouts |
+| v0.3.122 | v0.3.122 | patch / 已发布 | fix Codex cold-start idle-reap race, split 45s startup ready timeout from 15s RPC timeout, and classify startup timeouts |
+| v0.3.123 | v0.3.123 | 当前 patch / 已发布 | dual-lane lobby concurrency & human-first queue; fix legacy worktree GC/branch reuse; clean suspended escalations with notify_users & 5m throttle; auto-truncate patrol_note; fix wake mirror prompt leak, shared agy exit listener, omt_* short-circuit, and charter clock colons |
 
 ## 使用原则
 
@@ -260,4 +261,5 @@ v0.3.119      = Antigravity driver hardening & hook-based live steering, standar
 v0.3.120      = classify provider geo-restriction and eligibility EOF errors accurately instead of process_failure; skip invalid post-reply fallback on silent_triage synthetic wakes
 v0.3.121      = exempt silent_triage one-shot patrols from unattended_loop circuit breaker (keep maxFiresPerHour rate limit) and distinguish chat vs topic pause notice copy
 v0.3.122      = fix Codex cold-start idle-reap race, split 45s startup ready timeout from 15s RPC timeout, and classify startup timeouts
+v0.3.123      = dual-lane lobby concurrency & human-first queue; fix legacy worktree GC/branch reuse; clean suspended escalations with notify_users & 5m throttle; auto-truncate patrol_note; fix wake mirror prompt leak, shared agy exit listener, omt_* short-circuit, and charter clock colons
 ```
