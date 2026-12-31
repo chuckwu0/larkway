@@ -462,4 +462,26 @@ describe("AntigravitySupplementSession strict delivery receipts", () => {
       session.close();
     }
   });
+
+  it("uses a single shared process exit listener across >12 concurrent sessions (no MaxListenersExceededWarning)", async () => {
+    const cwd = await makeTempWorkspace();
+    const beforeCount = process.listenerCount("exit");
+    const sessions: AntigravitySupplementSession[] = [];
+    try {
+      for (let i = 0; i < 15; i++) {
+        sessions.push(
+          new AntigravitySupplementSession({
+            cwd,
+            skipHooksFile: true,
+            inProcessOnly: false,
+            warn: () => {},
+          }),
+        );
+      }
+      expect(process.listenerCount("exit")).toBeLessThanOrEqual(beforeCount + 1);
+    } finally {
+      for (const s of sessions) s.close();
+    }
+    expect(process.listenerCount("exit")).toBe(beforeCount);
+  });
 });

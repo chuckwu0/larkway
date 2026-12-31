@@ -258,7 +258,9 @@ export function extractGroupCharterExcerpt(rawMarkdown: string | undefined): str
       .replace(/\*\*([^*]+)\*\*/g, "$1")
       .replace(/`([^`]+)`/g, "$1")
       .trim();
-    const headClause = body.split(/[：:。；;]/)[0]?.trim() || body;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(body)) continue;
+    // Preserve ASCII clock times like `09:02` / `19:00` while splitting prose clauses.
+    const headClause = body.split(/(?<!\d):(?!\d)|[：。；;]/)[0]?.trim() || body;
     const cleaned = cleanSingleLine(headClause, 38);
     if (cleaned && !cleaned.startsWith("历史记录")) {
       bullets.push(cleaned);

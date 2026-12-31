@@ -183,6 +183,17 @@ const optionalBlockingReasonField = z
   )
   .catch(undefined);
 
+const optionalNotifyUsersField = z
+  .preprocess((v) => {
+    if (!Array.isArray(v)) return undefined;
+    const valid = v
+      .map((item) => (typeof item === "string" ? item.trim() : ""))
+      .filter((id) => /^ou_[A-Za-z0-9_-]{8,}$/.test(id));
+    if (valid.length === 0) return undefined;
+    return Array.from(new Set(valid)).slice(0, 5);
+  }, z.array(z.string()).max(5).optional())
+  .catch(undefined);
+
 const statusField = z.preprocess((v) => {
   if (typeof v !== "string") return v;
   const norm = v.trim().toLowerCase();
@@ -231,6 +242,7 @@ const BaseStateFileSchema = z.object({
   lifecycle: optionalLifecycleField,
   title: optionalShortTitleField,
   waiting_on: optionalWaitingOnField,
+  notify_users: optionalNotifyUsersField,
   blocking_reason: optionalBlockingReasonField,
   // Invalid optional presentation data cannot discard a valid final result.
   card_progress: z.preprocess((value) => {
@@ -361,10 +373,12 @@ const BaseStateFileSchema = z.object({
    * updates in place with zero group messages. Soft-failed.
    */
   patrol_note: z
-    .preprocess(
-      (v) => (typeof v === "string" && v.trim() === "" ? undefined : v),
-      z.string().trim().min(1).max(240).optional(),
-    )
+    .preprocess((v) => {
+      if (typeof v !== "string") return undefined;
+      const trimmed = v.trim();
+      if (!trimmed) return undefined;
+      return trimmed.length > 240 ? `${trimmed.slice(0, 239)}…` : trimmed;
+    }, z.string().min(1).max(240).optional())
     .catch(undefined),
   /**
    * 批G G6 (P1): OPTIONAL human-readable notes about memory changes this turn
@@ -537,6 +551,7 @@ const SalvageStateSchema = z.preprocess(
     lifecycle: optionalLifecycleField,
     title: optionalShortTitleField,
     waiting_on: optionalWaitingOnField,
+    notify_users: optionalNotifyUsersField,
     blocking_reason: optionalBlockingReasonField,
     last_message: z.string().optional().catch(undefined),
     error: z.string().optional().catch(undefined),

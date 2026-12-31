@@ -1190,15 +1190,40 @@ export class BridgeHandler {
     const pendingByKey = new Map<string, import("../lark/transport.js").LarkMessageEvent[]>();
 
     // Semaphore: cap concurrent handleOne() calls across all threads (dynamically hot-reloadable).
+    // Dual-lane fairness:
+    //   - Priority 0: real human messages in a configured group lobby (interactive fast lane)
+    //   - Priority 1: regular human topic / DM turns
+    //   - Priority 2: background `silent_triage` wakes (lowest priority)
+    // When a lobby-configured bot has generous concurrency (`>= 8`), reserve 2 slots
+    // exclusively for Priority 0 so heavy specialist bursts never starve the group lobby.
     const maxConcurrent = (): number => this.deps.botConfig?.max_concurrent_turns ?? 5;
+    const isSilentTriageEvent = (ev: import("../lark/transport.js").LarkMessageEvent): boolean =>
+      ev.larkway_silent_triage === true && !ev.message_id.startsWith("om_");
+    const hasConfiguredLobby = (): boolean =>
+      (this.deps.botConfig?.group_lobby?.chats?.length ?? 0) > 0;
+    const reservedLobbyFastLaneSlots = (limit: number): number =>
+      hasConfiguredLobby() && limit >= 8 ? 2 : 0;
+    const effectiveLimitForPriority = (priority: number, limit: number): number =>
+      priority === 0 ? limit : Math.max(1, limit - reservedLobbyFastLaneSlots(limit));
     console.log(`[bridge.handler] bot ${this.deps.botConfig?.id ?? "default"}: max_concurrent_turns=${maxConcurrent()}`);
     let running = 0;
-    const waiters: Array<() => void> = [];
+    const waiters: Array<{ wake: () => void; priority: number }> = [];
     this.drainConcurrencyWaiters = (): void => {
-      while (running < maxConcurrent() && waiters.length > 0) {
+      const limit = maxConcurrent();
+      while (waiters.length > 0) {
+        // Pick the highest-priority (lowest numeric value) waiter eligible under current running count.
+        let bestIdx = -1;
+        for (let i = 0; i < waiters.length; i++) {
+          const w = waiters[i]!;
+          if (running >= effectiveLimitForPriority(w.priority, limit)) continue;
+          if (bestIdx === -1 || w.priority < waiters[bestIdx]!.priority) {
+            bestIdx = i;
+          }
+        }
+        if (bestIdx === -1) break;
         running++;
-        const next = waiters.shift()!;
-        next();
+        const [next] = waiters.splice(bestIdx, 1);
+        next!.wake();
       }
     };
 
@@ -1208,15 +1233,21 @@ export class BridgeHandler {
       isDeferredLobbyQueue: boolean;
     }): Promise<number | undefined> => {
       const limit = maxConcurrent();
-      if (running < limit) {
+      const priority = isSilentTriageEvent(meta.event)
+        ? 2
+        : isGroupLobbySessionKey(meta.key)
+          ? 0
+          : 1;
+      const effLimit = effectiveLimitForPriority(priority, limit);
+      if (running < effLimit) {
         running++;
         return Promise.resolve(undefined);
       }
       const queuedAt = Date.now();
       const position = waiters.length + 1;
       console.log(
-        `[bridge.handler] concurrency limit reached (${running}/${limit}, queued=${position}): ` +
-          `queuing message=${meta.event.message_id} thread=${meta.key}`,
+        `[bridge.handler] concurrency limit reached (${running}/${effLimit}, queued=${position}): ` +
+          `queuing message=${meta.event.message_id} thread=${meta.key} (priority=${priority}, totalLimit=${limit})`,
       );
       if (!meta.isDeferredLobbyQueue) {
         void this.deps.client.addProcessingReaction?.(meta.event.message_id).catch((err: unknown) =>
@@ -1248,14 +1279,14 @@ export class BridgeHandler {
             status: "received",
             receivedAt: new Date(this.perfEnqueueAt.get(meta.event) ?? queuedAt).toISOString(),
             statusPath: ["已收到", "并发排队中"],
-            reason: `当前并发任务已满（${running}/${limit}），正在排队等待空槽位（前方第 ${position} 位）。`,
+            reason: `当前并发任务已满（${running}/${effLimit}），正在排队等待空槽位（前方第 ${position} 位）。`,
           })
           .catch((err: unknown) => {
             console.warn("[bridge.handler] recordRuntimeEvent (concurrency queue) failed (continuing):", err);
           });
       }
       return new Promise<number | undefined>((resolve) => {
-        waiters.push(() => resolve(Date.now() - queuedAt));
+        waiters.push({ wake: () => resolve(Date.now() - queuedAt), priority });
       });
     };
     const release = (): void => {
@@ -1277,7 +1308,19 @@ export class BridgeHandler {
         pendingList = [];
         pendingByKey.set(key, pendingList);
       }
-      pendingList.push(event);
+      // Human-first intra-session ordering: a real human message waiting on a
+      // lobby key jumps ahead of queued background `silent_triage` wakes so
+      // periodic patrols never head-of-line block live teammates.
+      if (!isSilentTriageEvent(event)) {
+        const firstSilentIdx = pendingList.findIndex(isSilentTriageEvent);
+        if (firstSilentIdx >= 0) {
+          pendingList.splice(firstSilentIdx, 0, event);
+        } else {
+          pendingList.push(event);
+        }
+      } else {
+        pendingList.push(event);
+      }
       const prevPrimary = threadQueues.get(key) ?? Promise.resolve();
       const prevExtra = extraQueueKey ? threadQueues.get(extraQueueKey) : undefined;
       const prev = prevExtra ? Promise.all([prevPrimary, prevExtra]).then(() => undefined) : prevPrimary;
@@ -3511,17 +3554,29 @@ export class BridgeHandler {
           const slug = threadId.replace(/^om_/, "").slice(0, 16);
           const botSegment = this.deps.botConfig?.id ? `${this.deps.botConfig.id}/` : "";
           const branchName = `larkway/${botSegment}${slug}`;
-          await execGit(conventions.repoCachePath!, [
-            "worktree",
-            "add",
-            worktreePath,
-            "-b",
-            branchName,
-            `origin/${conventions.defaultBranch}`,
-          ]);
-          console.log(
-            `[bridge.handler] created worktree ${worktreePath} on branch ${branchName}`
-          );
+          try {
+            await execGit(conventions.repoCachePath!, [
+              "worktree",
+              "add",
+              worktreePath,
+              "-b",
+              branchName,
+              `origin/${conventions.defaultBranch}`,
+            ]);
+            console.log(
+              `[bridge.handler] created worktree ${worktreePath} on branch ${branchName}`,
+            );
+          } catch (err) {
+            if (!/already exists/i.test(String(err))) throw err;
+            // Branch survived an earlier worktree cleanup or external prune:
+            // prune stale admin entries and reattach the existing branch so
+            // prior commits are preserved instead of failing with exit 255.
+            await execGit(conventions.repoCachePath!, ["worktree", "prune"]).catch(() => undefined);
+            await execGit(conventions.repoCachePath!, ["worktree", "add", worktreePath, branchName]);
+            console.log(
+              `[bridge.handler] reattached worktree ${worktreePath} on existing branch ${branchName}`,
+            );
+          }
         } else {
           // Repo-less agent 或 read_only bot:普通 scratch 目录(无 git branch)。
           // Agent 写 .larkway/state.json 到这里来更新卡片。
@@ -5687,11 +5742,16 @@ export class BridgeHandler {
             nextLifecycle === "suspended"
               ? currentExisting?.lastEscalatedFingerprint
               : undefined;
+          let nextEscalatedAtMs =
+            nextLifecycle === "suspended"
+              ? currentExisting?.lastEscalatedAtMs
+              : undefined;
           // Track B (proactive Mission Pod group): when a specialist topic
           // settles into `suspended`, emit ONE standardized main-chat reminder
-          // post with real `@` mention (when `waiting_on` is a permitted `ou_`)
-          // and a direct clickable `omt_*` topic deep link, deduplicated by
-          // blocker fingerprint.
+          // post with real `@` mention (from `notify_users` and/or permitted `ou_`
+          // `waiting_on`) and a direct clickable `omt_*` topic deep link,
+          // deduplicated by blocker fingerprint and throttled per thread.
+          const SUSPENDED_ESCALATION_MIN_INTERVAL_MS = 5 * 60 * 1000;
           if (
             isGroupTopicTurn &&
             isLobbyConfiguredChat &&
@@ -5715,26 +5775,45 @@ export class BridgeHandler {
                 .slice(0, 140) ||
               "需要人工确认后继续推进";
             const fingerprint = `${nextWaitingOn ?? ""}|${rawReason}|${displayTitle}`;
-            if (fingerprint !== currentExisting?.lastEscalatedFingerprint) {
+            const nowMs = Date.now();
+            const withinThrottleWindow =
+              typeof currentExisting?.lastEscalatedAtMs === "number" &&
+              nowMs - currentExisting.lastEscalatedAtMs < SUSPENDED_ESCALATION_MIN_INTERVAL_MS;
+            if (
+              fingerprint !== currentExisting?.lastEscalatedFingerprint &&
+              !withinThrottleWindow
+            ) {
               const isValidOpenId =
                 typeof nextWaitingOn === "string" &&
                 /^ou_[A-Za-z0-9_-]{8,}$/.test(nextWaitingOn.trim());
-              const mentionAllowed =
-                isValidOpenId &&
-                evaluateResponseSurfaceMentionPolicy(
-                  prototypeConfig ?? DEFAULT_RESPONSE_SURFACE_PROTOTYPE,
-                  nextWaitingOn!.trim(),
-                ).allowed;
-              const postMentions = mentionAllowed
-                ? [{ userId: nextWaitingOn!.trim() }]
-                : [];
-              const rolePrefix =
+              const candidateOpenIds = new Set<string>();
+              for (const uid of reportedState?.notify_users ?? []) {
+                if (/^ou_[A-Za-z0-9_-]{8,}$/.test(uid.trim())) {
+                  candidateOpenIds.add(uid.trim());
+                }
+              }
+              if (isValidOpenId) {
+                candidateOpenIds.add(nextWaitingOn!.trim());
+              }
+              const postMentions = Array.from(candidateOpenIds)
+                .filter(
+                  (uid) =>
+                    evaluateResponseSurfaceMentionPolicy(
+                      prototypeConfig ?? DEFAULT_RESPONSE_SURFACE_PROTOTYPE,
+                      uid,
+                    ).allowed,
+                )
+                .map((userId) => ({ userId }));
+              const waitingLabel =
                 !isValidOpenId && nextWaitingOn?.trim()
-                  ? `@${nextWaitingOn.trim()} `
+                  ? nextWaitingOn.trim().replace(/^@+/, "")
                   : "";
+              const roleLine = waitingLabel
+                ? `待确认方：${sanitizeOperatorMarkdown(waitingLabel)}\n`
+                : "";
               const reminderText =
                 `⏸ 专项话题等待确认：${displayTitle}\n` +
-                `${rolePrefix}${sanitizeOperatorMarkdown(rawReason)}`;
+                `${roleLine}${sanitizeOperatorMarkdown(rawReason)}`;
               const reminderLinks = resolvedTopicLink
                 ? [{ text: "👉 点击直达专项话题拍板", href: resolvedTopicLink }]
                 : [];
@@ -5753,6 +5832,7 @@ export class BridgeHandler {
                   },
                 );
                 nextEscalatedFingerprint = fingerprint;
+                nextEscalatedAtMs = nowMs;
                 await recordEvent({
                   status: "running",
                   appendPath: "主动群阻塞提醒",
@@ -5774,6 +5854,9 @@ export class BridgeHandler {
             ...(nextProgressSummary !== undefined ? { progressSummary: nextProgressSummary } : {}),
             ...(nextEscalatedFingerprint !== undefined
               ? { lastEscalatedFingerprint: nextEscalatedFingerprint }
+              : {}),
+            ...(nextEscalatedAtMs !== undefined
+              ? { lastEscalatedAtMs: nextEscalatedAtMs }
               : {}),
           };
 

@@ -188,6 +188,9 @@ export class ChannelCotClient implements OutboundCotClient {
   }
 
   async resolveThreadId(messageId: string): Promise<string | undefined> {
+    // Already a Feishu topic id (`omt_*`): calling GET /im/v1/messages/{omt_*}
+    // returns HTTP 400 because that endpoint only accepts `om_*` message IDs.
+    if (messageId.startsWith("omt_")) return messageId;
     try {
       // GET /im/v1/messages/{id} → data.items[].thread_id. A topic-group
       // message carries an omt_* thread id here even when the inbound event

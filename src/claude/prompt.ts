@@ -231,10 +231,10 @@ function renderStateContract(input: RenderPromptInput, full: boolean): string[] 
     "主卡展示当前进展与结论。进展写card_progress:{message_id:主卡触发message_id,text:摘要}(仅实质变化时更新;普通过程不展示)。",
     "需要单独回复运行中追加输入时，可用lark-cli以bot身份回复该message_id；重要补充或真实@人也发普通消息(带 --reply-in-thread 与稳定 --idempotency-key，at标签，仅回复当前话题自身 thread_id/message_id 禁跨楼回群主区其他om_以免劈空话题，勿重复写进主卡；不确定先核对勿盲发)。",
     `纯文字回答不用写 state.json。需要结构化卡片时可写 ${target}。`,
-    "state.json: {status:\"ready\"|\"in_progress\"|\"failed\", lifecycle?:\"processing\"|\"suspended\"|\"active\"|\"closed\", title?, waiting_on?, blocking_reason?, last_message?:正文, error?:错误, updated_at?:ISO时间};原子替换,勿沿用旧时间。需人拍板/补充设 lifecycle:\"suspended\"(可配choices按钮);status指任务结果,单次工具错误不等于任务失败。",
+    "state.json: {status:\"ready\"|\"in_progress\"|\"failed\", lifecycle?:\"processing\"|\"suspended\"|\"active\"|\"closed\", title?, waiting_on?, notify_users?, blocking_reason?, last_message?, error?, updated_at?};原子替换勿沿旧时间。需拍板设 lifecycle:\"suspended\"(配choices);单次工具错误不等于任务失败。",
     "可选字段: choices:[{label,value}](最多5个,value逐字回传),choice_prompt,questions:[{id,prompt,options}](多题表单);deliverable_doc_title?:云文档(>=24k或显式转,deliverable_doc:false禁用);content_blocks:[{type:\"markdown\",content}|{type:\"image\",img_key,alt?}](最多12块/4图,覆盖正文)。",
     (input.peers?.length ?? 0) > 0
-      ? "可选交互: response_surface:{post:{mentions:[{user_id}]}} 仅视觉@;handoffs:[{to,text}](最多3条,to为peer名,text自包含)由bridge发真实post并直递本地peer。"
+      ? "可选交互: response_surface:{post:{mentions:[{user_id}]}} 仅视觉@(不唤醒Bot);唤醒peer用 handoffs:[{to,text}](最多3条,to为peer名,text自包含)。"
       : "可选交互: response_surface:{post:{mentions:[{user_id}]}} 仅视觉@。",
     ...(input.taskHandleTasklistGuid || input.taskHandleClaimed || input.taskRoot?.claimed ? [
       "兼容任务投影: task_handle:{create?:{summary,due?},guid?,note?,due?,due_reason?,blocked?,done?};仅显式使用既有任务投影时声明。done 表示交付,非本轮结束。",
@@ -431,7 +431,7 @@ export async function renderPrompt(input: RenderPromptInput): Promise<string> {
       : []),
     ...(isSilentTriage
       ? [
-          "silent_triage:    yes (后台静默研判:确认无风险/误报/无需打扰时写suppress_reply:true或仅输出[SILENT]保持0消息,可选patrol_note:\"简短巡检备注\"写入看板;确认真风险/需人工知晓时直接输出精炼结论,bridge会自动发往群主区;如需开专项话题将topic_dispatches[].anchor_message_id设为\"self\")",
+          "silent_triage:    yes (后台静默研判:确认无风险/误报/无需打扰时写suppress_reply:true或仅输出[SILENT]保持0消息,可选patrol_note:\"≤240字简短巡检备注\"写入看板;确认真风险/需人工知晓时直接输出精炼结论,bridge会自动发往群主区;如需开专项话题将topic_dispatches[].anchor_message_id设为\"self\")",
         ]
       : []),
   ];
@@ -484,7 +484,10 @@ export async function renderPrompt(input: RenderPromptInput): Promise<string> {
       `topic_history: lark-cli im +threads-messages-list --thread ${trigger.feishuThreadId}${profile} --as bot --sort asc --page-size 50 --no-reactions`,
     ] : []),
     `chat_history: lark-cli im +chat-messages-list --chat-id ${parsed.chatId}${profile} --as bot --sort desc --page-size 20 --no-reactions`,
-    ...(!isSyntheticSessionKey(parsed.threadId) && trigger.chatType !== "p2p" && parsed.threadId !== parsed.messageId ? [
+    ...(!isSyntheticSessionKey(parsed.threadId) &&
+      trigger.chatType !== "p2p" &&
+      parsed.threadId.startsWith("om_") &&
+      parsed.threadId !== parsed.messageId ? [
       `root_message: lark-cli api GET /open-apis/im/v1/messages/${parsed.threadId}${profile} --as bot`,
     ] : []),
     ...(parsed.feishuDocLinks.length > 0 ? [`document: lark-cli docs +fetch --doc <doc-url>${profile} --as bot`] : []),

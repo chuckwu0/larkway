@@ -10,6 +10,9 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { EventEmitter } from "node:events";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 // ---------------------------------------------------------------------------
 // Spawn mock infrastructure
@@ -317,6 +320,51 @@ describe.skipIf(process.platform === "win32")("removeWorktree", () => {
     expect(call?.args).toContain("remove");
     expect(call?.args).toContain("--force");
     expect(call?.args).toContain("/home/larkway/worktrees/om_abc");
+  });
+
+  it("real linked worktree: resolves owning repo from .git file and passes -C <repoRoot>", async () => {
+    resetSpawn([{ exitCode: 0, stdout: "" }]);
+    const { removeWorktree, resolveRepoRootFromGitFile } = await import("./gc.js");
+    const tmpRoot = await mkdtemp(join(tmpdir(), "larkway-gc-wt-"));
+    try {
+      const repoDir = join(tmpRoot, "repos", "demo_repo");
+      const wtDir = join(tmpRoot, "worktrees", "om_linked");
+      await mkdir(wtDir, { recursive: true });
+      await writeFile(
+        join(wtDir, ".git"),
+        `gitdir: ${join(repoDir, ".git", "worktrees", "om_linked")}\n`,
+        "utf8",
+      );
+      expect(
+        resolveRepoRootFromGitFile(wtDir, `gitdir: ${join(repoDir, ".git", "worktrees", "om_linked")}`),
+      ).toBe(repoDir);
+
+      await removeWorktree(wtDir, false);
+      const call = _spawnCalls[0];
+      expect(call?.cmd).toBe("git");
+      expect(call?.args).toEqual(["-C", repoDir, "worktree", "remove", "--force", wtDir]);
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("non-git scratch worktree dir: removes cleanly via fs.rm without spawning git", async () => {
+    resetSpawn();
+    const { removeWorktree, isReclaimableWorktreePath } = await import("./gc.js");
+    const tmpRoot = await mkdtemp(join(tmpdir(), "larkway-gc-scratch-"));
+    try {
+      const scratchDir = join(tmpRoot, "worktrees", "om_readonly_scratch");
+      await mkdir(join(scratchDir, ".larkway"), { recursive: true });
+      await writeFile(join(scratchDir, ".larkway", "state.json"), "{}", "utf8");
+      expect(isReclaimableWorktreePath(scratchDir)).toBe(true);
+      expect(isReclaimableWorktreePath(join(tmpRoot, "worktrees"))).toBe(false);
+
+      await removeWorktree(scratchDir, false);
+      expect(_spawnCalls).toHaveLength(0);
+      await expect(stat(scratchDir)).rejects.toThrow();
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
   });
 });
 

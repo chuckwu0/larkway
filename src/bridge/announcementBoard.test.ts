@@ -65,6 +65,18 @@ describe("AnnouncementBoardManager & ChannelAnnouncementBoardClient — Bento + 
         ].join("\n"),
       ),
     ).toBe("静默前置分诊 · 高风险 MR 交叉审计");
+
+    // Preserve ASCII clock times (e.g. 09:02) and skip bare date bullets
+    expect(
+      extractGroupCharterExcerpt(
+        [
+          "# 巡检群 — 规则",
+          "- 2026-12-31",
+          "- 09:02 每日例行复盘：汇总线上问题与稳定性",
+          "- 19:00 高峰后自动巡检",
+        ].join("\n"),
+      ),
+    ).toBe("09:02 每日例行复盘 · 19:00 高峰后自动巡检");
   });
 
   it("touches zero group announcements for non-proactive ordinary groups and emits zero spotlights in calm healthy state", async () => {

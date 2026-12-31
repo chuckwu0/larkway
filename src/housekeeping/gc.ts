@@ -16,7 +16,7 @@
 import { spawn } from "node:child_process";
 import { pidsMatching } from "../platform/processes.js";
 import { readFile, readdir, rm, stat } from "node:fs/promises";
-import { join as pathJoin } from "node:path";
+import { dirname, join as pathJoin, resolve as pathResolve } from "node:path";
 import {
   resolveAgentSessionPath,
   resolveAgentWorkspaceSessionsDir,
@@ -496,7 +496,40 @@ export async function killPid(
 }
 
 /**
- * Remove a git worktree directory.
+ * Resolve the owning git repository root from a linked worktree's `.git` file
+ * (`gitdir: /path/to/repo/.git/worktrees/<name>`). Returns `undefined` when the
+ * path is not a linked git worktree. Purely read-only — unit-testable.
+ */
+export function resolveRepoRootFromGitFile(
+  worktreePath: string,
+  gitFileContent: string,
+): string | undefined {
+  const m = /^gitdir:\s*(.+)$/im.exec(gitFileContent.trim());
+  if (!m) return undefined;
+  const rawGitDir = m[1]!.trim();
+  if (!rawGitDir) return undefined;
+  const absGitDir = pathResolve(worktreePath, rawGitDir);
+  const worktreesMatch = /^(.+)[/\\]\.git[/\\]worktrees[/\\][^/\\]+[/\\]?$/.exec(absGitDir);
+  if (worktreesMatch) return worktreesMatch[1];
+  const bareWorktreesMatch = /^(.+)[/\\]worktrees[/\\][^/\\]+[/\\]?$/.exec(absGitDir);
+  if (bareWorktreesMatch) return bareWorktreesMatch[1];
+  return dirname(dirname(absGitDir));
+}
+
+/**
+ * Safety predicate for reclaiming a non-git scratch dir under `.../worktrees/<tid>`
+ * (created for read-only or repo-less legacy bots). Prevents ever rm-rf'ing a
+ * parent directory or arbitrary path.
+ */
+export function isReclaimableWorktreePath(p: string): boolean {
+  const m = /[/\\]worktrees[/\\]([^/\\]+)[/\\]?$/.exec(p);
+  if (m === null) return false;
+  const seg = m[1];
+  return seg !== undefined && seg.length > 0 && seg !== "." && seg !== ".." && !seg.startsWith("_");
+}
+
+/**
+ * Remove a git worktree directory (or legacy scratch dir under `worktrees/<tid>`).
  * In dry-run mode, logs but does nothing.
  */
 export async function removeWorktree(
@@ -510,17 +543,52 @@ export async function removeWorktree(
     return;
   }
 
-  console.log(`[gc] git worktree remove --force ${worktreePath}`);
-  const { exitCode, stderr } = await spawnCollect("git", [
-    "worktree",
-    "remove",
-    "--force",
-    worktreePath,
-  ]);
+  let existsOnDisk = false;
+  let gitEntryKind: "file" | "dir" | "none" = "none";
+  let repoRoot: string | undefined;
+  try {
+    const wtStat = await stat(worktreePath);
+    if (wtStat.isDirectory()) {
+      existsOnDisk = true;
+      try {
+        const gitStat = await stat(pathJoin(worktreePath, ".git"));
+        if (gitStat.isFile()) {
+          gitEntryKind = "file";
+          const content = await readFile(pathJoin(worktreePath, ".git"), "utf8");
+          repoRoot = resolveRepoRootFromGitFile(worktreePath, content);
+        } else if (gitStat.isDirectory()) {
+          gitEntryKind = "dir";
+        }
+      } catch {
+        gitEntryKind = "none";
+      }
+    }
+  } catch {
+    existsOnDisk = false;
+  }
+
+  // Legacy read-only / repo-less bots create plain scratch directories (no .git)
+  // under `<botId>/worktrees/<tid>`. `git worktree remove` always fails with
+  // exit 128 on these; reclaim them cleanly with the same path safety guard.
+  if (existsOnDisk && gitEntryKind === "none" && isReclaimableWorktreePath(worktreePath)) {
+    console.log(`[gc] rm -rf non-git worktree scratch dir ${worktreePath}`);
+    await rm(worktreePath, { recursive: true, force: true });
+    return;
+  }
+
+  const gitArgs = repoRoot
+    ? ["-C", repoRoot, "worktree", "remove", "--force", worktreePath]
+    : ["worktree", "remove", "--force", worktreePath];
+  console.log(`[gc] git ${gitArgs.join(" ")}`);
+  const { exitCode, stderr } = await spawnCollect("git", gitArgs);
   if (exitCode !== 0) {
     console.error(
       `[gc] git worktree remove failed (exit ${exitCode}): ${stderr.trim()}`,
     );
+    if (repoRoot) {
+      // Best-effort prune so stale worktree metadata does not linger.
+      await spawnCollect("git", ["-C", repoRoot, "worktree", "prune"]).catch(() => undefined);
+    }
   }
 }
 

@@ -1656,4 +1656,137 @@ describe("BridgeHandler — Dual-Track Group Governance (Non-proactive vs Proact
     await runPromise;
     await handler.whenAllTurnsSettled();
   });
+
+  it("formats non-open_id waiting_on cleanly without fake @, attaches notify_users real mentions, and throttles rapid re-escalations within 5 minutes", async () => {
+    const runnerKey = `test-escalate-clean-${Date.now()}`;
+    const workspacePath = join(rootDir, "ws-esc");
+    const sessionsDir = join(workspacePath, "sessions");
+    const reposDir = join(workspacePath, "repos");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+
+    let turnNo = 0;
+    registerRunner(runnerKey, () => ({
+      run: () => {
+        turnNo += 1;
+        const currentTurn = turnNo;
+        const events = (async function* (): AsyncGenerator<AgentStreamEvent> {
+          yield { type: "system_init", sessionId: "sess_esc", raw: {} };
+          const stateDir = join(sessionsDir, "om_esc_topic", ".larkway");
+          await mkdir(stateDir, { recursive: true });
+          await writeFile(
+            join(stateDir, "state.json"),
+            JSON.stringify({
+              status: "ready",
+              lifecycle: "suspended",
+              title: "灰度验证与发布确认",
+              waiting_on: "灰度业务验证负责人",
+              notify_users: ["ou_real_owner_01"],
+              blocking_reason:
+                currentTurn === 1
+                  ? "请确认灰度验证是否通过，以便推进全量。"
+                  : "再次确认：请核验灰度业务指标后拍板全量。",
+              last_message: "等待确认。",
+              updated_at: new Date(Date.now() + currentTurn * 1000).toISOString(),
+            }),
+            "utf8",
+          );
+          yield { type: "answer_snapshot", text: "等待确认。", raw: {} };
+          yield { type: "result", stopReason: "SUCCESS", raw: {} };
+        })();
+        return {
+          events,
+          done: Promise.resolve({ exitCode: 0, interrupted: false, sessionId: "sess_esc" }),
+          kill: () => {},
+        };
+      },
+    }));
+
+    const mainChatPosts: string[] = [];
+    const postClient: OutboundPostClient = {
+      createPost: async (_chatId, content) => {
+        mainChatPosts.push(content);
+        return { messageId: `om_esc_post_${mainChatPosts.length}` };
+      },
+      createPostReply: async () => ({ messageId: "om_esc_reply" }),
+      updatePost: async (id) => ({ messageId: id }),
+    };
+
+    const { cardRenderer, finalizedCards } = makeTrackingCardRenderer();
+    const store = await SessionStore.load(join(rootDir, "sessions-esc.json"));
+    const { client, queue } = makeQueueClient([
+      {
+        message_id: "om_esc_topic",
+        thread_id: "omt_esc_1",
+        root_id: "om_esc_topic",
+        chat_id: "oc_esc_pod",
+        chat_type: "group",
+        sender_id: "ou_real_owner_01",
+        content: JSON.stringify({ text: "检查灰度发布" }),
+        create_time: String(Date.now()),
+      },
+    ]);
+
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      postClient,
+      sessionStore: store,
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: join(rootDir, "wt-esc"),
+        agentWorkspacePath: workspacePath,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3100,
+        readOnly: false,
+      },
+      botConfig: {
+        id: "bot-esc",
+        name: "EscBot",
+        backend: "claude",
+        runnerKey,
+        runtime: "agent_workspace",
+        group_lobby: { chats: ["oc_esc_pod"], ambient: true },
+        response_surface_prototype: {
+          enabled: true,
+          allow_agent_mentions: true,
+          denied_mention_open_ids: [],
+        },
+      } as never,
+    });
+
+    const runPromise = handler.run();
+    for (let i = 0; i < 100 && finalizedCards.length < 1; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    // Second suspended turn seconds later with slightly different wording must be throttled!
+    queue.push({
+      message_id: "om_esc_reply_2",
+      thread_id: "omt_esc_1",
+      root_id: "om_esc_topic",
+      chat_id: "oc_esc_pod",
+      chat_type: "group",
+      sender_id: "ou_real_owner_01",
+      content: JSON.stringify({ text: "补充看下" }),
+      create_time: String(Date.now() + 2000),
+    });
+    for (let i = 0; i < 100 && finalizedCards.length < 2; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    queue.close();
+    await runPromise;
+    await handler.whenAllTurnsSettled();
+
+    // Only ONE main-chat escalation post emitted (second suppressed by 5-min throttle)
+    expect(mainChatPosts).toHaveLength(1);
+    const postJson = mainChatPosts[0]!;
+    expect(postJson).toContain("待确认方：灰度业务验证负责人");
+    expect(postJson).not.toContain("@灰度业务验证负责人");
+    expect(postJson).toContain("ou_real_owner_01");
+    expect(store.get("om_esc_topic", "bot-esc")?.lastEscalatedAtMs).toBeTypeOf("number");
+  });
 });

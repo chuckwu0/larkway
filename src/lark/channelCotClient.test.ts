@@ -170,6 +170,21 @@ describe("ChannelCotClient.resolveThreadId", () => {
     const client = new ChannelCotClient({ resolveChannel: () => channel });
     await expect(client.resolveThreadId("om_1")).resolves.toBeUndefined();
   });
+
+  it("short-circuits omt_* thread IDs without making an HTTP GET /messages/{omt_*} call", async () => {
+    let calls = 0;
+    const channel: OutboundCotLarkChannel = {
+      rawClient: {
+        async request<T>() {
+          calls += 1;
+          return { code: 0 } as T;
+        },
+      },
+    };
+    const client = new ChannelCotClient({ resolveChannel: () => channel });
+    await expect(client.resolveThreadId("omt_already_a_thread")).resolves.toBe("omt_already_a_thread");
+    expect(calls).toBe(0);
+  });
 });
 
 describe("ChannelCotClient timeout (hang guard)", () => {

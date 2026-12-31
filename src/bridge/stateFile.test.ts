@@ -1091,7 +1091,7 @@ describe("StateFileSchema — questions, question_form, and patrol_note (soft-fa
           choices: [{ label: "继续", value: "go" }],
           questions: [{ id: "bad", prompt: "只有一个选项", options: [{ label: "唯一" }] }],
           question_form: { questions: [] },
-          patrol_note: "超".repeat(250),
+          patrol_note: 12345,
         }),
         "utf8",
       );
@@ -1109,5 +1109,20 @@ describe("StateFileSchema — questions, question_form, and patrol_note (soft-fa
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("auto-truncates overlong patrol_note (>240 chars) and parses valid notify_users", () => {
+    const parsed = StateFileSchema.safeParse({
+      status: "ready",
+      lifecycle: "suspended",
+      waiting_on: "灰度验证负责人",
+      notify_users: ["ou_validuser01", "not_an_open_id", "ou_validuser01", "ou_validuser02"],
+      patrol_note: "长".repeat(260),
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.patrol_note?.length).toBe(240);
+    expect(parsed.data.patrol_note?.endsWith("…")).toBe(true);
+    expect(parsed.data.notify_users).toEqual(["ou_validuser01", "ou_validuser02"]);
   });
 });

@@ -142,6 +142,8 @@ export interface SessionRecord {
   progressSummary?: string;
   /** Dedup fingerprint for proactive-group main-chat `suspended` reminder posts. */
   lastEscalatedFingerprint?: string;
+  /** Epoch ms of the latest proactive-group main-chat `suspended` reminder post (rate-limit guard). */
+  lastEscalatedAtMs?: number;
   /**
    * BL-38 (poison-session self-heal): count of CONSECUTIVE turns on this thread
    * that ended by the idle watchdog (a confirmed hang). Incremented on each
@@ -236,6 +238,7 @@ interface StoredRecord {
   blockingReason?: string;
   progressSummary?: string;
   lastEscalatedFingerprint?: string;
+  lastEscalatedAtMs?: number;
   consecutiveStuckCount?: number;
   turnCount?: number;
   harvestedAt?: number;
@@ -539,6 +542,9 @@ export class SessionStore {
       ...(record.lastEscalatedFingerprint !== undefined
         ? { lastEscalatedFingerprint: record.lastEscalatedFingerprint }
         : {}),
+      ...(record.lastEscalatedAtMs !== undefined
+        ? { lastEscalatedAtMs: record.lastEscalatedAtMs }
+        : {}),
       // BL-38: only persist when > 0 — a 0/undefined counter is a clean thread,
       // so passing consecutiveStuckCount: 0 naturally clears the field on reset.
       ...(record.consecutiveStuckCount ? { consecutiveStuckCount: record.consecutiveStuckCount } : {}),
@@ -766,6 +772,8 @@ function isStoredRecord(value: unknown): value is StoredRecord {
     (v["progressSummary"] === undefined || typeof v["progressSummary"] === "string") &&
     (v["lastEscalatedFingerprint"] === undefined ||
       typeof v["lastEscalatedFingerprint"] === "string") &&
+    (v["lastEscalatedAtMs"] === undefined ||
+      typeof v["lastEscalatedAtMs"] === "number") &&
     (v["turnCount"] === undefined || typeof v["turnCount"] === "number") &&
     (v["harvestedAt"] === undefined || typeof v["harvestedAt"] === "number") &&
     (v["approxChars"] === undefined || typeof v["approxChars"] === "number") &&

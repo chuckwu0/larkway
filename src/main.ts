@@ -1569,7 +1569,14 @@ async function runV2Mode({
         let mirrorId: string;
         try {
           const header = `⏰ ${note ?? "定时唤醒"} · ${source === "cron" ? "周期" : "一次性"}闹钟`;
-          const mirrorBody = displayText ? `${header}\n${displayText}` : `${header}\n${prompt}`;
+          const conciseFallback = prompt.replace(/\s+/g, " ").trim();
+          const mirrorBody = displayText
+            ? `${header}\n${displayText}`
+            : note
+              ? header
+              : conciseFallback
+                ? `${header}\n${conciseFallback.length > 120 ? `${conciseFallback.slice(0, 117)}…` : conciseFallback}`
+                : header;
           const sent = await client.outboundPostClient().createPost(
             chatId,
             buildPostContent({ text: mirrorBody }),

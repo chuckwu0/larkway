@@ -400,6 +400,39 @@ interface PendingSteer {
   receiptTimer?: ReturnType<typeof setTimeout>;
 }
 
+// Shared process-exit cleanup registry so concurrent Antigravity sessions
+// (e.g. max_concurrent_turns >= 11) never trigger Node's MaxListenersExceededWarning.
+const processExitCleanups = new Set<() => void>();
+let processExitListenerAttached = false;
+
+function runProcessExitCleanups(): void {
+  processExitListenerAttached = false;
+  for (const fn of Array.from(processExitCleanups)) {
+    try {
+      fn();
+    } catch {
+      /* best-effort */
+    }
+  }
+  processExitCleanups.clear();
+}
+
+function registerProcessExitCleanup(fn: () => void): void {
+  processExitCleanups.add(fn);
+  if (!processExitListenerAttached) {
+    processExitListenerAttached = true;
+    process.once("exit", runProcessExitCleanups);
+  }
+}
+
+function unregisterProcessExitCleanup(fn: () => void): void {
+  processExitCleanups.delete(fn);
+  if (processExitCleanups.size === 0 && processExitListenerAttached) {
+    processExitListenerAttached = false;
+    process.off("exit", runProcessExitCleanups);
+  }
+}
+
 export class AntigravitySupplementSession {
   readonly token: string;
   readonly hooksPath?: string;
@@ -474,7 +507,7 @@ export class AntigravitySupplementSession {
     }
 
     if (this.managedHooksAcquired || this.endpointFilePath) {
-      process.once("exit", this.onProcessExit);
+      registerProcessExitCleanup(this.onProcessExit);
     }
   }
 
@@ -779,7 +812,7 @@ export class AntigravitySupplementSession {
       }
       this.server = undefined;
     }
-    process.off("exit", this.onProcessExit);
+    unregisterProcessExitCleanup(this.onProcessExit);
     this.cleanupFilesSync();
   }
 
