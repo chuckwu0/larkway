@@ -393,4 +393,33 @@ describe("stat-cached native settings fast path", () => {
     f.pools[0]!.finish();
     await t2.done;
   });
+
+  it("distinguishes startup/settings verification timeouts from broken configuration and recovers on retry", async () => {
+    const f = fixture();
+    // Seed a live generation first so subsequent timeouts happen against an existing generation.
+    const seed = f.runner.run({ prompt: "seed" });
+    await tick();
+    f.pools[0]!.finish();
+    await seed.done;
+
+    f.pools[0]!.runtimeSettings.mockRejectedValueOnce(new Error("Codex runtime startup timed out"));
+    await expect(f.runner.run({ prompt: "slow cold start" }).done).rejects.toThrow(
+      "Codex runtime startup timed out; new turn was not started. Existing turns continue.",
+    );
+    expect(f.runner.status.state).toBe("error");
+    expect(f.runner.status.error).toContain("startup timed out");
+
+    f.pools[0]!.runtimeSettings.mockRejectedValueOnce(new Error("Codex runtime settings timed out"));
+    await expect(f.runner.run({ prompt: "slow config read" }).done).rejects.toThrow(
+      "Runtime configuration verification timed out; new turn was not started. Existing turns continue.",
+    );
+
+    // Retry succeeds and clears the error state.
+    const recovered = f.runner.run({ prompt: "retry" });
+    await tick();
+    expect(f.runner.status.state).toBe("ready");
+    expect(f.pools[0]!.calls).toHaveLength(2);
+    f.pools[0]!.finish();
+    await recovered.done;
+  });
 });

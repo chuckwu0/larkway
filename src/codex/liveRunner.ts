@@ -201,7 +201,15 @@ export class LiveCodexRunner implements AgentRunner {
     } catch (error) {
       if (candidate) { candidate.retiring = true; void candidate.pool.shutdown(0).finally(() => this.#generations.delete(candidate!)).catch(() => {}); }
       // Do not expose parse errors or raw native settings/credential responses.
-      this.#error = "Runtime configuration could not be verified; new turn was not started. Existing turns continue.";
+      // Only preserve our own sanitized timeout messages so slow cold-starts are
+      // distinguishable from broken config or credentials.
+      const timeoutMessage =
+        error instanceof Error && /^Codex runtime startup timed out$/i.test(error.message)
+          ? "Codex runtime startup timed out; new turn was not started. Existing turns continue."
+          : error instanceof Error && /^Codex runtime settings timed out$/i.test(error.message)
+            ? "Runtime configuration verification timed out; new turn was not started. Existing turns continue."
+            : "Runtime configuration could not be verified; new turn was not started. Existing turns continue.";
+      this.#error = timeoutMessage;
       throw new Error(this.#error, { cause: error });
     } finally {
       if (candidate) candidate.reservations--;

@@ -284,6 +284,14 @@ function isVersionUnsupportedError(text: string): boolean {
   );
 }
 
+function isRuntimeStartupTimeoutError(text: string): boolean {
+  return (
+    /codex runtime startup timed out/i.test(text) ||
+    /codex runtime settings timed out/i.test(text) ||
+    /runtime configuration verification timed out/i.test(text)
+  );
+}
+
 function isRuntimeOfflineError(text: string): boolean {
   return (
     /\bruntime[_ -]?offline\b/i.test(text) ||
@@ -302,6 +310,7 @@ function isRuntimeOfflineError(text: string): boolean {
 function isMissingConfigError(text: string): boolean {
   return (
     /\bmissing[_ -]?config(?:uration)?\b/i.test(text) ||
+    /runtime configuration could not be verified/i.test(text) ||
     /set an explicit .* model and reasoning effort/i.test(text) ||
     /bot configuration not found/i.test(text) ||
     /model\/effort configuration is invalid/i.test(text) ||
@@ -648,6 +657,16 @@ export function classifyFailure(input: ClassifyFailureInput): ClassifiedFailure 
       retryable: false,
       userSummary: `宿主机上的 Agent CLI 版本${backendLabel}不兼容当前协议参数。`,
       nextStep: "请联系运维升级宿主机上的对应 CLI 到受支持版本后重试。",
+      rawError: sanitizedRaw,
+    });
+  }
+
+  if (raw && isRuntimeStartupTimeoutError(raw)) {
+    return makeResult("runtime_offline", {
+      retryable: true,
+      retryAfterMs: 3_000,
+      userSummary: `本地 Agent 运行时${backendLabel}冷启动或就绪检查超时（可能受宿主机短时高负载影响），本轮未启动。`,
+      nextStep: "属于临时启动慢超时，请稍候片刻重试；若反复出现，请联系运维检查宿主机负载或日志。",
       rawError: sanitizedRaw,
     });
   }

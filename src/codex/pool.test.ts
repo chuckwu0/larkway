@@ -1174,6 +1174,116 @@ describe("CodexProcessPool — idle reap", () => {
       vi.useRealTimers();
     }
   });
+
+  it("resets idle clock when prewarm/runtimeSettings cold-starts a child after a long idle period", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    try {
+      const pool = new CodexProcessPool({
+        idleMs: 10_000,
+        readyTimeoutMs: 5_000,
+        diagnosticTimeoutMs: 2_000,
+      });
+
+      // Turn 1 completes, then the child is reaped and the pool sits idle far longer than idleMs.
+      const h1 = pool.run({ prompt: "hi" });
+      await flush();
+      const first = spawnedChildren[0]!;
+      first.stdout.write(initResponse(1) + "\n");
+      await flush();
+      first.stdout.write(threadResponse(2, "thread-1") + "\n");
+      await flush();
+      first.stdout.write(turnStartResponse(3, "turn-1") + "\n");
+      first.stdout.write(turnCompleted("thread-1", "turn-1") + "\n");
+      await flush();
+      await h1.done;
+
+      await vi.advanceTimersByTimeAsync(11_000);
+      expect(first.killed).toBe(true);
+
+      // Remain idle for another 30s (3x idleMs) before a new runtimeSettings() cold-starts a child.
+      await vi.advanceTimersByTimeAsync(30_000);
+
+      // Cold start takes longer than readyTimeoutMs, so the first admission times out.
+      const slowSettings = pool.runtimeSettings().catch((e) => e);
+      await flush();
+      const second = spawnedChildren[1]!;
+      const initReq = readOutboundRequests(second).find((r) => r.method === "initialize")!;
+      await vi.advanceTimersByTimeAsync(5_100);
+      const err = await slowSettings;
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toBe("Codex runtime startup timed out");
+
+      // The slow child finally finishes initialize 1s later.
+      await vi.advanceTimersByTimeAsync(1_000);
+      second.stdout.write(initResponse(initReq.id!) + "\n");
+      await flush();
+
+      // Advance past the first idle-reaper tick (2.5s): must NOT reap the freshly warmed child
+      // using the stale #idleSince from Turn 1 (~40s ago).
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(second.killed).toBe(false);
+
+      // A subsequent retry immediately reuses the warmed second child without respawning.
+      const retrySettings = pool.runtimeSettings();
+      await flush();
+      const cfgReq = readOutboundRequests(second).find((r) => r.method === "config/read")!;
+      second.stdout.write(
+        JSON.stringify({ id: cfgReq.id, result: { config: { model: "gpt-5.4", model_reasoning_effort: "high" } } }) + "\n",
+      );
+      await flush();
+      const acctReq = readOutboundRequests(second).find((r) => r.method === "account/read")!;
+      second.stdout.write(
+        JSON.stringify({ id: acctReq.id, result: { account: { type: "chatgpt", email: "a@example.test" } } }) + "\n",
+      );
+      await flush();
+      await expect(retrySettings).resolves.toMatchObject({ model: "gpt-5.4", effort: "high", account: "a@example.test" });
+      expect(spawnedChildren).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("allows slow cold-start initialize within readyTimeoutMs (> diagnosticTimeoutMs) without timing out", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    try {
+      const pool = new CodexProcessPool({
+        idleMs: 60_000,
+        readyTimeoutMs: 45_000,
+        diagnosticTimeoutMs: 15_000,
+      });
+
+      const settingsPromise = pool.runtimeSettings();
+      await flush();
+      const child = spawnedChildren[0]!;
+      const initReq = readOutboundRequests(child).find((r) => r.method === "initialize")!;
+
+      // Simulate heavy host load: initialize takes 25s (> 15s diagnostic RPC timeout, < 45s ready timeout).
+      await vi.advanceTimersByTimeAsync(25_000);
+      expect(child.killed).toBe(false);
+      expect(pool.hasLiveWork).toBe(true);
+
+      child.stdout.write(initResponse(initReq.id!) + "\n");
+      await flush();
+      const cfgReq = readOutboundRequests(child).find((r) => r.method === "config/read")!;
+      child.stdout.write(
+        JSON.stringify({ id: cfgReq.id, result: { config: { model: "gpt-5.4", model_reasoning_effort: "high" } } }) + "\n",
+      );
+      await flush();
+      const acctReq = readOutboundRequests(child).find((r) => r.method === "account/read")!;
+      child.stdout.write(
+        JSON.stringify({ id: acctReq.id, result: { account: { type: "chatgpt", email: "u@example.test" } } }) + "\n",
+      );
+      await flush();
+
+      await expect(settingsPromise).resolves.toMatchObject({
+        model: "gpt-5.4",
+        effort: "high",
+        account: "u@example.test",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------

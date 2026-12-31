@@ -119,6 +119,39 @@ describe("classifyFailure — platform / process tier", () => {
       category: "platform",
       retryable: false,
     });
+
+    expect(
+      classifyFailure({
+        error: "Codex runtime startup timed out; new turn was not started. Existing turns continue.",
+        backend: "codex",
+      }),
+    ).toMatchObject({
+      code: "runtime_offline",
+      category: "platform",
+      retryable: true,
+    });
+
+    expect(
+      classifyFailure({
+        error: "Runtime configuration verification timed out; new turn was not started. Existing turns continue.",
+        backend: "codex",
+      }),
+    ).toMatchObject({
+      code: "runtime_offline",
+      category: "platform",
+      retryable: true,
+    });
+
+    expect(
+      classifyFailure({
+        error: "Runtime configuration could not be verified; new turn was not started. Existing turns continue.",
+        backend: "codex",
+      }),
+    ).toMatchObject({
+      code: "missing_config",
+      category: "provider",
+      retryable: false,
+    });
   });
 
   it("classifies timeout, stream stall, empty/unparseable output, and process exit failures", () => {

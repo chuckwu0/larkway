@@ -89,6 +89,10 @@ type DoneResult = { exitCode: number; interrupted?: boolean; interruptionReason?
 
 /** @default 10 min — perf plan §4: "进程 10min 无在途 turn 则 SIGTERM". */
 export const DEFAULT_WARM_PROCESS_IDLE_MS = 10 * 60 * 1000;
+/** Max wait for a cold-starting app-server's `initialize` handshake during admission/diagnostics. */
+export const DEFAULT_CODEX_READY_TIMEOUT_MS = 45_000;
+/** Max wait for a single diagnostic RPC (`config/read`, `account/read`, etc.) once initialized. */
+export const DEFAULT_CODEX_DIAGNOSTIC_TIMEOUT_MS = 15_000;
 
 const SIGKILL_GRACE_MS = 5_000;
 
@@ -162,6 +166,10 @@ export interface CodexProcessPoolOptions {
   larkCliConfigDir?: string;
   /** @default DEFAULT_WARM_PROCESS_IDLE_MS */
   idleMs?: number;
+  /** @default DEFAULT_CODEX_READY_TIMEOUT_MS */
+  readyTimeoutMs?: number;
+  /** @default DEFAULT_CODEX_DIAGNOSTIC_TIMEOUT_MS */
+  diagnosticTimeoutMs?: number;
   /**
    * M2 (Workflow review): absolute path to persist the live child's pid to
    * (e.g. `<larkwayHome>/<botId>/warm-codex.pid`), so a hard-killed process
@@ -190,6 +198,8 @@ export class CodexProcessPool implements AgentRunner {
   readonly #gitlabToken?: string;
   readonly #larkCliConfigDir?: string;
   readonly #idleMs: number;
+  readonly #readyTimeoutMs: number;
+  readonly #diagnosticTimeoutMs: number;
   readonly #pidFilePath: string | undefined;
 
   readonly #allowColdFallback: boolean;
@@ -198,10 +208,12 @@ export class CodexProcessPool implements AgentRunner {
   readonly #nativeParents = new Map<string, string | null>();
   readonly #unexitedChildren = new Set<ChildProcess>();
   readonly #diagnostics = new Map<number, { resolve: (v: JsonRecord) => void; reject: (e: Error) => void }>();
+  #pendingReadyDiagnostics = 0;
 
   /** Includes unowned native child-agent turns and pending cancellations. */
   get hasLiveWork(): boolean {
-    return this.#turns.size > 0 || this.#cancelledThreads.size > 0 || this.#diagnostics.size > 0 ||
+    return this.#turns.size > 0 || this.#cancelledThreads.size > 0 ||
+      this.#diagnostics.size > 0 || this.#pendingReadyDiagnostics > 0 ||
       this.#coldWriters.size > 0 || this.#nativeActive.size > 0 ||
       [...this.#unexitedChildren].some((child) => child !== this.#child);
   }
@@ -229,31 +241,57 @@ export class CodexProcessPool implements AgentRunner {
   }
 
   async #diagnosticRequest(method: string, params: JsonRecord): Promise<JsonRecord> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let readyTimer: ReturnType<typeof setTimeout> | undefined;
+    let rpcTimer: ReturnType<typeof setTimeout> | undefined;
     let id: number | undefined;
-    let expired = false;
+    let waitingForReady = true;
+    this.#pendingReadyDiagnostics++;
     try {
+      if (!this.#currentSpawnReadyResolved) {
+        const ready = this.#ready;
+        if (!ready) throw new Error("Codex runtime disconnected");
+        await Promise.race([
+          ready,
+          new Promise<never>((_, reject) => {
+            readyTimer = setTimeout(
+              () => reject(new Error("Codex runtime startup timed out")),
+              this.#readyTimeoutMs,
+            );
+            readyTimer.unref?.();
+          }),
+        ]);
+      }
+      waitingForReady = false;
+      this.#pendingReadyDiagnostics--;
       return await Promise.race([
-        (async () => {
-          await this.#ready;
-          if (expired) throw new Error("Codex runtime settings timed out");
+        new Promise<JsonRecord>((resolve, reject) => {
+          const stdin = this.#child?.stdin;
+          if (!stdin || stdin.destroyed) { reject(new Error("Codex runtime disconnected")); return; }
           id = this.#nextRequestId++;
-          return await new Promise<JsonRecord>((resolve, reject) => {
-            this.#diagnostics.set(id!, { resolve, reject });
-            const stdin = this.#child?.stdin;
-            if (!stdin || stdin.destroyed) { reject(new Error("Codex runtime disconnected")); return; }
-            stdin.write(JSON.stringify({ id, method, params }) + "\n");
-          });
-        })(),
+          this.#diagnostics.set(id, { resolve, reject });
+          stdin.write(JSON.stringify({ id, method, params }) + "\n");
+        }),
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error("Codex runtime settings timed out")), 15_000);
-          timer.unref?.();
+          rpcTimer = setTimeout(
+            () => reject(new Error("Codex runtime settings timed out")),
+            this.#diagnosticTimeoutMs,
+          );
+          rpcTimer.unref?.();
         }),
       ]);
     } finally {
-      expired = true;
-      clearTimeout(timer);
+      if (waitingForReady) this.#pendingReadyDiagnostics--;
+      clearTimeout(readyTimer);
+      clearTimeout(rpcTimer);
       if (id !== undefined) this.#diagnostics.delete(id);
+      if (
+        this.#turns.size === 0 &&
+        this.#cancelledThreads.size === 0 &&
+        this.#diagnostics.size === 0 &&
+        this.#pendingReadyDiagnostics === 0
+      ) {
+        this.#idleSince = Date.now();
+      }
     }
   }
 
@@ -398,6 +436,8 @@ export class CodexProcessPool implements AgentRunner {
     this.#gitlabToken = opts.gitlabToken;
     this.#larkCliConfigDir = opts.larkCliConfigDir;
     this.#idleMs = opts.idleMs ?? DEFAULT_WARM_PROCESS_IDLE_MS;
+    this.#readyTimeoutMs = opts.readyTimeoutMs ?? DEFAULT_CODEX_READY_TIMEOUT_MS;
+    this.#diagnosticTimeoutMs = opts.diagnosticTimeoutMs ?? DEFAULT_CODEX_DIAGNOSTIC_TIMEOUT_MS;
     this.#pidFilePath = opts.pidFilePath;
   }
 
@@ -818,6 +858,10 @@ export class CodexProcessPool implements AgentRunner {
     this.#child = child;
     if (child.pid !== undefined) this.#unexitedChildren.add(child);
     this.#childSpawnedAt = Date.now();
+    // Reset the idle clock for the new child; otherwise a prewarm/runtimeSettings
+    // cold-start after a long idle period inherits the stale #idleSince from the
+    // previous turn and gets reaped on the very first idle-timer tick (~60s).
+    this.#idleSince = this.#turns.size === 0 ? this.#childSpawnedAt : undefined;
     this.#pending.clear();
     this.#threadOwners.clear();
     this.#loadedThreadIds.clear();
@@ -1086,6 +1130,9 @@ export class CodexProcessPool implements AgentRunner {
     switch (pending.kind) {
       case "init":
         this.#currentSpawnReadyResolved = true;
+        if (this.#turns.size === 0 && this.#cancelledThreads.size === 0) {
+          this.#idleSince = Date.now();
+        }
         this.#readyResolve?.();
         return;
       case "thread": {
