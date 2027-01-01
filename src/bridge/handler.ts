@@ -4501,6 +4501,9 @@ export class BridgeHandler {
             if (!(marker in perfMarkers)) perfMarkers[marker] = atMs;
           },
         });
+        // Prevent UnhandledPromiseRejection if a pooled/cold runner rejects
+        // `handle.done` before the stream loop reaches `await handle.done`.
+        void handle.done.catch(() => {});
         const coldLifetime = handle.processExited ? {
           threadId, backend, cwd: runCwd, sessionId: resumeSessionId, done: false,
         } : undefined;

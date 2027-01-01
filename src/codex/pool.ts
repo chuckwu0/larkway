@@ -1291,6 +1291,23 @@ export class CodexProcessPool implements AgentRunner {
       if (ev.type === "result") {
         this.#threadOwners.delete(threadId);
         state.queue.push(ev);
+        const completion = state.parser.lastTurnCompletion;
+        if (completion?.outcome === "failed") {
+          this.#settleReject(state, new Error(`codex turn failed: ${completion.errorMessage}`));
+          return;
+        }
+        if (completion?.outcome === "interrupted") {
+          this.#settleResolve(state, {
+            exitCode: 1,
+            interrupted: true,
+            sessionId: threadId,
+            pooled: true,
+            resumeMode: state.opts.resumeSessionId != null
+              ? state.reusedProcess ? "same-process" : "cold"
+              : undefined,
+          });
+          return;
+        }
         this.#settleResolve(state, {
           exitCode: 0,
           sessionId: threadId,

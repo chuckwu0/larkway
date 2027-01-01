@@ -646,3 +646,91 @@ describe("UnconfirmedCleanupGuard", () => {
     expect(guard.size).toBe(0);
   });
 });
+
+describe("classifyFailure — Codex TurnError / CodexErrorInfo variants", () => {
+  it("classifies Codex capacity, overload, quota, context, auth, model, filter, server, and network codes", () => {
+    expect(
+      classifyFailure({
+        backend: "codex",
+        error: "codex turn failed: [serverOverloaded] Selected model is at capacity. Please try a different model.",
+      }),
+    ).toMatchObject({ code: "provider_capacity_or_rate_limit", retryable: true });
+
+    expect(
+      classifyFailure({
+        backend: "codex",
+        error: "Selected model is at capacity. Please try a different model.",
+      }),
+    ).toMatchObject({ code: "provider_capacity_or_rate_limit", retryable: true });
+
+    expect(
+      classifyFailure({
+        backend: "codex",
+        error: "codex turn failed: [rateLimitExceeded] Too many calls",
+      }),
+    ).toMatchObject({ code: "provider_capacity_or_rate_limit", retryable: true });
+
+    expect(
+      classifyFailure({
+        backend: "codex",
+        error: "codex turn failed: [contextWindowExceeded] thread exceeded window",
+      }),
+    ).toMatchObject({ code: "context_overflow", retryable: false, sessionPoisoned: true });
+
+    expect(
+      classifyFailure({
+        backend: "codex",
+        error: "codex turn failed: [usageLimitExceeded] plan limit reached",
+      }),
+    ).toMatchObject({ code: "provider_quota_limit", retryable: false });
+
+    expect(
+      classifyFailure({
+        backend: "codex",
+        error: "codex turn failed: [organizationSpendLimitExceeded] budget cap",
+      }),
+    ).toMatchObject({ code: "provider_quota_limit", retryable: false });
+
+    expect(
+      classifyFailure({
+        backend: "codex",
+        error: "codex turn failed: [modelNotFound] requested model missing",
+      }),
+    ).toMatchObject({ code: "model_not_found_or_unavailable", retryable: false });
+
+    expect(
+      classifyFailure({
+        backend: "codex",
+        error: "codex turn failed: [misalignmentPolicyViolation] blocked",
+      }),
+    ).toMatchObject({ code: "provider_content_filter", retryable: false });
+
+    expect(
+      classifyFailure({
+        backend: "codex",
+        error: "codex turn failed: [internalServerError] upstream failure",
+      }),
+    ).toMatchObject({ code: "provider_server_error", retryable: true });
+
+    expect(
+      classifyFailure({
+        backend: "codex",
+        error: "codex turn failed: [responseStreamDisconnected] stream dropped",
+      }),
+    ).toMatchObject({ code: "provider_network", retryable: true });
+
+    expect(
+      classifyFailure({
+        backend: "codex",
+        error: "codex turn failed: [httpConnectionFailed (HTTP 503)] upstream unavailable",
+      }),
+    ).toMatchObject({ code: "provider_server_error", retryable: true });
+
+    expect(
+      classifyFailure({
+        backend: "codex",
+        error: "codex turn failed: [httpConnectionFailed (HTTP 401)] token rejected",
+      }),
+    ).toMatchObject({ code: "provider_auth_or_access", retryable: false });
+  });
+});

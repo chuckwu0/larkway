@@ -329,6 +329,10 @@ function isQuotaLimitError(text: string): boolean {
     /exceeded your current quota/i.test(text) ||
     /\bout of quota\b/i.test(text) ||
     /\b(?:usage|weekly|daily|monthly|spend|plan|credit|billing)\s+limit\b/i.test(text) ||
+    /\b(?:usage|budget|spend)[_ -]?limit[_ -]?exceeded\b/i.test(text) ||
+    /\b(?:usageLimitExceeded|sessionBudgetExceeded|(?:apiKey|project|organization|gateway)SpendLimitExceeded)\b/i.test(
+      text,
+    ) ||
     /\bcredits?\s+(?:exhausted|depleted|insufficient|expired)\b/i.test(text) ||
     /\bcredit balance\b.*\b(?:too low|zero|empty|insufficient)\b/i.test(text) ||
     /\bhard limit reached\b/i.test(text) ||
@@ -343,10 +347,12 @@ function isCapacityOrRateLimitError(text: string): boolean {
   return (
     hasHttpStatus(text, "429|529") ||
     /\btoo many requests\b/i.test(text) ||
-    /\brate[_ -]?limit(?:ed|s)?\b/i.test(text) ||
-    /\boverloaded(?:_error)?\b/i.test(text) ||
+    /\brate[_ -]?limit(?:ed|s|[_ -]?exceeded)?\b/i.test(text) ||
+    /\b(?:server[_ -]?)?overloaded(?:_error)?\b/i.test(text) ||
+    /\b(?:serverOverloaded|rateLimitExceeded|policyCapacityUnavailable|flexUnavailable)\b/i.test(text) ||
     /\bmodel_capacity_exhausted\b/i.test(text) ||
     /\bresource_exhausted\b/i.test(text) ||
+    /\bat capacity\b/i.test(text) ||
     /\bcapacity\b.*\b(?:exhausted|limit|unavailable|full|exceeded)\b/i.test(text) ||
     /\bhigh demand\b/i.test(text) ||
     /\bthrottl(?:ed|ing)\b/i.test(text) ||
@@ -387,6 +393,8 @@ function isPersistentAuthError(text: string): boolean {
 function isContextOverflowError(text: string): boolean {
   return (
     /\bcontext[_ -]?length[_ -]?exceeded\b/i.test(text) ||
+    /\bcontext[_ -]?window[_ -]?exceeded\b/i.test(text) ||
+    /\bcontextWindowExceeded\b/i.test(text) ||
     /\bmaximum context length\b/i.test(text) ||
     /\bcontext[_ -]?overflow\b/i.test(text) ||
     /\bcontext window\b.*\b(?:exceeded|full|limit|overflow)\b/i.test(text) ||
@@ -407,6 +415,7 @@ function isContentFilterError(text: string): boolean {
     /\bblocked by safety\b/i.test(text) ||
     /\bcontent_policy_violation\b/i.test(text) ||
     /\b(?:usage|safety|content)\s+policy\s+violation\b/i.test(text) ||
+    /\b(?:misalignmentPolicyViolation|cyberPolicy|bioPolicy|inferenceHookDenied)\b/i.test(text) ||
     /\bprohibited_content\b/i.test(text) ||
     /\brecitation\b.*\bblocked\b/i.test(text) ||
     /\brefused due to safety\b/i.test(text) ||
@@ -418,6 +427,7 @@ function isContentFilterError(text: string): boolean {
 function isModelUnavailableError(text: string): boolean {
   return (
     /\bmodel[_ -]?not[_ -]?found\b/i.test(text) ||
+    /\bmodelNotFound\b/i.test(text) ||
     /\bmodel\b.*\b(?:does not exist|not available|unavailable|not found|deprecated|unsupported)\b/i.test(text) ||
     /\b(?:unknown|invalid|unsupported|no such|deprecated)\s+model\b/i.test(text) ||
     /模型不存在|模型不可用|不支持该模型/.test(text)
@@ -428,6 +438,7 @@ function isProviderServerError(text: string): boolean {
   return (
     hasHttpStatus(text, "50[0234]") ||
     /\binternal server error\b/i.test(text) ||
+    /\binternalServerError\b/i.test(text) ||
     /\bbad gateway\b/i.test(text) ||
     /\bservice unavailable\b/i.test(text) ||
     /\bgateway timeout\b/i.test(text) ||
@@ -443,6 +454,9 @@ function isProviderServerError(text: string): boolean {
 function isProviderNetworkError(text: string): boolean {
   return (
     /\b(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE|ENETUNREACH|EHOSTUNREACH)\b/i.test(text) ||
+    /\b(?:httpConnectionFailed|responseStreamConnectionFailed|responseStreamDisconnected|responseTooManyFailedAttempts)\b/i.test(
+      text,
+    ) ||
     /\bsocket hang up\b/i.test(text) ||
     /\bnetwork\s+(?:error|issue|failure|timeout|disconnect)\b/i.test(text) ||
     /\bfetch failed\b/i.test(text) ||

@@ -550,6 +550,12 @@ class CodexAppServerLineParser {
   private readonly messagePhases = new Map<string, string>();
   private activeFinalItemId: string | undefined;
   private visibleAnswer = "";
+  private lastTerminalError: string | undefined;
+  private turnCompletion: CodexTurnCompletion | undefined;
+
+  get lastTurnCompletion(): CodexTurnCompletion | undefined {
+    return this.turnCompletion;
+  }
 
   /**
    * WP-0 token accounting. `thread/tokenUsage/updated` carries THREAD totals
@@ -652,14 +658,29 @@ class CodexAppServerLineParser {
       this.messagePhases.clear();
       this.activeFinalItemId = undefined;
       this.visibleAnswer = "";
+      this.lastTerminalError = undefined;
+      this.turnCompletion = undefined;
       if (threadId) yield { type: "system_init", sessionId: threadId, raw: obj };
+      return;
+    }
+
+    if (method === "error") {
+      if (params?.["willRetry"] === false) {
+        const formatted = formatCodexTurnError(params["error"]);
+        if (formatted) this.lastTerminalError = formatted;
+      }
+      yield { type: "raw", raw: obj };
       return;
     }
 
     if (method === "turn/completed") {
       this.openToolItems.clear();
       this.messagePhases.clear();
-      yield { type: "result", stopReason: "end_turn", raw: obj, ...this.turnUsage() };
+      const completion = classifyCodexTurnCompletion(obj, this.lastTerminalError);
+      this.lastTerminalError = undefined;
+      this.turnCompletion = completion;
+      const stopReason = completion.outcome === "completed" ? "end_turn" : completion.outcome;
+      yield { type: "result", stopReason, raw: obj, ...this.turnUsage() };
       return;
     }
 
@@ -668,6 +689,8 @@ class CodexAppServerLineParser {
     if (method === "turn/started") {
       const turnId = asRecord(params?.["turn"])?.["id"];
       if (typeof turnId === "string") this.turnId = turnId;
+      this.lastTerminalError = undefined;
+      this.turnCompletion = undefined;
       yield { type: "raw", raw: obj };
       return;
     }
@@ -846,6 +869,83 @@ function reasoningSummaryText(summary: unknown): string {
     .join("\n\n");
 }
 
+export type CodexTurnCompletion =
+  | { outcome: "completed" }
+  | { outcome: "failed"; errorMessage: string }
+  | { outcome: "interrupted"; errorMessage?: string };
+
+function formatCodexErrorInfo(info: unknown): string | undefined {
+  if (typeof info === "string") {
+    const trimmed = info.trim();
+    return trimmed && trimmed.toLowerCase() !== "other" ? trimmed : undefined;
+  }
+  const rec = asRecord(info);
+  if (!rec) return undefined;
+  const entries = Object.entries(rec);
+  if (entries.length === 0) return undefined;
+  const [variant, detail] = entries[0]!;
+  const detailRec = asRecord(detail);
+  const httpStatus = detailRec?.["httpStatusCode"] ?? detailRec?.["http_status_code"];
+  if (typeof httpStatus === "number" && Number.isFinite(httpStatus)) {
+    return `${variant} (HTTP ${httpStatus})`;
+  }
+  return variant;
+}
+
+function formatCodexTurnError(turnError: unknown): string | undefined {
+  if (typeof turnError === "string") {
+    const trimmed = turnError.trim();
+    return trimmed || undefined;
+  }
+  const rec = asRecord(turnError);
+  if (!rec) return undefined;
+  const message = typeof rec["message"] === "string" ? rec["message"].trim() : "";
+  const code = formatCodexErrorInfo(rec["codexErrorInfo"] ?? rec["codex_error_info"]);
+  const details = typeof rec["additionalDetails"] === "string"
+    ? rec["additionalDetails"].trim()
+    : typeof rec["additional_details"] === "string"
+      ? rec["additional_details"].trim()
+      : "";
+  const parts: string[] = [];
+  if (code && !message.toLowerCase().includes(code.toLowerCase())) {
+    parts.push(`[${code}]`);
+  }
+  if (message) parts.push(message);
+  if (details && !message.includes(details)) parts.push(details);
+  return parts.length > 0 ? parts.join(" ") : undefined;
+}
+
+function classifyCodexTurnCompletion(
+  obj: unknown,
+  fallbackError?: string,
+): CodexTurnCompletion {
+  const record = asRecord(obj);
+  const params = asRecord(record?.["params"]);
+  const turn = asRecord(params?.["turn"]);
+  const rawStatus = typeof turn?.["status"] === "string" ? turn["status"].trim().toLowerCase() : undefined;
+  const turnErr =
+    formatCodexTurnError(turn?.["error"]) ??
+    formatCodexTurnError(params?.["error"]);
+  const effectiveError = turnErr ?? (fallbackError?.trim() || undefined);
+
+  if (rawStatus === "failed" || rawStatus === "error") {
+    return {
+      outcome: "failed",
+      errorMessage: effectiveError ?? `codex turn ended with status "${rawStatus}"`,
+    };
+  }
+  if (rawStatus === "interrupted") {
+    if (effectiveError) {
+      return { outcome: "failed", errorMessage: effectiveError };
+    }
+    return { outcome: "interrupted" };
+  }
+  if (rawStatus !== "completed" && turnErr) {
+    return { outcome: "failed", errorMessage: turnErr };
+  }
+  return { outcome: "completed" };
+}
+
 function asRecord(value: unknown): JsonRecord | undefined {
   return typeof value === "object" && value !== null ? value as JsonRecord : undefined;
 }
@@ -983,13 +1083,13 @@ export function runCodex(opts: RunOptions, codexBinPath = "codex"): RunHandle {
   // to unblock the `for await (line of rl)` loop even when stdout hasn't drained
   // (grandchild holding stdio pipe). This ensures handler.ts reaches finalize().
   const rlAbortController = new AbortController();
-  let finishAppServerTurn: ((exitCode: number) => void) | undefined;
+  let finishAppServerTurn: ((exitCode: number, opts?: { interrupted?: boolean }) => void) | undefined;
   let failAppServerTurn: ((err: Error) => void) | undefined;
 
   // ── done promise ──────────────────────────────────────────────────────────
   const done = new Promise<{ exitCode: number; sessionId?: string; interrupted?: boolean; interruptionReason?: "cancel" | "timeout" }>(
     (resolve, reject) => {
-      const finalizeResolve = (exitCode: number): void => {
+      const finalizeResolve = (exitCode: number, resolveOpts?: { interrupted?: boolean }): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timeoutHandle);
@@ -1001,6 +1101,10 @@ export function runCodex(opts: RunOptions, codexBinPath = "codex"): RunHandle {
         // as ClaudeRunner. Without this, done resolves but handler never reaches
         // card.finalize() when a grandchild is holding stdout open.
         rlAbortController.abort();
+        if (resolveOpts?.interrupted && !killScheduled) {
+          resolve({ exitCode: 1, sessionId: discoveredSessionId, interrupted: true });
+          return;
+        }
         if (exitCode !== 0 && !killScheduled) {
           const stderr = Buffer.concat(stderrChunks).toString("utf8").trim();
           const productized = productizeCodexFailure(stderr);
@@ -1227,8 +1331,15 @@ export function runCodex(opts: RunOptions, codexBinPath = "codex"): RunHandle {
         }
 
         if (turnCompleted) {
+          const completion = parser.lastTurnCompletion;
           stopAppServerAfterTurn();
-          finishAppServerTurn?.(0);
+          if (!killScheduled && completion?.outcome === "failed") {
+            failAppServerTurn?.(new Error(`codex turn failed: ${completion.errorMessage}`));
+          } else if (!killScheduled && completion?.outcome === "interrupted") {
+            finishAppServerTurn?.(1, { interrupted: true });
+          } else {
+            finishAppServerTurn?.(0);
+          }
           return;
         }
       }
@@ -1295,4 +1406,6 @@ export {
   asRecord,
   extractThreadIdFromThreadResponse,
   CodexAppServerLineParser,
+  classifyCodexTurnCompletion,
+  formatCodexTurnError,
 };

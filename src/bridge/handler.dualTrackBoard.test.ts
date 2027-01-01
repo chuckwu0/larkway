@@ -1077,7 +1077,7 @@ describe("BridgeHandler — Dual-Track Group Governance (Non-proactive vs Proact
               status: "ready",
               suppress_reply: true,
               patrol_note: "所有核心服务响应正常，0 异常告警",
-              updated_at: new Date().toISOString(),
+              updated_at: new Date(Date.now() + 1_000).toISOString(),
             }),
             "utf8",
           );

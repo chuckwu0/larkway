@@ -2359,4 +2359,111 @@ describe("native writer release acknowledgement", () => {
     expect(await turn.done).toMatchObject({ interrupted: true });
     expect(readOutboundRequests(child)).toEqual([]);
   });
+
+  it("rejects turn/completed status=failed/error while keeping the warm app-server alive for the next turn", async () => {
+    const pool = new CodexProcessPool({ allowColdFallback: false });
+
+    const failedTurn = pool.run({ prompt: "hit capacity limit" });
+    const failedErrPromise = failedTurn.done.then(
+      () => undefined,
+      (err: Error) => err,
+    );
+    await flush();
+    const child = spawnedChildren[0]!;
+    readOutboundRequests(child);
+    child.stdout.write(initResponse(1) + "\n");
+    await flush();
+    const [threadReq] = readOutboundRequests(child);
+    child.stdout.write(threadResponse(threadReq!.id!, "thr-fail") + "\n");
+    await flush();
+    const [turnReq] = readOutboundRequests(child);
+    child.stdout.write(turnStartResponse(turnReq!.id!, "turn-fail") + "\n");
+    child.stdout.write(
+      JSON.stringify({
+        method: "error",
+        params: {
+          threadId: "thr-fail",
+          turnId: "turn-fail",
+          willRetry: false,
+          error: {
+            message: "Selected model is at capacity. Please try a different model.",
+            codexErrorInfo: "serverOverloaded",
+          },
+        },
+      }) + "\n",
+    );
+    child.stdout.write(
+      JSON.stringify({
+        method: "turn/completed",
+        params: {
+          threadId: "thr-fail",
+          turn: {
+            id: "turn-fail",
+            items: [],
+            status: "failed",
+            error: {
+              message: "Selected model is at capacity. Please try a different model.",
+              codexErrorInfo: "serverOverloaded",
+            },
+          },
+        },
+      }) + "\n",
+    );
+    await flush();
+
+    const failedErr = await failedErrPromise;
+    expect(failedErr).toBeInstanceOf(Error);
+    expect(failedErr?.message).toContain("serverOverloaded");
+    expect(failedErr?.message).toContain("Selected model is at capacity");
+    expect(child.killSignals).toEqual([]);
+
+    // Next turn reuses the SAME warm child and succeeds cleanly
+    const okTurn = pool.run({ prompt: "second turn" });
+    await flush();
+    expect(spawnedChildren).toHaveLength(1);
+    const [threadReq2] = readOutboundRequests(child);
+    child.stdout.write(threadResponse(threadReq2!.id!, "thr-ok") + "\n");
+    await flush();
+    const [turnReq2] = readOutboundRequests(child);
+    child.stdout.write(turnStartResponse(turnReq2!.id!, "turn-ok") + "\n");
+    child.stdout.write(turnCompleted("thr-ok", "turn-ok") + "\n");
+    await flush();
+
+    expect(await okTurn.done).toMatchObject({ exitCode: 0, sessionId: "thr-ok", pooled: true });
+    await pool.shutdown(0);
+  });
+
+  it("resolves interrupted=true (exitCode=1) when turn/completed reports status=interrupted without error", async () => {
+    const pool = new CodexProcessPool({ allowColdFallback: false });
+
+    const interruptedTurn = pool.run({ prompt: "aborted server-side" });
+    await flush();
+    const child = spawnedChildren[0]!;
+    readOutboundRequests(child);
+    child.stdout.write(initResponse(1) + "\n");
+    await flush();
+    const [threadReq] = readOutboundRequests(child);
+    child.stdout.write(threadResponse(threadReq!.id!, "thr-int") + "\n");
+    await flush();
+    const [turnReq] = readOutboundRequests(child);
+    child.stdout.write(turnStartResponse(turnReq!.id!, "turn-int") + "\n");
+    child.stdout.write(
+      JSON.stringify({
+        method: "turn/completed",
+        params: {
+          threadId: "thr-int",
+          turn: { id: "turn-int", items: [], status: "interrupted", error: null },
+        },
+      }) + "\n",
+    );
+    await flush();
+
+    expect(await interruptedTurn.done).toMatchObject({
+      exitCode: 1,
+      interrupted: true,
+      sessionId: "thr-int",
+      pooled: true,
+    });
+    await pool.shutdown(0);
+  });
 });

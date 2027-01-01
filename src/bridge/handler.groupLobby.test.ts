@@ -1309,7 +1309,7 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
                     prompt: "Inspect latency spikes on /api/search",
                   },
                 ],
-                updated_at: new Date().toISOString(),
+                updated_at: new Date(Date.now() + 1_000).toISOString(),
               }),
               "utf8",
             );

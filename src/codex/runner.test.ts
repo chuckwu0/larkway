@@ -1872,3 +1872,196 @@ describe("runCodex() — spawn-level integration", () => {
     vi.useRealTimers();
   }, 15_000);
 });
+
+describe("CodexAppServerLineParser + runCodex — turn/completed failure & interruption", () => {
+  async function collectAll<T>(iter: AsyncIterable<T>): Promise<T[]> {
+    const out: T[] = [];
+    for await (const item of iter) out.push(item);
+    return out;
+  }
+
+  it("classifies turn/completed status failed/error/interrupted and formats structured TurnError", async () => {
+    const { CodexAppServerLineParser, classifyCodexTurnCompletion, formatCodexTurnError } =
+      await import("./runner.js");
+
+    expect(
+      formatCodexTurnError({
+        message: "Selected model is at capacity. Please try a different model.",
+        codexErrorInfo: "serverOverloaded",
+        additionalDetails: null,
+      }),
+    ).toBe("[serverOverloaded] Selected model is at capacity. Please try a different model.");
+
+    expect(
+      formatCodexTurnError({
+        message: "Upstream connection failed",
+        codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 503 } },
+        additionalDetails: "gateway reset",
+      }),
+    ).toBe("[httpConnectionFailed (HTTP 503)] Upstream connection failed gateway reset");
+
+    expect(
+      classifyCodexTurnCompletion({
+        method: "turn/completed",
+        params: {
+          threadId: APP_THREAD_ID,
+          turn: {
+            id: "turn-1",
+            status: "failed",
+            error: {
+              message: "Selected model is at capacity.",
+              codexErrorInfo: "serverOverloaded",
+            },
+          },
+        },
+      }),
+    ).toEqual({
+      outcome: "failed",
+      errorMessage: "[serverOverloaded] Selected model is at capacity.",
+    });
+
+    // Preceding non-retryable error notification feeds turn/completed when turn.error is null
+    const parser = new CodexAppServerLineParser();
+    const errEvs = [
+      ...parser.parseMessage({
+        method: "error",
+        params: {
+          threadId: APP_THREAD_ID,
+          turnId: "turn-1",
+          willRetry: false,
+          error: {
+            message: "Context length exceeded",
+            codexErrorInfo: "contextWindowExceeded",
+          },
+        },
+      }),
+    ];
+    expect(errEvs).toEqual([{ type: "raw", raw: expect.any(Object) }]);
+
+    const doneEvs = [
+      ...parser.parseMessage({
+        method: "turn/completed",
+        params: {
+          threadId: APP_THREAD_ID,
+          turn: { id: "turn-1", items: [], status: "error", error: null },
+        },
+      }),
+    ];
+    expect(doneEvs).toEqual([
+      expect.objectContaining({ type: "result", stopReason: "failed" }),
+    ]);
+    expect(parser.lastTurnCompletion).toEqual({
+      outcome: "failed",
+      errorMessage: "[contextWindowExceeded] Context length exceeded",
+    });
+
+    // Transient willRetry=true error must NOT poison a subsequent completed turn
+    const retryParser = new CodexAppServerLineParser();
+    [...retryParser.parseMessage({
+      method: "error",
+      params: {
+        threadId: APP_THREAD_ID,
+        turnId: "turn-2",
+        willRetry: true,
+        error: { message: "transient blip", codexErrorInfo: "serverOverloaded" },
+      },
+    })];
+    const okEvs = [
+      ...retryParser.parseMessage({
+        method: "turn/completed",
+        params: {
+          threadId: APP_THREAD_ID,
+          turn: { id: "turn-2", items: [], status: "completed", error: null },
+        },
+      }),
+    ];
+    expect(okEvs).toEqual([
+      expect.objectContaining({ type: "result", stopReason: "end_turn" }),
+    ]);
+    expect(retryParser.lastTurnCompletion).toEqual({ outcome: "completed" });
+  });
+
+  it("runCodex rejects handle.done when turn/completed reports status=failed", async () => {
+    const fake = makeFakeCodexChild();
+    __nextFakeCodexChild = fake;
+
+    const { runCodex } = await import("./runner.js");
+    const handle = runCodex({ prompt: "trigger capacity failure" });
+    const doneErrPromise = handle.done.then(
+      () => undefined,
+      (err: Error) => err,
+    );
+    const eventsPromise = collectAll(handle.events);
+
+    await new Promise<void>((res) => setImmediate(() => {
+      fake.stdout.write(APP_INIT_RESPONSE + "\n");
+      fake.stdout.write(APP_THREAD_RESPONSE + "\n");
+      fake.stdout.write(APP_TURN_RESPONSE + "\n");
+      fake.stdout.write(
+        JSON.stringify({
+          method: "turn/completed",
+          params: {
+            threadId: APP_THREAD_ID,
+            turn: {
+              id: "turn-1",
+              items: [],
+              status: "failed",
+              error: {
+                message: "Selected model is at capacity. Please try a different model.",
+                codexErrorInfo: "serverOverloaded",
+              },
+            },
+          },
+        }) + "\n",
+      );
+      res();
+    }));
+
+    const events = await eventsPromise;
+    const err = await doneErrPromise;
+    expect(events.find((e) => e.type === "result")).toMatchObject({
+      type: "result",
+      stopReason: "failed",
+    });
+    expect(err).toBeInstanceOf(Error);
+    expect(err?.message).toContain("serverOverloaded");
+    expect(err?.message).toContain("Selected model is at capacity");
+  });
+
+  it("runCodex resolves interrupted=true when turn/completed reports status=interrupted without error", async () => {
+    const fake = makeFakeCodexChild();
+    __nextFakeCodexChild = fake;
+
+    const { runCodex } = await import("./runner.js");
+    const handle = runCodex({ prompt: "interrupted turn" });
+    const eventsPromise = collectAll(handle.events);
+
+    await new Promise<void>((res) => setImmediate(() => {
+      fake.stdout.write(APP_INIT_RESPONSE + "\n");
+      fake.stdout.write(APP_THREAD_RESPONSE + "\n");
+      fake.stdout.write(APP_TURN_RESPONSE + "\n");
+      fake.stdout.write(
+        JSON.stringify({
+          method: "turn/completed",
+          params: {
+            threadId: APP_THREAD_ID,
+            turn: { id: "turn-1", items: [], status: "interrupted", error: null },
+          },
+        }) + "\n",
+      );
+      res();
+    }));
+
+    const events = await eventsPromise;
+    const result = await handle.done;
+    expect(events.find((e) => e.type === "result")).toMatchObject({
+      type: "result",
+      stopReason: "interrupted",
+    });
+    expect(result).toMatchObject({
+      exitCode: 1,
+      interrupted: true,
+      sessionId: APP_THREAD_ID,
+    });
+  });
+});
