@@ -129,7 +129,8 @@
 | v0.3.122 | v0.3.122 | patch / 已发布 | fix Codex cold-start idle-reap race, split 45s startup ready timeout from 15s RPC timeout, and classify startup timeouts |
 | v0.3.123 | v0.3.123 | patch / 已发布 | dual-lane lobby concurrency & human-first queue; fix legacy worktree GC/branch reuse; clean suspended escalations with notify_users & 5m throttle; auto-truncate patrol_note; fix wake mirror prompt leak, shared agy exit listener, omt_* short-circuit, and charter clock colons |
 | v0.3.124 | v0.3.124 | patch / 已发布 | fix(codex): detect failed/interrupted turn/completed + CodexErrorInfo taxonomy classification; stabilize sub-ms state.json test timestamps |
-| v0.3.125 | v0.3.125 | 当前 patch / 已发布 | lift deferred lobby visual suppression on explicit @ steer/bare-@ dedup and add progressive Typing/placeholder-card visibility with silent recall safeguard for sustained ambient work |
+| v0.3.125 | v0.3.125 | patch / 已发布 | lift deferred lobby visual suppression on explicit @ steer/bare-@ dedup and add progressive Typing/placeholder-card visibility with silent recall safeguard for sustained ambient work |
+| v0.3.126 | v0.3.126 | 当前 patch / 已发布 | Solo 1-human+1-bot group auto immediate surface & in-topic direct replies, in-topic 15s bare-@ text inheritance, delayed steer wait & subagent liveness footer notices, and bots/*.memory.md hot re-projection to AGENTS.md. |
 
 ## 使用原则
 
@@ -266,4 +267,5 @@ v0.3.122      = fix Codex cold-start idle-reap race, split 45s startup ready tim
 v0.3.123      = dual-lane lobby concurrency & human-first queue; fix legacy worktree GC/branch reuse; clean suspended escalations with notify_users & 5m throttle; auto-truncate patrol_note; fix wake mirror prompt leak, shared agy exit listener, omt_* short-circuit, and charter clock colons
 v0.3.124      = fix(codex): detect failed/interrupted turn/completed + CodexErrorInfo taxonomy classification; stabilize sub-ms state.json test timestamps
 v0.3.125      = lift deferred lobby visual suppression on explicit @ steer/bare-@ dedup and add progressive Typing/placeholder-card visibility with silent recall safeguard for sustained ambient work
+v0.3.126      = Solo 1-human+1-bot group auto immediate surface & in-topic direct replies, in-topic 15s bare-@ text inheritance, delayed steer wait & subagent liveness footer notices, and bots/*.memory.md hot re-projection to AGENTS.md.
 ```
