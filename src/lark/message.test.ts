@@ -8,8 +8,8 @@
  *   - Deduplication of image_key across top-level and inline
  */
 
-import { describe, it, expect } from "vitest";
-import { isStopCommand, parseMessage } from "./message.js";
+import { describe, it, expect, vi } from "vitest";
+import { extractText, isStopCommand, parseMessage } from "./message.js";
 import type { LarkMessageEvent } from "./transport.js";
 
 // ---------------------------------------------------------------------------
@@ -569,5 +569,28 @@ describe("isMainChatQuoteReply & main-chat quote-reply session keying", () => {
     };
     expect(deriveSessionKey(anchoredWake)).toBe("om_alert_root");
     expect(deriveSessionKey(anchoredWake, { groupLobbyChats: ["oc_group1"] })).toBe("lobby-oc_group1");
+  });
+
+  it("does not emit false 'Could not extract text' warnings for bare-@ empty text or pure attachment payloads, while still warning on unknown shapes", () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(
+        extractText({ ...base, content: JSON.stringify({ text: "" }) }),
+      ).toBe("");
+      expect(
+        extractText({ ...base, content: JSON.stringify({ text: "@_user_1" }) }),
+      ).toBe("");
+      expect(
+        extractText({ ...base, content: JSON.stringify({ image_key: "img_v3_123" }) }),
+      ).toBe("");
+      expect(warnSpy).not.toHaveBeenCalled();
+
+      expect(
+        extractText({ ...base, content: JSON.stringify({ unknown_field: 42 }) }),
+      ).toBe("");
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

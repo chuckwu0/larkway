@@ -3115,4 +3115,319 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
       { anchorId: "om_amb_bare_orig", finalText: "Checked and confirmed normal." },
     ]);
   });
+
+  it("surfaces Typing + placeholder card immediately at t=0 for solo 1-human+1-bot groups, and still recalls the card cleanly if the agent answers [SILENT]", async () => {
+    const runnerKey = `test-lobby-solo-surface-${Date.now()}`;
+    const workspacePath = join(rootDir, "ws_solo_surface");
+    const sessionsDir = join(workspacePath, "sessions");
+    const reposDir = join(workspacePath, "repos");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+
+    let callNo = 0;
+    let releaseFirst: (() => void) | undefined;
+    const firstRunning = new Promise<void>((resolve) => {
+      registerRunner(runnerKey, () => ({
+        run() {
+          callNo += 1;
+          const turn = callNo;
+          const events = (async function* (): AsyncGenerator<AgentStreamEvent> {
+            yield { type: "system_init", sessionId: "sess_solo_1", raw: {} };
+            if (turn === 1) {
+              resolve();
+              await new Promise<void>((r) => {
+                releaseFirst = r;
+              });
+              yield { type: "answer_snapshot", text: "Solo reply delivered.", raw: {} };
+            } else {
+              yield { type: "answer_snapshot", text: "[SILENT]", raw: {} };
+            }
+            yield { type: "result", stopReason: "SUCCESS", raw: {} };
+          })();
+          return {
+            events,
+            done: Promise.resolve({ exitCode: 0, interrupted: false, sessionId: "sess_solo_1" }),
+            kill: () => {},
+          };
+        },
+      }));
+    });
+
+    const reactionAdds: string[] = [];
+    const deletedMessages: string[] = [];
+    const recordedEvents: Array<{ appendPath?: string | string[] }> = [];
+    const { client, queue } = makeQueueClient([
+      {
+        message_id: "om_solo_msg_1",
+        chat_id: "oc_solo_pod",
+        chat_type: "group",
+        sender_id: "ou_owner",
+        content: JSON.stringify({ text: "What is our status?" }),
+        create_time: String(Date.now()),
+      },
+    ]);
+    client.addProcessingReaction = async (id: string) => {
+      reactionAdds.push(id);
+    };
+    client.getChatMemberCounts = async () => ({ userCount: 1, botCount: 1 });
+    client.deleteMessage = async (id: string) => {
+      deletedMessages.push(id);
+      return true;
+    };
+
+    const { cardRenderer, starts, finalized } = makeTrackingCards();
+    const store = await SessionStore.load(join(rootDir, "sessions_solo_surface.json"));
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      sessionStore: store,
+      recordRuntimeEvent: async (patch) => {
+        recordedEvents.push({ appendPath: patch.appendPath });
+      },
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: join(rootDir, "wt_solo_surface"),
+        agentWorkspacePath: workspacePath,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3100,
+        readOnly: false,
+      },
+      botConfig: {
+        id: "solo-agent",
+        name: "SoloAgent",
+        bot_open_id: "ou_bot",
+        backend: "antigravity",
+        runnerKey,
+        runtime: "agent_workspace",
+        model: "gemini-4-neon",
+        effort: "high",
+        group_lobby: {
+          chats: ["oc_solo_pod"],
+          model: "gemini-4-neon",
+          effort: "medium",
+          ambient: true,
+        },
+      },
+    });
+
+    const runPromise = handler.run();
+    await firstRunning;
+
+    // Immediately at t=0 (before answer): Typing added and 1-floor card popped!
+    expect(reactionAdds).toContain("om_solo_msg_1");
+    expect(starts).toEqual([
+      { anchorId: "om_solo_msg_1", replyInThread: false, threadId: "lobby-oc_solo_pod" },
+    ]);
+    releaseFirst?.();
+    for (let i = 0; i < 60 && finalized.length < 1; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    // Turn 2: unmentioned message where agent intentionally answers [SILENT] -> placeholder card recalled!
+    queue.push({
+      message_id: "om_solo_msg_2",
+      chat_id: "oc_solo_pod",
+      chat_type: "group",
+      sender_id: "ou_owner",
+      content: JSON.stringify({ text: "haha" }),
+      create_time: String(Date.now() + 20),
+    });
+    queue.close();
+    await runPromise;
+    await handler.whenAllTurnsSettled();
+
+    expect(finalized).toEqual([
+      { anchorId: "om_solo_msg_1", finalText: "Solo reply delivered." },
+    ]);
+    expect(deletedMessages).toHaveLength(1);
+    // Lobby turns never record 任务卡黑洞 noise
+    expect(
+      recordedEvents.some((e) =>
+        Array.isArray(e.appendPath)
+          ? e.appendPath.includes("任务卡黑洞")
+          : e.appendPath === "任务卡黑洞",
+      ),
+    ).toBe(false);
+  });
+
+  it("renders runtime footer notices for delayed steer wait and subagent liveness heartbeat without polluting final card text", async () => {
+    const runnerKey = `test-lobby-runtime-notices-${Date.now()}`;
+    const workspacePath = join(rootDir, "ws_runtime_notices");
+    const sessionsDir = join(workspacePath, "sessions");
+    const reposDir = join(workspacePath, "repos");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+
+    let releaseSteer: (() => void) | undefined;
+    let releaseTurn: (() => void) | undefined;
+    let emitSubagent: (() => void) | undefined;
+    let emitParentTool: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => {
+      registerRunner(runnerKey, () => ({
+        run() {
+          const events = (async function* (): AsyncGenerator<AgentStreamEvent> {
+            yield { type: "system_init", sessionId: "sess_notices", raw: {} };
+            resolve();
+            await new Promise<void>((r) => {
+              emitSubagent = r;
+            });
+            yield {
+              type: "raw",
+              raw: {
+                source: "transcript_tail_subagent",
+                subagentId: "sub_1",
+                bytes: 2048,
+                activeSubagents: 2,
+                observedAtMs: Date.UTC(2027, 0, 2, 16, 5, 0),
+              },
+            };
+            await new Promise<void>((r) => {
+              emitParentTool = r;
+            });
+            yield { type: "tool_use", toolName: "read_file", toolInput: { Path: "/tmp/a" }, raw: {} };
+            yield { type: "tool_result", raw: { ok: true } };
+            await new Promise<void>((r) => {
+              releaseTurn = r;
+            });
+            yield { type: "answer_snapshot", text: "Clean final result.", raw: {} };
+            yield { type: "result", stopReason: "SUCCESS", raw: {} };
+          })();
+          return {
+            events,
+            done: Promise.resolve({ exitCode: 0, interrupted: false, sessionId: "sess_notices" }),
+            kill: () => {},
+            steer: async () => {
+              await new Promise<void>((r) => {
+                releaseSteer = r;
+              });
+              return { status: "accepted", threadId: "sess_notices", turnId: "step-99" };
+            },
+          };
+        },
+      }));
+    });
+
+    const footerContents: string[] = [];
+    const finalTexts: string[] = [];
+    const fakeCardKitClient = {
+      async createCardReply() {
+        return { cardId: "card_1", messageId: "om_card_1", createTimings: { replyMs: 1, convertMs: 1 } };
+      },
+      async updateElement(_cardId: string, elementId: string, element: Record<string, unknown>) {
+        if (elementId === "footer_md" && typeof element["content"] === "string") {
+          footerContents.push(element["content"]);
+        }
+      },
+      async streamElementContent() {},
+      async createElements() {},
+      async updateCardEntity(_cardId: string, card: Record<string, unknown>) {
+        const body = card["body"] as { elements?: Array<{ content?: string }> } | undefined;
+        finalTexts.push(body?.elements?.map((e) => e.content ?? "").join("\n") ?? "");
+      },
+      async updateCardSettings() {},
+    };
+
+    const { client, queue } = makeQueueClient([
+      {
+        message_id: "om_topic_notice_root",
+        chat_id: "oc_notice_chat",
+        chat_type: "group",
+        sender_id: "ou_user1",
+        content: JSON.stringify({ text: "@_user_1 run heavy workflow" }),
+        mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "TeamAgent" }],
+        create_time: String(Date.now()),
+      },
+    ]);
+
+    const { cardRenderer } = makeTrackingCards();
+    const store = await SessionStore.load(join(rootDir, "sessions_runtime_notices.json"));
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      cardKitClient: fakeCardKitClient as never,
+      sessionStore: store,
+      steerWaitNoticeMs: 15,
+      subagentHeartbeatThrottleMs: 10,
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: join(rootDir, "wt_runtime_notices"),
+        agentWorkspacePath: workspacePath,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3100,
+        readOnly: false,
+      },
+      botConfig: {
+        id: "team-agent",
+        name: "TeamAgent",
+        bot_open_id: "ou_bot",
+        backend: "antigravity",
+        runnerKey,
+        runtime: "agent_workspace",
+        model: "gemini-4-neon",
+        effort: "high",
+        response_surface_prototype: {
+          enabled: true,
+          cardkit_streaming_enabled: true,
+          post_outbound_enabled: false,
+          kill_switch: false,
+          allow_agent_mentions: false,
+          allowed_chats: [],
+          allowed_threads: [],
+          denied_mention_open_ids: [],
+          allowed_mention_open_ids: [],
+        },
+      },
+    });
+
+    const runPromise = handler.run();
+    await started;
+
+    // 1. Subagent heartbeat arrives -> footer shows subagent liveness
+    emitSubagent?.();
+    for (let i = 0; i < 40 && !footerContents.some((c) => c.includes("后台子任务活跃中")); i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(footerContents.some((c) => c.includes("后台子任务活跃中（2 个子代理推进中"))).toBe(true);
+
+    // 2. Steer arrives while runner is busy -> after 15ms footer shows pending steer wait notice
+    queue.push({
+      message_id: "om_steer_wait_1",
+      chat_id: "oc_notice_chat",
+      chat_type: "group",
+      root_id: "om_topic_notice_root",
+      thread_id: "omt_notice_1",
+      sender_id: "ou_user1",
+      content: JSON.stringify({ text: "@_user_1 how is progress?" }),
+      mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "TeamAgent" }],
+      create_time: String(Date.now() + 20),
+    });
+    for (let i = 0; i < 50 && !footerContents.some((c) => c.includes("已收到 1 条追聊")); i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(footerContents.some((c) => c.includes("已收到 1 条追聊，待当前步骤/子任务边界自动并入"))).toBe(true);
+
+    // 3. Steer settles + parent resumes tool_use -> both runtime notices clear cleanly
+    releaseSteer?.();
+    emitParentTool?.();
+    for (let i = 0; i < 40 && !footerContents.some((c) => c === "努力回答中... · 已用 1 个工具"); i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(footerContents[footerContents.length - 1]).toBe("努力回答中... · 已用 1 个工具");
+
+    releaseTurn?.();
+    queue.close();
+    await runPromise;
+    await handler.whenAllTurnsSettled();
+
+    // Final card has zero runtime footer residue
+    expect(finalTexts.join("\n")).toContain("Clean final result.");
+    expect(finalTexts.join("\n")).not.toContain("已收到 1 条追聊");
+    expect(finalTexts.join("\n")).not.toContain("后台子任务活跃中");
+  });
 });

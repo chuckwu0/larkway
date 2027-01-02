@@ -26,6 +26,7 @@ import {
   effectivePrewarmProcess,
   createScheduleConfigReloader,
   createBotRuntimeConfigReloader,
+  createBotMemoryReloader,
 } from "./config/botLoader.js";
 import type { BotConfig, BotRuntimeConfigSlice } from "./config/botLoader.js";
 import {
@@ -58,6 +59,7 @@ import { createCachedRosterResolver } from "./lark/rosterResolver.js";
 import { checkWorkspacePermissionGrant } from "./agent/permissionGate.js";
 import {
   migrateRetiredContractLines,
+  projectRoleNotes,
   retiredContractBackupPath,
   retiredContractMigrationPath,
 } from "./agent/workspaceStore.js";
@@ -344,6 +346,7 @@ async function runV2Mode({
   ): {
     allowedChatIds: Set<string>;
     ambientChatIds?: Set<string>;
+    ambientThreads?: boolean;
     ambientAllowedBotSenders?: Set<string>;
     ambientPrefilter?: import("./lark/transport.js").LarkClientOptions["ambientPrefilter"];
     onAmbientSuperseded?: import("./lark/transport.js").LarkClientOptions["onAmbientSuperseded"];
@@ -534,6 +537,9 @@ async function runV2Mode({
     return {
       allowedChatIds,
       ...(ambientChatIds ? { ambientChatIds } : {}),
+      ...(ambientChatIds && cfg.group_lobby?.ambient_threads !== undefined
+        ? { ambientThreads: cfg.group_lobby.ambient_threads }
+        : {}),
       ...(ambientAllowedBotSenders ? { ambientAllowedBotSenders } : {}),
       ...(ambientPrefilter ? { ambientPrefilter } : {}),
       ...(onAmbientSuperseded ? { onAmbientSuperseded } : {}),
@@ -1299,11 +1305,45 @@ async function runV2Mode({
     const rawRuntimeReloader = createBotRuntimeConfigReloader(botsDirForReload, bot.id);
     // Prime baseline stat signature at startup so unchanged files emit no reload log.
     await rawRuntimeReloader();
+    const rawMemoryReloader =
+      bot.memory_file && !bot.workspace
+        ? createBotMemoryReloader(botsDirForReload, bot.memory_file)
+        : undefined;
+    if (rawMemoryReloader) {
+      // Prime baseline stat signature so unchanged memory files emit no reload log.
+      await rawMemoryReloader();
+    }
     let reloadInFlight: Promise<BotRuntimeConfigSlice | null> | null = null;
+    let memoryReloadInFlight: Promise<void> | null = null;
     // Forward references populated right below before any event or watcher runs.
     let handlerRef: BridgeHandler | undefined;
     let housekeepingRef: Housekeeping | undefined;
+    const refreshBotMemory = (): Promise<void> => {
+      if (!rawMemoryReloader) return Promise.resolve();
+      if (memoryReloadInFlight) return memoryReloadInFlight;
+      memoryReloadInFlight = (async () => {
+        const nextMemory = await rawMemoryReloader();
+        if (nextMemory === null) return;
+        const prevMemory = bot.agent_memory;
+        bot.agent_memory = nextMemory;
+        handlerRef?.applyAgentMemory(nextMemory);
+        if (bot.runtime === "agent_workspace" && !bot.workspace && agentWorkspacePath) {
+          const proj = await projectRoleNotes(agentWorkspacePath, nextMemory, prevMemory);
+          console.log(
+            `[larkway] bot "${bot.id}": hot-reprojected ${bot.memory_file} -> AGENTS.md (${proj})`,
+          );
+        } else {
+          console.log(`[larkway] bot "${bot.id}": hot-reloaded ${bot.memory_file}`);
+        }
+      })().finally(() => {
+        memoryReloadInFlight = null;
+      });
+      return memoryReloadInFlight;
+    };
     const refreshRuntimeConfig = (): Promise<BotRuntimeConfigSlice | null> => {
+      void refreshBotMemory().catch((err: unknown) => {
+        console.warn(`[larkway] bot "${bot.id}" memory hot-reload failed:`, err);
+      });
       if (reloadInFlight) return reloadInFlight;
       reloadInFlight = (async () => {
         const slice = await rawRuntimeReloader();
@@ -1951,7 +1991,7 @@ async function runV2Mode({
   try {
     if (existsSync(botsDirForReload)) {
       configWatchHandle = watch(botsDirForReload, (_eventType, filename) => {
-        if (filename && !/\.ya?ml$/i.test(String(filename))) return;
+        if (filename && !/\.(?:ya?ml|md)$/i.test(String(filename))) return;
         if (configWatchDebounce) clearTimeout(configWatchDebounce);
         configWatchDebounce = setTimeout(pollAllBotConfigs, 80);
         configWatchDebounce.unref?.();

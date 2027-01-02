@@ -1569,4 +1569,37 @@ group_lobby:
     await utimes(path.join(botsDir(), "team-bot.yaml"), future, future);
     expect(await reload()).toBeNull();
   });
+
+  it("parses group_lobby defer_surface / ambient_threads and hot-reloads memory_file via createBotMemoryReloader", async () => {
+    const { createBotRuntimeConfigReloader, createBotMemoryReloader } = await import("./botLoader.js");
+    const { rename, writeFile } = await import("node:fs/promises");
+    await createBotsDir();
+    await writeFile(path.join(botsDir(), "team-bot.memory.md"), "# Role v1\nInitial notes.\n", "utf-8");
+    await writeYaml(
+      "team-bot.yaml",
+      BASE_YAML + `
+memory_file: team-bot.memory.md
+group_lobby:
+  chats:
+    - oc_solo
+  ambient: true
+  defer_surface: false
+  ambient_threads: true
+`,
+    );
+
+    const reloadCfg = createBotRuntimeConfigReloader(botsDir(), "team-bot");
+    const slice = await reloadCfg();
+    expect(slice?.group_lobby?.defer_surface).toBe(false);
+    expect(slice?.group_lobby?.ambient_threads).toBe(true);
+
+    const reloadMem = createBotMemoryReloader(botsDir(), "team-bot.memory.md");
+    expect(await reloadMem()).toBe("# Role v1\nInitial notes.\n");
+    expect(await reloadMem()).toBeNull();
+
+    await writeFile(path.join(botsDir(), "team-bot.memory.md.tmp"), "# Role v2\nZero-blocking lobby.\n", "utf-8");
+    await rename(path.join(botsDir(), "team-bot.memory.md.tmp"), path.join(botsDir(), "team-bot.memory.md"));
+    expect(await reloadMem()).toBe("# Role v2\nZero-blocking lobby.\n");
+    expect(await reloadMem()).toBeNull();
+  });
 });

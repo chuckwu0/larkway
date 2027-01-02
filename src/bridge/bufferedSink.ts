@@ -291,6 +291,8 @@ export type IdleNoticeOpts = {
 export interface SurfaceSink extends EventSink<AgentStreamEvent> {
   markIdleWaiting(silentMs: number, opts?: IdleNoticeOpts): void;
   clearIdleWaiting(): void;
+  /** Optional runtime footer notice (e.g. subagent liveness heartbeat or pending steer wait). */
+  setRuntimeNotice?(text: string | undefined): void;
 }
 
 /**
@@ -305,6 +307,7 @@ export class BufferedSurface implements SurfaceSink {
   private readonly events = createSurfaceEventBuffer();
   private attached = false;
   private idleNotice: { silentMs: number; opts?: IdleNoticeOpts } | undefined;
+  private runtimeNotice: string | undefined;
 
   constructor(target: SurfaceSink) {
     this.target = target;
@@ -324,10 +327,24 @@ export class BufferedSurface implements SurfaceSink {
     else this.idleNotice = undefined;
   }
 
+  setRuntimeNotice(text: string | undefined): void {
+    if (this.attached) this.target.setRuntimeNotice?.(text);
+    else this.runtimeNotice = text;
+  }
+
   attach(): void {
     if (this.attached) return;
     this.attached = true;
     this.events.attach(this.target);
+    const runtimeNotice = this.runtimeNotice;
+    this.runtimeNotice = undefined;
+    if (runtimeNotice !== undefined) {
+      try {
+        this.target.setRuntimeNotice?.(runtimeNotice);
+      } catch {
+        /* best-effort runtime notice */
+      }
+    }
     const notice = this.idleNotice;
     this.idleNotice = undefined;
     if (!notice) return;

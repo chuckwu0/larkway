@@ -159,6 +159,7 @@ export function extractText(event: LarkMessageEvent): string {
   }
 
   let raw = "";
+  let recognizedTextField = false;
 
   // msg_type = "todo" (task share, 「发送任务到会话」): render the summary +
   // guid as text so downstream consumers (rootText capture, gap-fill preview,
@@ -172,10 +173,12 @@ export function extractText(event: LarkMessageEvent): string {
   // message_type = "text": { "text": "..." }
   if (typeof parsed["text"] === "string") {
     raw = parsed["text"];
+    recognizedTextField = true;
   }
   // message_type = "post": { "title": "...", "content": [[{tag, text}]] }
   else if (parsed["content"] !== undefined) {
     raw = extractPostText(parsed["content"]);
+    recognizedTextField = true;
   }
   // message_type = "post" with a top-level zh_cn / en_us locale key
   else {
@@ -183,11 +186,18 @@ export function extractText(event: LarkMessageEvent): string {
       parsed["zh_cn"] ?? parsed["en_us"] ?? parsed["zh_hk"] ?? parsed["ja_jp"];
     if (localeValue !== undefined) {
       raw = extractPostText(localeValue);
+      recognizedTextField = true;
     }
   }
 
-  // Last resort: stringify and warn
-  if (!raw) {
+  // Only warn on genuinely unrecognized content shapes — a valid bare `@bot`
+  // message (empty `text` after SDK mention stripping) or pure media/attachment
+  // message carries no plain text by design.
+  const hasAttachmentKey =
+    typeof parsed["image_key"] === "string" ||
+    typeof parsed["file_key"] === "string" ||
+    typeof parsed["audio_key"] === "string";
+  if (!raw && !recognizedTextField && !hasAttachmentKey) {
     console.warn(
       `[lark.message] Could not extract text from content for message_id=${event.message_id}; ` +
         "returning empty string."

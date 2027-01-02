@@ -284,7 +284,7 @@ export class AntigravityTranscriptTailer {
   private lastActivityAtMs = 0;
   private readonly trackedSubagents = new Map<
     string,
-    { filePath?: string; lastSize: number; lastMtimeMs: number }
+    { filePath?: string; lastSize: number; lastMtimeMs: number; lastObservedAtMs: number }
   >();
   private lastSwarmDirFingerprint = "";
   private swarmExistedAtSeed = false;
@@ -512,12 +512,13 @@ export class AntigravityTranscriptTailer {
       const oldest = this.trackedSubagents.keys().next().value;
       if (oldest !== undefined) this.trackedSubagents.delete(oldest);
     }
-    this.trackedSubagents.set(subagentId, { lastSize: 0, lastMtimeMs: 0 });
+    this.trackedSubagents.set(subagentId, { lastSize: 0, lastMtimeMs: 0, lastObservedAtMs: 0 });
   }
 
   private async pollSubagents(): Promise<number> {
     let emitted = 0;
     const nowMs = this.opts.now?.() ?? Date.now();
+    const recentActiveWindowMs = 120_000;
     for (const [subagentId, sub] of this.trackedSubagents) {
       if (this.stopped) break;
       try {
@@ -531,13 +532,22 @@ export class AntigravityTranscriptTailer {
         if (info.size > sub.lastSize || info.mtimeMs > sub.lastMtimeMs) {
           sub.lastSize = info.size;
           sub.lastMtimeMs = info.mtimeMs;
+          sub.lastObservedAtMs = nowMs;
           this.lastActivityAtMs = nowMs;
+          let activeSubagents = 0;
+          for (const entry of this.trackedSubagents.values()) {
+            if (entry.lastObservedAtMs > 0 && nowMs - entry.lastObservedAtMs <= recentActiveWindowMs) {
+              activeSubagents += 1;
+            }
+          }
           this.opts.onEvent({
             type: "raw",
             raw: {
               source: "transcript_tail_subagent",
               subagentId,
               bytes: info.size,
+              activeSubagents: Math.max(1, activeSubagents),
+              observedAtMs: nowMs,
             },
           });
           emitted += 1;

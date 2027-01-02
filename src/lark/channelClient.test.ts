@@ -5155,4 +5155,214 @@ describe("ChannelClient — CardKit 2.0 form_value parsing & question_form callb
       vi.resetModules();
     }
   });
+
+  it("auto-dispatches unmentioned in-topic replies in solo 1-human+1-bot groups and dedupes reflexive bare-@ follow-ups", async () => {
+    const listeners = new Map<string, Array<(p: unknown) => void>>();
+    const chatGet = vi.fn(async () => ({ code: 0, data: { user_count: "1", bot_count: "1" } }));
+    const fake = {
+      connect: vi.fn(async () => {}),
+      disconnect: vi.fn(async () => {}),
+      on(evt: string, fn: (p: unknown) => void) {
+        const list = listeners.get(evt) ?? [];
+        list.push(fn);
+        listeners.set(evt, list);
+      },
+      emit(evt: string, payload: unknown) {
+        for (const fn of listeners.get(evt) ?? []) fn(payload);
+      },
+      updateCard: vi.fn(async () => {}),
+      rawClient: {
+        im: { v1: { chat: { get: chatGet }, message: { reply: vi.fn() }, messageReaction: { create: vi.fn(), delete: vi.fn() } } },
+      },
+    };
+    vi.resetModules();
+    vi.doMock("@larksuiteoapi/node-sdk", () => ({ DefaultCache, createLarkChannel: () => fake }));
+    try {
+      const { ChannelClient } = await import("./channelClient.js");
+      const client = new ChannelClient({
+        allowedChatIds: new Set(["oc_solo"]),
+        ambientChatIds: new Set(["oc_solo"]),
+        botOpenId: "ou_bot",
+        appId: "cli_test",
+        appSecret: "secret",
+        connectGraceMs: 0,
+        openChatDiscoveryMs: 0,
+      });
+      const received: Array<{ id: string; text: string; rootId?: string }> = [];
+      const pump = (async () => {
+        for await (const ev of client.events()) {
+          received.push({ id: ev.message_id, text: ev.content, rootId: ev.root_id });
+        }
+      })();
+      for (let i = 0; i < 50 && !listeners.has("message"); i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      // Wait for boot-time warmChatMemberCounts to populate cache
+      await new Promise((r) => setTimeout(r, 20));
+      expect(await client.getChatMemberCounts("oc_solo")).toEqual({ userCount: 1, botCount: 1 });
+      // Cached: only one im.v1.chat.get call
+      expect(chatGet).toHaveBeenCalledTimes(1);
+
+      // Unmentioned reply inside an omt_* topic in a solo 1-human+1-bot group -> auto-dispatched!
+      fake.emit("message", {
+        messageId: "om_topic_reply_1",
+        chatId: "oc_solo",
+        chatType: "group",
+        threadId: "omt_topic_1",
+        rootId: "om_topic_root",
+        senderId: "ou_owner",
+        mentionedBot: false,
+        content: "Go with Plan C",
+        raw: {
+          message: {
+            message_id: "om_topic_reply_1",
+            chat_id: "oc_solo",
+            chat_type: "group",
+            thread_id: "omt_topic_1",
+            root_id: "om_topic_root",
+            content: JSON.stringify({ text: "Go with Plan C" }),
+          },
+          sender: { sender_type: "user", sender_id: { open_id: "ou_owner" } },
+        },
+      });
+      // Reflexive bare @bot 3s later in same topic -> deduped cleanly!
+      fake.emit("message", {
+        messageId: "om_topic_bare_at",
+        chatId: "oc_solo",
+        chatType: "group",
+        threadId: "omt_topic_1",
+        rootId: "om_topic_root",
+        senderId: "ou_owner",
+        mentionedBot: true,
+        content: "",
+        raw: {
+          message: {
+            message_id: "om_topic_bare_at",
+            chat_id: "oc_solo",
+            chat_type: "group",
+            thread_id: "omt_topic_1",
+            root_id: "om_topic_root",
+            content: JSON.stringify({ text: "@_user_1" }),
+            mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "SoloBot" }],
+          },
+          sender: { sender_type: "user", sender_id: { open_id: "ou_owner" } },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      await client.close();
+      await pump;
+
+      expect(received).toHaveLength(1);
+      expect(received[0]?.id).toBe("om_topic_reply_1");
+      expect(received[0]?.rootId).toBe("om_topic_root");
+      expect(JSON.parse(received[0]!.text).text).toBe("Go with Plan C");
+    } finally {
+      vi.doUnmock("@larksuiteoapi/node-sdk");
+      vi.resetModules();
+    }
+  });
+
+  it("drops unmentioned in-topic replies in multi-human groups, then inherits that text when the sender follows up with bare @bot within 15s", async () => {
+    const listeners = new Map<string, Array<(p: unknown) => void>>();
+    const chatGet = vi.fn(async () => ({ code: 0, data: { user_count: "8", bot_count: "1" } }));
+    const fake = {
+      connect: vi.fn(async () => {}),
+      disconnect: vi.fn(async () => {}),
+      on(evt: string, fn: (p: unknown) => void) {
+        const list = listeners.get(evt) ?? [];
+        list.push(fn);
+        listeners.set(evt, list);
+      },
+      emit(evt: string, payload: unknown) {
+        for (const fn of listeners.get(evt) ?? []) fn(payload);
+      },
+      updateCard: vi.fn(async () => {}),
+      rawClient: {
+        im: { v1: { chat: { get: chatGet }, message: { reply: vi.fn() }, messageReaction: { create: vi.fn(), delete: vi.fn() } } },
+      },
+    };
+    vi.resetModules();
+    vi.doMock("@larksuiteoapi/node-sdk", () => ({ DefaultCache, createLarkChannel: () => fake }));
+    try {
+      const { ChannelClient } = await import("./channelClient.js");
+      const client = new ChannelClient({
+        allowedChatIds: new Set(["oc_team"]),
+        ambientChatIds: new Set(["oc_team"]),
+        botOpenId: "ou_bot",
+        appId: "cli_test",
+        appSecret: "secret",
+        connectGraceMs: 0,
+        openChatDiscoveryMs: 0,
+      });
+      const received: Array<{ id: string; text: string }> = [];
+      const pump = (async () => {
+        for await (const ev of client.events()) {
+          received.push({ id: ev.message_id, text: JSON.parse(ev.content).text });
+        }
+      })();
+      for (let i = 0; i < 50 && !listeners.has("message"); i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Unmentioned reply in multi-human group topic -> NOT dispatched, but cached for 15s
+      fake.emit("message", {
+        messageId: "om_team_topic_1",
+        chatId: "oc_team",
+        chatType: "group",
+        threadId: "omt_team_1",
+        rootId: "om_team_root",
+        senderId: "ou_user1",
+        mentionedBot: false,
+        content: "Let us go with option C and include primary sources",
+        raw: {
+          message: {
+            message_id: "om_team_topic_1",
+            chat_id: "oc_team",
+            chat_type: "group",
+            thread_id: "omt_team_1",
+            root_id: "om_team_root",
+            content: JSON.stringify({ text: "Let us go with option C and include primary sources" }),
+          },
+          sender: { sender_type: "user", sender_id: { open_id: "ou_user1" } },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(received).toEqual([]);
+
+      // Sender realizes they forgot @bot and sends a bare @bot 8s later -> inherits exact text!
+      fake.emit("message", {
+        messageId: "om_team_bare_at",
+        chatId: "oc_team",
+        chatType: "group",
+        threadId: "omt_team_1",
+        rootId: "om_team_root",
+        senderId: "ou_user1",
+        mentionedBot: true,
+        content: "",
+        raw: {
+          message: {
+            message_id: "om_team_bare_at",
+            chat_id: "oc_team",
+            chat_type: "group",
+            thread_id: "omt_team_1",
+            root_id: "om_team_root",
+            content: JSON.stringify({ text: "@_user_1" }),
+            mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "TeamBot" }],
+          },
+          sender: { sender_type: "user", sender_id: { open_id: "ou_user1" } },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      await client.close();
+      await pump;
+
+      expect(received).toEqual([
+        { id: "om_team_bare_at", text: "Let us go with option C and include primary sources" },
+      ]);
+    } finally {
+      vi.doUnmock("@larksuiteoapi/node-sdk");
+      vi.resetModules();
+    }
+  });
 });

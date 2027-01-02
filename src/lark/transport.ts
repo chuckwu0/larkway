@@ -82,6 +82,12 @@ export interface LarkMessageEvent {
   [key: string]: unknown;
 }
 
+/** Cached Feishu group member counts returned by `im.v1.chat.get`. */
+export interface ChatMemberCounts {
+  userCount: number;
+  botCount: number;
+}
+
 /**
  * Minimal inbound-transport interface used by BridgeHandler/main. Both the
  * lark-cli-backed `LarkClient` and the Channel-SDK-backed `ChannelClient`
@@ -112,6 +118,11 @@ export interface InboundClient {
    * settles silently). Never throws; returns true only when recall succeeded.
    */
   deleteMessage?(messageId: string): Promise<boolean>;
+  /**
+   * Best-effort cached lookup of a group chat's human/bot member counts via
+   * Feishu `im.v1.chat.get`. Returns `null` when unavailable or unsupported.
+   */
+  getChatMemberCounts?(chatId: string): Promise<ChatMemberCounts | null>;
   /** Push a locally synthesized turn (e.g. topic_dispatches, task_comment, task_stall). */
   enqueueSyntheticEvent?(ev: LarkMessageEvent): void;
   acknowledgeMessage(messageId: string): void;
@@ -166,6 +177,12 @@ export interface LarkClientOptions {
    * may be delivered (all other groups still strictly require `@bot`).
    */
   ambientChatIds?: ReadonlySet<string>;
+  /**
+   * Controls unmentioned human replies inside `omt_*` topic threads of
+   * `ambientChatIds`: `true` enables them, `false` disables them, `undefined`
+   * auto-enables them ONLY for solo 1-human + 1-bot groups.
+   */
+  ambientThreads?: boolean;
   /**
    * Optional allowlist of external bot/app sender IDs (`ou_...` open_id in this
    * bot's app scope or `cli_...` app_id) whose unmentioned messages in

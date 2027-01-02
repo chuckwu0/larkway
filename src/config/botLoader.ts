@@ -599,6 +599,28 @@ export const BotConfigSchema = z.object({
         ])
         .optional(),
       /**
+       * Controls whether unmentioned messages in `group_lobby.chats` defer
+       * visual feedback (`Typing` reaction + streaming placeholder card) until
+       * sustained substantive work or real speech.
+       * - Omitted (default): auto — multi-person groups defer surface to avoid
+       *   `[SILENT]` noise, while solo 1-human + 1-bot groups (`user_count <= 1`
+       *   and `bot_count <= 1`) surface `Typing` + placeholder card at `t=0`.
+       * - `false`: always surface immediately at `t=0`.
+       * - `true`: always defer surface on unmentioned messages.
+       */
+      defer_surface: z.boolean().optional(),
+      /**
+       * Controls whether unmentioned human replies inside `omt_*` topic threads
+       * of `group_lobby.chats` (not `@`-mentioning another human/bot) are
+       * dispatched automatically.
+       * - Omitted (default): auto — enabled ONLY in solo 1-human + 1-bot groups
+       *   (`user_count <= 1 && bot_count <= 1`); multi-person groups still
+       *   require `@bot` inside `omt_*` threads (with 15s bare-`@` inheritance).
+       * - `true`: enable unmentioned in-topic replies in `group_lobby.chats`.
+       * - `false`: always require `@bot` inside `omt_*` threads.
+       */
+      ambient_threads: z.boolean().optional(),
+      /**
        * Implicit FN/FP feedback sampling (`<botDir>/ambient-feedback.jsonl`).
        * Defaults to enabled when `ambient: true`; set `false` to disable.
        */
@@ -1199,6 +1221,33 @@ export function createBotRuntimeConfigReloader(
         filePath = undefined;
         lastStatSig = undefined;
       }
+      return null;
+    }
+  };
+}
+
+/**
+ * Create a stat-guarded hot-reloader for a bot's `bots/<memory_file>` Markdown
+ * file so edits to role notes re-project into managed `AGENTS.md` without
+ * restarting the bridge.
+ */
+export function createBotMemoryReloader(
+  botsDir: string,
+  memoryFile: string,
+): () => Promise<string | null> {
+  const filePath = path.join(botsDir, memoryFile);
+  let lastStatSig: string | undefined;
+
+  return async () => {
+    try {
+      const st = await stat(filePath);
+      const statSig = `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+      if (lastStatSig !== undefined && statSig === lastStatSig) return null;
+      const content = await readFile(filePath, "utf-8");
+      lastStatSig = statSig;
+      return content;
+    } catch {
+      lastStatSig = undefined;
       return null;
     }
   };

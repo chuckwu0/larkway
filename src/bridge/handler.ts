@@ -698,6 +698,17 @@ export interface BridgeHandlerDeps {
    * turns after an unconfirmed runner exit. Defaults to a per-handler instance.
    */
   cleanupGuard?: UnconfirmedCleanupGuard;
+  /**
+   * Delay (ms) before showing a non-intrusive pending-steer waiting notice in
+   * the active card footer when `handle.steer()` is still awaiting a hook or
+   * step boundary. Defaults to `10_000`. Test seam.
+   */
+  steerWaitNoticeMs?: number;
+  /**
+   * Minimum interval (ms) between subagent liveness heartbeat footer refreshes
+   * driven by `transcript_tail_subagent` events. Defaults to `30_000`. Test seam.
+   */
+  subagentHeartbeatThrottleMs?: number;
 }
 
 /**
@@ -862,6 +873,7 @@ export class BridgeHandler {
         steerEvent: import("../lark/transport.js").LarkMessageEvent,
         opts?: { adoptExistingSteerReaction?: boolean },
       ) => boolean;
+      onSteerWaitingChange?: (delta: 1 | -1) => void;
     }
   >();
   private readonly inputDeliveries: InputDeliveryStore;
@@ -1030,6 +1042,15 @@ export class BridgeHandler {
     this.drainConcurrencyWaiters?.();
   }
 
+  /**
+   * Hot-update the in-memory L2 `agentMemory` fallback when `bots/<id>.memory.md`
+   * changes on disk (paired with `projectRoleNotes` re-projection into managed
+   * `AGENTS.md` in `main.ts`).
+   */
+  applyAgentMemory(content: string | undefined): void {
+    this.deps.agentMemory = content;
+  }
+
   private async refreshRuntimeConfig(): Promise<void> {
     if (!this.deps.reloadRuntimeConfig) return;
     try {
@@ -1100,9 +1121,37 @@ export class BridgeHandler {
     void this.deps.client.addProcessingReaction?.(event.message_id).catch(() => {});
     record.sentAt = new Date().toISOString();
     await this.inputDeliveries.put(record);
+    const steerWaitNoticeMs = this.deps.steerWaitNoticeMs ?? 10_000;
+    let steerWaitNotified = false;
+    let steerWaitTimer: ReturnType<typeof setTimeout> | undefined;
+    if (steerWaitNoticeMs >= 0 && active.onSteerWaitingChange) {
+      steerWaitTimer = setTimeout(() => {
+        steerWaitTimer = undefined;
+        steerWaitNotified = true;
+        try {
+          active.onSteerWaitingChange?.(1);
+        } catch {
+          /* best-effort runtime notice */
+        }
+      }, steerWaitNoticeMs);
+      steerWaitTimer.unref?.();
+    }
     let result: import("../agent/runner.js").SteerResult;
     try { result = await active.handle.steer(record.prompt); }
     catch { result = { status: "unknown", reason: "Native input delivery threw without a confirmed acknowledgement" }; }
+    finally {
+      if (steerWaitTimer) {
+        clearTimeout(steerWaitTimer);
+        steerWaitTimer = undefined;
+      }
+      if (steerWaitNotified) {
+        try {
+          active.onSteerWaitingChange?.(-1);
+        } catch {
+          /* best-effort runtime notice */
+        }
+      }
+    }
     // When an explicit `@bot` steer lands on an unmentioned deferred lobby turn,
     // immediately lift visual suppression (pop the streaming placeholder card
     // and upgrade the turn to explicit-response mode) and hand off ownership of
@@ -2819,8 +2868,21 @@ export class BridgeHandler {
     // card immediately at t=0; unmentioned ambient messages and silent-triage
     // wakes start with visual presence deferred (no Typing reaction flicker,
     // no placeholder card) until promoted by an explicit @bot steer, sustained
-    // substantive work, or real speech.
+    // substantive work, or real speech — EXCEPT in solo 1-human + 1-bot groups
+    // (or when `group_lobby.defer_surface: false`), where every message is
+    // unambiguously addressed to this bot.
     let deferLobbySurface = (isLobbySession && !explicitlyMentionedBot) || isSilentTriage;
+    if (deferLobbySurface && isLobbySession && !isSilentTriage) {
+      const deferConfig = this.deps.botConfig?.group_lobby?.defer_surface;
+      if (deferConfig === false) {
+        deferLobbySurface = false;
+      } else if (deferConfig !== true && this.deps.client.getChatMemberCounts) {
+        const counts = await this.deps.client.getChatMemberCounts(parsed.chatId).catch(() => null);
+        if (counts && counts.userCount <= 1 && counts.botCount <= 1) {
+          deferLobbySurface = false;
+        }
+      }
+    }
     let promotedByExplicitMention = false;
     let surfaceStarted = !deferLobbySurface;
 
@@ -3939,6 +4001,7 @@ export class BridgeHandler {
         },
         markIdleWaiting: (silentMs, idleOpts) => cardKitProgress?.markIdleWaiting(silentMs, idleOpts),
         clearIdleWaiting: () => cardKitProgress?.clearIdleWaiting(),
+        setRuntimeNotice: (notice) => cardKitProgress?.setRuntimeNotice?.(notice),
       });
       let lobbySurfaceCommitPromise: Promise<void> | undefined;
       const commitLobbySurface = (opts?: { force?: boolean; reason?: string }): Promise<void> => {
@@ -3983,6 +4046,23 @@ export class BridgeHandler {
       let latestTaskCardProgress = "";
       let latestPlanProgress = "";
       let latestSwarmProgress = "";
+      let pendingSteerWaitCount = 0;
+      let latestSubagentHeartbeat = "";
+      let lastSubagentHeartbeatAtMs = 0;
+      const subagentHeartbeatThrottleMs = this.deps.subagentHeartbeatThrottleMs ?? 30_000;
+      const syncRuntimeFooterNotice = (): void => {
+        if (!surfaceStarted) return;
+        const lines: string[] = [];
+        if (latestSubagentHeartbeat && !latestSwarmProgress) {
+          lines.push(latestSubagentHeartbeat);
+        }
+        if (pendingSteerWaitCount > 0) {
+          lines.push(
+            `💬 已收到 ${pendingSteerWaitCount} 条追聊，待当前步骤/子任务边界自动并入（立即中止可发 /stop）`,
+          );
+        }
+        surface.setRuntimeNotice(lines.length > 0 ? lines.join("\n") : undefined);
+      };
       const emitCombinedProgress = (): void => {
         const includeToolPlan =
           latestPlanProgress.length > 0 &&
@@ -5081,6 +5161,11 @@ export class BridgeHandler {
                   return false;
                 }
               : undefined,
+            onSteerWaitingChange: (delta: 1 | -1): void => {
+              if (agentRunCompleted || stoppedByUser) return;
+              pendingSteerWaitCount = Math.max(0, pendingSteerWaitCount + delta);
+              syncRuntimeFooterNotice();
+            },
           });
         }
 
@@ -5239,6 +5324,10 @@ export class BridgeHandler {
             // an unmatched tool_result (shouldn't happen, but non-fatal if it
             // does) can never go negative and permanently disable idle-kill.
             if (ev.type === "tool_use") {
+              if (latestSubagentHeartbeat) {
+                latestSubagentHeartbeat = "";
+                syncRuntimeFooterNotice();
+              }
               toolsInFlight += 1;
               toolUseTotalCount += 1;
               lastToolName = ev.toolName;
@@ -5298,7 +5387,41 @@ export class BridgeHandler {
               typeof (ev.raw as Record<string, unknown>).markdown === "string"
             ) {
               latestSwarmProgress = ((ev.raw as Record<string, unknown>).markdown as string).trim();
+              if (latestSubagentHeartbeat) {
+                latestSubagentHeartbeat = "";
+                syncRuntimeFooterNotice();
+              }
               emitCombinedProgress();
+            } else if (
+              ev.type === "raw" &&
+              ev.raw !== null &&
+              typeof ev.raw === "object" &&
+              (ev.raw as Record<string, unknown>).source === "transcript_tail_subagent" &&
+              !latestSwarmProgress &&
+              surfaceStarted
+            ) {
+              const nowMs = Date.now();
+              if (
+                lastSubagentHeartbeatAtMs === 0 ||
+                nowMs - lastSubagentHeartbeatAtMs >= subagentHeartbeatThrottleMs
+              ) {
+                lastSubagentHeartbeatAtMs = nowMs;
+                const rawObj = ev.raw as Record<string, unknown>;
+                const activeCount =
+                  typeof rawObj.activeSubagents === "number" && rawObj.activeSubagents > 0
+                    ? Math.trunc(rawObj.activeSubagents)
+                    : 1;
+                const observedAtMs =
+                  typeof rawObj.observedAtMs === "number" && Number.isFinite(rawObj.observedAtMs)
+                    ? rawObj.observedAtMs
+                    : nowMs;
+                const dt = new Date(observedAtMs);
+                const hh = String(dt.getHours()).padStart(2, "0");
+                const mm = String(dt.getMinutes()).padStart(2, "0");
+                latestSubagentHeartbeat =
+                  `🔄 后台子任务活跃中（${activeCount} 个子代理推进中，最近更新 ${hh}:${mm}）`;
+                syncRuntimeFooterNotice();
+              }
             }
             if (
               !(
@@ -5319,6 +5442,10 @@ export class BridgeHandler {
             }
             if (ev.type === "result") resultEvent = ev;
             if ((ev.type === "answer_delta" || ev.type === "answer_snapshot") && ev.text.trim()) {
+              if (latestSubagentHeartbeat) {
+                latestSubagentHeartbeat = "";
+                syncRuntimeFooterNotice();
+              }
               firstAnswerAt ??= Date.now();
               // CRITICAL: only commit early on streaming `answer_delta` — NEVER on
               // terminal `answer_snapshot`! Antigravity CLI always emits a 1-line
@@ -6572,7 +6699,7 @@ export class BridgeHandler {
           // the visible card.
           if (
             isLobbySession &&
-            (!deferLobbySurface || explicitlyMentionedBot || promotedByExplicitMention) &&
+            (explicitlyMentionedBot || promotedByExplicitMention) &&
             success &&
             !hasTopicDispatches &&
             isSilentLobbyAnswerText(effectiveSanitizedBody)
@@ -6951,7 +7078,7 @@ export class BridgeHandler {
               await this.deps.client.addMessageReaction?.(messageId, reportedState.react_emoji);
             }
             const lobbyWantsSilentSettlement =
-              deferLobbySurface &&
+              (deferLobbySurface || isLobbySession) &&
               !explicitlyMentionedBot &&
               !promotedByExplicitMention &&
               success &&
@@ -7357,7 +7484,7 @@ export class BridgeHandler {
           {
             const turnsSoFar = (existing?.turnCount ?? 0) + 1;
             const stillNoCard = !(this.deps.taskHandleClaimedLookup?.(threadId) ?? false);
-            if (stillNoCard && turnsSoFar >= TASK_CARD_BLACKHOLE_TURNS) {
+            if (!isLobbySession && stillNoCard && turnsSoFar >= TASK_CARD_BLACKHOLE_TURNS) {
               await recordEvent({
                 status: "running",
                 appendPath: "任务卡黑洞",

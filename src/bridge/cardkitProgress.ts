@@ -102,6 +102,12 @@ export interface CardKitProgressHandle {
   ): void;
   /** Silence ended — restore the normal progress status line. */
   clearIdleWaiting(): void;
+  /**
+   * Optional runtime footer notice (e.g. subagent liveness heartbeat or
+   * pending steer waiting indicator). Rendered in the streaming footer only
+   * and discarded automatically on finalize.
+   */
+  setRuntimeNotice?(text: string | undefined): void;
 }
 
 export interface CreateCardKitProgressHandleOpts {
@@ -304,6 +310,8 @@ class LiveCardKitProgressHandle implements CardKitProgressHandle {
   private readonly finalFailureSalvageBudgetMs: number;
   private answerBuffer = "";
   private progressBuffer = "";
+  private runtimeNotice: string | undefined;
+  private lastIdleWaitingText: string | undefined;
   /**
    * WP-4: the answer text the card is known to show — what the last successful
    * createElements / streamElementContent carried. A patch whose buffer still
@@ -421,7 +429,7 @@ class LiveCardKitProgressHandle implements CardKitProgressHandle {
     if (this.cotDetail) this.handleCot(event);
     if (event.type === "tool_use") {
       this.recordToolUse();
-      this.patchStatus(toolStatusText(this.metrics.toolUseCount, this.statusSuffix));
+      this.patchStatus(this.formatStatusLine(toolStatusText(this.metrics.toolUseCount, this.statusSuffix)));
       return;
     }
     if (event.type === "answer_delta") {
@@ -583,6 +591,11 @@ class LiveCardKitProgressHandle implements CardKitProgressHandle {
     this.cotErrored = true;
   }
 
+  private formatStatusLine(base: string): string {
+    const notice = this.runtimeNotice?.trim();
+    return notice ? `${base}\n${notice}` : base;
+  }
+
   markIdleWaiting(
     silentMs: number,
     opts?: {
@@ -599,26 +612,39 @@ class LiveCardKitProgressHandle implements CardKitProgressHandle {
     // whether a bubble actually exists right now. Inferring it here from
     // `cotDetail === undefined` was wrong for `cot: "off"` (no panel AND no
     // bubble) and for a failed bubble create (independent review 2026-07-28).
-    this.patchStatus(
-      idleWaitingStatusText(
-        silentMs,
-        this.metrics.toolUseCount,
-        opts?.hasBubble === true,
-        opts?.toolInFlight === true,
-        opts?.toolName,
-        opts?.processSummary,
-        opts?.stallReason,
-      ),
+    const baseText = idleWaitingStatusText(
+      silentMs,
+      this.metrics.toolUseCount,
+      opts?.hasBubble === true,
+      opts?.toolInFlight === true,
+      opts?.toolName,
+      opts?.processSummary,
+      opts?.stallReason,
     );
+    this.lastIdleWaitingText = baseText;
+    this.patchStatus(this.formatStatusLine(baseText));
   }
 
   clearIdleWaiting(): void {
     if (this.closed || !this.idleWaiting) return;
     this.idleWaiting = false;
+    this.lastIdleWaitingText = undefined;
     // Back to the normal line. Repatched explicitly because the answer path
     // patches the ANSWER element, not the footer — without this a turn that
     // resumes with pure token output would keep showing 仍在等待 to the end.
-    this.patchStatus(toolStatusText(this.metrics.toolUseCount, this.statusSuffix));
+    this.patchStatus(this.formatStatusLine(toolStatusText(this.metrics.toolUseCount, this.statusSuffix)));
+  }
+
+  setRuntimeNotice(text: string | undefined): void {
+    if (this.closed) return;
+    const normalized = text?.trim() || undefined;
+    if (normalized === this.runtimeNotice) return;
+    this.runtimeNotice = normalized;
+    const base =
+      this.idleWaiting && this.lastIdleWaitingText
+        ? this.lastIdleWaitingText
+        : toolStatusText(this.metrics.toolUseCount, this.statusSuffix);
+    this.patchStatus(this.formatStatusLine(base));
   }
 
   // ── COT-in-card (方案 B) ────────────────────────────────────────────────

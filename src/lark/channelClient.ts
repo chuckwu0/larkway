@@ -27,7 +27,7 @@ import { execFile as execFileCallback } from "node:child_process";
 import { mkdir, readFile, writeFile, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import type { LarkMessageEvent, LarkClientOptions } from "./transport.js";
+import type { ChatMemberCounts, LarkMessageEvent, LarkClientOptions } from "./transport.js";
 import { AsyncQueue, larkEpochMs } from "./transport.js";
 import { ChannelCardClient, type OutboundLarkChannel } from "./channelCardClient.js";
 import {
@@ -88,6 +88,10 @@ const MAX_MESSAGE_ATTEMPTS = 5;
 const OPEN_CHAT_DISCOVERY_LOOKBACK_BUFFER_MS = 30_000;
 const OPEN_CHAT_DISCOVERY_BOOTSTRAP_LOOKBACK_MS = 30 * 60 * 1000;
 const PROCESSING_REACTION_EMOJI = "Typing";
+const CHAT_MEMBER_COUNTS_TTL_MS = 10 * 60_000;
+const CHAT_MEMBER_COUNTS_NEG_TTL_MS = 60_000;
+const CHAT_MEMBER_COUNTS_TIMEOUT_MS = 1_500;
+const RECENT_THREAD_TEXT_LIMIT = 200;
 /**
  * Upper bound close() waits for ⏳ reaction round trips still in flight. Those
  * calls no longer block the turn (see {@link ChannelClient.addProcessingReaction}),
@@ -1224,6 +1228,14 @@ export class ChannelClient {
   private readonly pendingAmbientBySender = new Map<string, PendingAmbientEntry>();
   /** Short-window (15s) recent ambient messages per-(chatId, senderId) for explicit-@ dedup & bare-@ inheritance. */
   private readonly recentAmbientBySender = new Map<string, RecentAmbientEntry>();
+  /** Short-window (15s) recent unmentioned in-topic messages per-(chatId, threadId, senderId) for bare-@ inheritance & solo-thread dedup. */
+  private readonly recentThreadTextBySender = new Map<string, RecentAmbientEntry>();
+  /** Cached Feishu group member counts (`im.v1.chat.get`) for solo 1-human + 1-bot detection. */
+  private readonly chatMemberCountsCache = new Map<
+    string,
+    { counts: ChatMemberCounts | null; fetchedAt: number }
+  >();
+  private readonly chatMemberCountsInflight = new Map<string, Promise<ChatMemberCounts | null>>();
   /**
    * Per-message (re-)dispatch counter for the poison-message guard. Incremented
    * ONCE per dispatch — every time a message_id is pushed onto the inbound
@@ -1494,6 +1506,7 @@ export class ChannelClient {
   updateInboundConfig(patch: {
     allowedChatIds: Set<string>;
     ambientChatIds?: Set<string>;
+    ambientThreads?: boolean;
     ambientAllowedBotSenders?: Set<string>;
     ambientPrefilter?: LarkClientOptions["ambientPrefilter"];
     onAmbientSuperseded?: LarkClientOptions["onAmbientSuperseded"];
@@ -1505,6 +1518,7 @@ export class ChannelClient {
   }): void {
     this.opts.allowedChatIds = patch.allowedChatIds;
     this.opts.ambientChatIds = patch.ambientChatIds;
+    this.opts.ambientThreads = patch.ambientThreads;
     this.opts.ambientAllowedBotSenders = patch.ambientAllowedBotSenders;
     this.opts.ambientPrefilter = patch.ambientPrefilter;
     this.opts.onAmbientSuperseded = patch.onAmbientSuperseded;
@@ -1524,6 +1538,9 @@ export class ChannelClient {
       requireMention: !hasAmbient,
       groupAllowlist,
     });
+    if (this.connected && patch.ambientChatIds) {
+      this.warmChatMemberCounts(patch.ambientChatIds);
+    }
   }
 
   /**
@@ -1678,7 +1695,8 @@ export class ChannelClient {
           // Cross-channel dedup & bare-@ inheritance in upgraded main-chat lobby:
           // prevents "unmentioned question → user fears no reply → sends bare @bot
           // or repeats question with @bot → 2-3 colliding cards".
-          if (liveAmbientChats!.has(ev.chat_id) && realTopicThreadId(ev.thread_id) === undefined) {
+          const mentionTopicThreadId = realTopicThreadId(ev.thread_id);
+          if (liveAmbientChats!.has(ev.chat_id) && mentionTopicThreadId === undefined) {
             const senderId = senderIdString(ev);
             if (senderId) {
               try {
@@ -1751,6 +1769,40 @@ export class ChannelClient {
                     /* best-effort surface promotion hook */
                   }
                   return;
+                }
+              }
+            }
+          } else if (liveAmbientChats!.has(ev.chat_id) && mentionTopicThreadId !== undefined) {
+            // In-topic 15s bare-@ inheritance & solo-thread dedup: when a user
+            // replies inside an `omt_*` topic without `@bot` and follows up with
+            // a bare `@bot` within 15s, inherit their prior message text instead
+            // of dispatching an empty turn (or dedupe if already auto-dispatched).
+            const senderId = senderIdString(ev);
+            if (senderId) {
+              const threadSenderKey = `${ev.chat_id}:${mentionTopicThreadId}:${senderId}`;
+              const recent = this.recentThreadTextBySender.get(threadSenderKey);
+              if (recent && wsAt - recent.arrivedAt <= AMBIENT_FOLLOWUP_WINDOW_MS) {
+                const explicitText = extractText(ev).trim();
+                if (explicitText.length === 0) {
+                  if (recent.dispatched) {
+                    this.seenMessageIds.add(ev.message_id);
+                    this.recentThreadTextBySender.delete(threadSenderKey);
+                    log(
+                      `deduped bare @ in-thread follow-up message_id=${ev.message_id} ` +
+                        `(already dispatched thread message_id=${recent.messageId})`,
+                    );
+                    return;
+                  }
+                  if (recent.text.length > 0) {
+                    outboundEv = {
+                      ...ev,
+                      content: applyMergedPrefilterText(ev.content, recent.text),
+                    };
+                    this.recentThreadTextBySender.delete(threadSenderKey);
+                    log(
+                      `inherited prior in-thread text (${recent.messageId}) into bare @ message_id=${ev.message_id}`,
+                    );
+                  }
                 }
               }
             }
@@ -1829,10 +1881,86 @@ export class ChannelClient {
             return;
           }
           // Ambient discovery monitors main-chat discussions (including main-chat
-          // quote-replies without an omt_* thread); unmentioned chatter inside
-          // real omt_* sub-threads stays ignored unless explicitly @-mentioned.
-          if (realTopicThreadId(ev.thread_id) !== undefined) {
-            return;
+          // quote-replies without an omt_* thread). Inside real `omt_*` sub-threads:
+          //   - Always cache the human sender's unmentioned text for 15s so a
+          //     follow-up bare `@bot` inherits it instead of sending an empty turn.
+          //   - Auto-dispatch ONLY when `ambientThreads === true` OR (default auto)
+          //     this is a solo 1-human + 1-bot group (`user_count <= 1 && bot_count <= 1`),
+          //     where the bot is unambiguously the sole recipient.
+          const unmentionedTopicThreadId = realTopicThreadId(ev.thread_id);
+          if (unmentionedTopicThreadId !== undefined) {
+            const senderId = !senderIsBot ? senderIdString(ev) : "";
+            const threadSenderKey = senderId
+              ? `${ev.chat_id}:${unmentionedTopicThreadId}:${senderId}`
+              : "";
+            const threadText = threadSenderKey ? extractText(ev).trim() : "";
+            if (threadSenderKey && threadText.length > 0) {
+              this.rememberRecentThreadText(threadSenderKey, {
+                messageId: ev.message_id,
+                text: threadText,
+                arrivedAt: wsAt,
+                dispatched: false,
+              });
+            }
+            if (senderIsBot || this.opts.ambientThreads === false) {
+              return;
+            }
+            const dispatchSoloOrAmbientThread = (reasonTag: string): void => {
+              this.noteSeenChat(
+                ev.chat_id,
+                typeof ev.chat_type === "string" && ev.chat_type.length > 0 ? ev.chat_type : undefined,
+              );
+              if (this.seenMessageIds.has(ev.message_id) || this.inFlightMessageIds.has(ev.message_id)) {
+                return;
+              }
+              if (threadSenderKey && threadText.length > 0) {
+                this.rememberRecentThreadText(threadSenderKey, {
+                  messageId: ev.message_id,
+                  text: threadText,
+                  arrivedAt: Date.now(),
+                  dispatched: true,
+                });
+              }
+              this.inFlightMessageIds.add(ev.message_id);
+              this.noteInFlightMeta(ev);
+              this.noteDispatchAttempt(ev.message_id);
+              log(`dispatching (${reasonTag}): message_id=${ev.message_id} thread=${ev.thread_id ?? "?"}`);
+              this.queue.push({ ...ev, ws_at: wsAt });
+            };
+            if (this.opts.ambientThreads === true) {
+              if (!this.opts.ambientPrefilter) {
+                dispatchSoloOrAmbientThread("ambient-thread");
+                return;
+              }
+              // Fall through to the shared ambientPrefilter path below when explicitly enabled.
+            } else {
+              const cachedSolo = this.isSoloHumanBotChatCached(ev.chat_id);
+              if (cachedSolo === false) {
+                return;
+              }
+              if (cachedSolo === true) {
+                dispatchSoloOrAmbientThread("solo-thread");
+                return;
+              }
+              if (
+                this.seenMessageIds.has(ev.message_id) ||
+                this.inFlightMessageIds.has(ev.message_id) ||
+                this.ambientFilteringIds.has(ev.message_id)
+              ) {
+                return;
+              }
+              this.ambientFilteringIds.add(ev.message_id);
+              void this.getChatMemberCounts(ev.chat_id)
+                .catch(() => null)
+                .then((counts) => {
+                  this.ambientFilteringIds.delete(ev.message_id);
+                  if (this.closed) return;
+                  if (counts && counts.userCount <= 1 && counts.botCount <= 1) {
+                    dispatchSoloOrAmbientThread("solo-thread");
+                  }
+                });
+              return;
+            }
           }
           this.noteSeenChat(
             ev.chat_id,
@@ -1943,6 +2071,14 @@ export class ChannelClient {
                     : ev;
                 if (senderKey) {
                   this.recentAmbientBySender.set(senderKey, {
+                    messageId: deliveredEv.message_id,
+                    text: extractText(deliveredEv).trim() || ambientText,
+                    arrivedAt: Date.now(),
+                    dispatched: true,
+                  });
+                }
+                if (unmentionedTopicThreadId !== undefined && senderId) {
+                  this.rememberRecentThreadText(`${ev.chat_id}:${unmentionedTopicThreadId}:${senderId}`, {
                     messageId: deliveredEv.message_id,
                     text: extractText(deliveredEv).trim() || ambientText,
                     arrivedAt: Date.now(),
@@ -2072,6 +2208,9 @@ export class ChannelClient {
     this.startLivenessSampler(log);
     this.startOpenChatDiscovery(log);
     this.startUnresolvedReplayTimer(log);
+    if (this.opts.ambientChatIds && this.opts.ambientChatIds.size > 0) {
+      this.warmChatMemberCounts(this.opts.ambientChatIds);
+    }
   }
 
   /**
@@ -3329,6 +3468,106 @@ export class ChannelClient {
       );
       return false;
     }
+  }
+
+  private rememberRecentThreadText(key: string, entry: RecentAmbientEntry): void {
+    const now = Date.now();
+    if (this.recentThreadTextBySender.size >= RECENT_THREAD_TEXT_LIMIT) {
+      for (const [k, v] of this.recentThreadTextBySender) {
+        if (now - v.arrivedAt > AMBIENT_FOLLOWUP_WINDOW_MS) {
+          this.recentThreadTextBySender.delete(k);
+        }
+      }
+      if (this.recentThreadTextBySender.size >= RECENT_THREAD_TEXT_LIMIT) {
+        const oldest = this.recentThreadTextBySender.keys().next().value;
+        if (oldest !== undefined) this.recentThreadTextBySender.delete(oldest);
+      }
+    }
+    this.recentThreadTextBySender.set(key, entry);
+  }
+
+  private isSoloHumanBotChatCached(chatId: string): boolean | undefined {
+    const entry = this.chatMemberCountsCache.get(chatId);
+    if (!entry) return undefined;
+    const ttl = entry.counts !== null ? CHAT_MEMBER_COUNTS_TTL_MS : CHAT_MEMBER_COUNTS_NEG_TTL_MS;
+    if (Date.now() - entry.fetchedAt > ttl) return undefined;
+    if (!entry.counts) return false;
+    return entry.counts.userCount <= 1 && entry.counts.botCount <= 1;
+  }
+
+  private warmChatMemberCounts(chatIds: ReadonlySet<string>): void {
+    for (const chatId of chatIds) {
+      if (chatId.startsWith("oc_")) {
+        void this.getChatMemberCounts(chatId).catch(() => null);
+      }
+    }
+  }
+
+  /**
+   * Best-effort cached lookup of a group's human/bot member counts via Feishu
+   * `im.v1.chat.get`. Used to auto-detect solo 1-human + 1-bot groups so
+   * unmentioned messages surface immediately and in-topic replies do not need
+   * redundant `@bot`. Never throws; returns `null` when unavailable.
+   */
+  async getChatMemberCounts(chatId: string): Promise<ChatMemberCounts | null> {
+    if (!chatId || !chatId.startsWith("oc_")) return null;
+    const cached = this.chatMemberCountsCache.get(chatId);
+    if (cached) {
+      const ttl = cached.counts !== null ? CHAT_MEMBER_COUNTS_TTL_MS : CHAT_MEMBER_COUNTS_NEG_TTL_MS;
+      if (Date.now() - cached.fetchedAt <= ttl) return cached.counts;
+    }
+    const inflight = this.chatMemberCountsInflight.get(chatId);
+    if (inflight) return inflight;
+
+    const channel = this.channel;
+    const chatApi = (
+      channel?.rawClient?.im?.v1 as
+        | { chat?: { get?: (req: { path: { chat_id: string } }) => Promise<unknown> } }
+        | undefined
+    )?.chat;
+    if (!channel || typeof chatApi?.get !== "function") return null;
+
+    const promise = (async (): Promise<ChatMemberCounts | null> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const res = await Promise.race([
+          chatApi.get!.call(chatApi, { path: { chat_id: chatId } }),
+          new Promise<null>((resolve) => {
+            timer = setTimeout(() => resolve(null), CHAT_MEMBER_COUNTS_TIMEOUT_MS);
+            timer.unref?.();
+          }),
+        ]);
+        if (!res || typeof res !== "object") {
+          this.chatMemberCountsCache.set(chatId, { counts: null, fetchedAt: Date.now() });
+          return null;
+        }
+        const rec = res as Record<string, unknown>;
+        if (typeof rec["code"] === "number" && rec["code"] !== 0) {
+          this.chatMemberCountsCache.set(chatId, { counts: null, fetchedAt: Date.now() });
+          return null;
+        }
+        const data = (rec["data"] && typeof rec["data"] === "object"
+          ? rec["data"]
+          : rec) as Record<string, unknown>;
+        const userCount = Number(data["user_count"]);
+        const botCount = Number(data["bot_count"]);
+        if (!Number.isFinite(userCount) || !Number.isFinite(botCount) || userCount < 0 || botCount < 0) {
+          this.chatMemberCountsCache.set(chatId, { counts: null, fetchedAt: Date.now() });
+          return null;
+        }
+        const counts: ChatMemberCounts = { userCount, botCount };
+        this.chatMemberCountsCache.set(chatId, { counts, fetchedAt: Date.now() });
+        return counts;
+      } catch {
+        this.chatMemberCountsCache.set(chatId, { counts: null, fetchedAt: Date.now() });
+        return null;
+      } finally {
+        if (timer) clearTimeout(timer);
+        this.chatMemberCountsInflight.delete(chatId);
+      }
+    })();
+    this.chatMemberCountsInflight.set(chatId, promise);
+    return promise;
   }
 
   private trackReactionOp(op: Promise<unknown>): void {
