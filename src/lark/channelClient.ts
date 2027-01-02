@@ -1500,6 +1500,7 @@ export class ChannelClient {
     onAmbientAbsorbed?: LarkClientOptions["onAmbientAbsorbed"];
     onAmbientDropped?: LarkClientOptions["onAmbientDropped"];
     onExplicitBotMention?: LarkClientOptions["onExplicitBotMention"];
+    onAmbientDedupedByExplicitMention?: LarkClientOptions["onAmbientDedupedByExplicitMention"];
     onMessageReaction?: LarkClientOptions["onMessageReaction"];
   }): void {
     this.opts.allowedChatIds = patch.allowedChatIds;
@@ -1510,6 +1511,7 @@ export class ChannelClient {
     this.opts.onAmbientAbsorbed = patch.onAmbientAbsorbed;
     this.opts.onAmbientDropped = patch.onAmbientDropped;
     this.opts.onExplicitBotMention = patch.onExplicitBotMention;
+    this.opts.onAmbientDedupedByExplicitMention = patch.onAmbientDedupedByExplicitMention;
     this.opts.onMessageReaction = patch.onMessageReaction;
     const hasAmbient = (patch.ambientChatIds?.size ?? 0) > 0;
     const groupAllowlist =
@@ -1713,6 +1715,14 @@ export class ChannelClient {
                       `deduped bare @ follow-up message_id=${ev.message_id} ` +
                         `(already dispatched ambient message_id=${recent.messageId})`,
                     );
+                    try {
+                      this.opts.onAmbientDedupedByExplicitMention?.({
+                        event: ev,
+                        originalMessageId: recent.messageId,
+                      });
+                    } catch {
+                      /* best-effort surface promotion hook */
+                    }
                     return;
                   }
                   if (recent.text.length > 0) {
@@ -1732,6 +1742,14 @@ export class ChannelClient {
                     `deduped near-duplicate @ resend message_id=${ev.message_id} ` +
                       `(already dispatched ambient message_id=${recent.messageId})`,
                   );
+                  try {
+                    this.opts.onAmbientDedupedByExplicitMention?.({
+                      event: ev,
+                      originalMessageId: recent.messageId,
+                    });
+                  } catch {
+                    /* best-effort surface promotion hook */
+                  }
                   return;
                 }
               }
@@ -3271,6 +3289,46 @@ export class ChannelClient {
       });
     this.trackReactionOp(op);
     await op;
+  }
+
+  /**
+   * Best-effort recall of a bot-sent message via Feishu `im.v1.message.delete`.
+   * Used to cleanly withdraw an early deferred lobby placeholder card if an
+   * unmentioned ambient turn still concludes silently. Never throws.
+   */
+  async deleteMessage(messageId: string): Promise<boolean> {
+    if (!messageId || messageId.startsWith("synthetic-")) return false;
+    const channel = this.channel;
+    const deleteFn = channel?.rawClient?.im?.v1?.message?.delete;
+    if (!channel || typeof deleteFn !== "function") return false;
+    const startedAt = Date.now();
+    try {
+      const res = await deleteFn.call(channel.rawClient.im.v1.message, {
+        path: { message_id: messageId },
+      });
+      if (
+        res &&
+        typeof res === "object" &&
+        "code" in res &&
+        typeof res.code === "number" &&
+        res.code !== 0
+      ) {
+        console.warn(
+          `[channel.client] delete message failed for ${messageId} code=${res.code} msg=${String(res.msg ?? "")} ms=${Date.now() - startedAt}`,
+        );
+        return false;
+      }
+      console.info(
+        `[channel.client] message deleted message=${messageId} ms=${Date.now() - startedAt}`,
+      );
+      return true;
+    } catch (err) {
+      console.warn(
+        `[channel.client] delete message failed for ${messageId} after ${Date.now() - startedAt}ms: ` +
+          `${err instanceof Error ? err.message : String(err)}`,
+      );
+      return false;
+    }
   }
 
   private trackReactionOp(op: Promise<unknown>): void {

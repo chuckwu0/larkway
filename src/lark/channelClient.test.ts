@@ -5013,4 +5013,146 @@ describe("ChannelClient — CardKit 2.0 form_value parsing & question_form callb
     expect(installQuestionFormResubmitAllowance(null)).toBe(false);
     expect(installQuestionFormResubmitAllowance({})).toBe(false);
   });
+
+  it("deleteMessage calls rawClient.im.v1.message.delete and fails closed on non-zero code, throws, or synthetic ids", async () => {
+    const deletedIds: string[] = [];
+    let nextResult: { code?: number; msg?: string } | Error = { code: 0 };
+    const fakeChannel = {
+      botIdentity: { openId: "ou_bot", name: "TestBot" },
+      on() {},
+      async connect() {},
+      async disconnect() {},
+      async updateCard() {},
+      rawClient: {
+        im: {
+          v1: {
+            message: {
+              async reply() { return { data: {} }; },
+              async delete(payload: { path: { message_id: string } }) {
+                deletedIds.push(payload.path.message_id);
+                if (nextResult instanceof Error) throw nextResult;
+                return nextResult;
+              },
+            },
+            messageReaction: {
+              async create() { return { data: { reaction_id: "r1" } }; },
+              async delete() {},
+            },
+          },
+        },
+      },
+    };
+    vi.resetModules();
+    vi.doMock("@larksuiteoapi/node-sdk", () => ({ DefaultCache, createLarkChannel: () => fakeChannel }));
+    try {
+      const { ChannelClient } = await import("./channelClient.js");
+      const client = new ChannelClient({
+        allowedChatIds: new Set(),
+        botOpenId: "ou_bot",
+        appId: "cli_test",
+        appSecret: "secret",
+        connectGraceMs: 0,
+        openChatDiscoveryMs: 0,
+      });
+      await client.connect();
+
+      expect(await client.deleteMessage("synthetic-wake-1")).toBe(false);
+      expect(deletedIds).toEqual([]);
+
+      expect(await client.deleteMessage("om_placeholder_1")).toBe(true);
+      nextResult = { code: 230001, msg: "cannot recall" };
+      expect(await client.deleteMessage("om_placeholder_2")).toBe(false);
+      nextResult = new Error("network timeout");
+      expect(await client.deleteMessage("om_placeholder_3")).toBe(false);
+      expect(deletedIds).toEqual(["om_placeholder_1", "om_placeholder_2", "om_placeholder_3"]);
+      await client.close();
+    } finally {
+      vi.doUnmock("@larksuiteoapi/node-sdk");
+      vi.resetModules();
+    }
+  });
+
+  it("invokes onAmbientDedupedByExplicitMention when bare @ or near-duplicate @ is deduped against a dispatched ambient message", async () => {
+    const listeners = new Map<string, Array<(p: unknown) => void>>();
+    const fake = {
+      connect: vi.fn(async () => {}),
+      disconnect: vi.fn(async () => {}),
+      on(evt: string, fn: (p: unknown) => void) {
+        const list = listeners.get(evt) ?? [];
+        list.push(fn);
+        listeners.set(evt, list);
+      },
+      emit(evt: string, payload: unknown) {
+        for (const fn of listeners.get(evt) ?? []) fn(payload);
+      },
+      updateCard: vi.fn(async () => {}),
+      rawClient: {
+        im: { v1: { message: { reply: vi.fn() }, messageReaction: { create: vi.fn(), delete: vi.fn() } } },
+      },
+    };
+    const promoted: Array<{ msgId: string; originalId: string }> = [];
+    vi.resetModules();
+    vi.doMock("@larksuiteoapi/node-sdk", () => ({ DefaultCache, createLarkChannel: () => fake }));
+    try {
+      const { ChannelClient } = await import("./channelClient.js");
+      const client = new ChannelClient({
+        allowedChatIds: new Set(["oc_lobby"]),
+        ambientChatIds: new Set(["oc_lobby"]),
+        ambientPrefilter: async () => ({ action: "deliver" }),
+        onAmbientDedupedByExplicitMention: ({ event, originalMessageId }) => {
+          promoted.push({ msgId: event.message_id, originalId: originalMessageId });
+        },
+        botOpenId: "ou_bot",
+        appId: "cli_test",
+        appSecret: "secret",
+        connectGraceMs: 0,
+        openChatDiscoveryMs: 0,
+      });
+      const received: string[] = [];
+      const pump = (async () => {
+        for await (const ev of client.events()) {
+          received.push(ev.message_id);
+        }
+      })();
+      for (let i = 0; i < 50 && !listeners.has("message"); i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      fake.emit("message", {
+        messageId: "om_amb_p0",
+        chatId: "oc_lobby",
+        chatType: "group",
+        senderId: "ou_user1",
+        mentionedBot: false,
+        content: "P0 alert: high error rate on /api/v1/search",
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      fake.emit("message", {
+        messageId: "om_bare_at_1",
+        chatId: "oc_lobby",
+        chatType: "group",
+        senderId: "ou_user1",
+        mentionedBot: true,
+        content: "@_user_1",
+        raw: {
+          message: {
+            message_id: "om_bare_at_1",
+            chat_id: "oc_lobby",
+            chat_type: "group",
+            content: JSON.stringify({ text: "@_user_1" }),
+            mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "TeamAgent" }],
+          },
+          sender: { sender_type: "user", sender_id: { open_id: "ou_user1" } },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      await client.close();
+      await pump;
+
+      expect(received).toEqual(["om_amb_p0"]);
+      expect(promoted).toEqual([{ msgId: "om_bare_at_1", originalId: "om_amb_p0" }]);
+    } finally {
+      vi.doUnmock("@larksuiteoapi/node-sdk");
+      vi.resetModules();
+    }
+  });
 });

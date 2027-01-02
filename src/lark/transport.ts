@@ -106,6 +106,12 @@ export interface InboundClient {
   removeProcessingReaction?(messageId: string): Promise<void>;
   /** Best-effort durable Feishu reaction (e.g. "OK") declared via state.json. */
   addMessageReaction?(messageId: string, emojiType: string): Promise<void>;
+  /**
+   * Best-effort recall/delete of a bot-sent Feishu message (e.g. withdrawing an
+   * early deferred lobby placeholder card if an unmentioned ambient turn still
+   * settles silently). Never throws; returns true only when recall succeeded.
+   */
+  deleteMessage?(messageId: string): Promise<boolean>;
   /** Push a locally synthesized turn (e.g. topic_dispatches, task_comment, task_stall). */
   enqueueSyntheticEvent?(ev: LarkMessageEvent): void;
   acknowledgeMessage(messageId: string): void;
@@ -205,6 +211,16 @@ export interface LarkClientOptions {
   onExplicitBotMention?: (info: {
     event: LarkMessageEvent;
     text: string;
+  }) => void;
+  /**
+   * Optional hook invoked when a bare `@bot` or near-duplicate `@bot` follow-up
+   * is deduped against an ALREADY dispatched ambient message (`originalMessageId`)
+   * from the same sender, allowing the running deferred lobby turn to immediately
+   * lift visual suppression and upgrade to explicit-response mode.
+   */
+  onAmbientDedupedByExplicitMention?: (info: {
+    event: LarkMessageEvent;
+    originalMessageId: string;
   }) => void;
   /**
    * Optional reaction event hook (`im.message.reaction.created_v1` / `deleted_v1`),

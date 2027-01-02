@@ -124,6 +124,9 @@ export interface OutboundLarkChannel {
             path: { message_id: string };
             data: { content: string; msg_type: string; reply_in_thread?: boolean; uuid?: string };
           }): Promise<RawReplyResult>;
+          delete?(payload: {
+            path: { message_id: string };
+          }): Promise<{ code?: number; msg?: string } | void>;
         };
         messageReaction: {
           create(payload: {

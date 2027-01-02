@@ -49,7 +49,14 @@ function renderMentioned(person: { name?: string; openId?: string }): string {
 }
 
 /** Preserve message identity and resource pointers without classifying business intent. */
-export function renderSteeringInput(parsed: ParsedMessage, selfOpenId?: string, profile?: string, ownerOpenId?: string, taskMessageId?: string): string {
+export function renderSteeringInput(
+  parsed: ParsedMessage,
+  selfOpenId?: string,
+  profile?: string,
+  ownerOpenId?: string,
+  taskMessageId?: string,
+  opts?: { explicitlyMentionedBot?: boolean },
+): string {
   const trigger = deriveTriggerFacts(parsed, false, profile);
   const others = mentionedOthers(parsed, selfOpenId);
   const quoted = quotedMessageId(parsed);
@@ -62,6 +69,9 @@ export function renderSteeringInput(parsed: ParsedMessage, selfOpenId?: string, 
     ...(taskMessageId ? [`task_card_message_id: ${taskMessageId}`] : []),
     `chat_id: ${parsed.chatId}`,
     ...(ownerOpenId ? [`sender_is_owner: ${parsed.senderOpenId === ownerOpenId}`] : []),
+    ...(opts?.explicitlyMentionedBot
+      ? ["mentioned_bot: yes (用户显式@了你,必须回复,严禁输出[SILENT]或suppress_reply)"]
+      : []),
     ...(trigger.feishuThreadId?.startsWith("omt_") ? [`feishu_thread_id: ${trigger.feishuThreadId}`] : []),
     ...(quoted ? [`quoted_message: ${quoted}`] : []),
     ...(trigger.triggerType !== DEFAULT_CONTINUATION_TRIGGER_TYPE ? [`trigger_type: ${trigger.triggerType}`] : []),

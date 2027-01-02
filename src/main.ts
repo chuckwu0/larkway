@@ -336,6 +336,10 @@ async function runV2Mode({
       workspaceSessionsDir?: string;
       addReaction?: (messageId: string, emojiType: string) => Promise<void>;
       ambientFeedback?: AmbientFeedbackTracker;
+      promoteDeferredLobbyTurn?: (
+        event: import("./lark/transport.js").LarkMessageEvent,
+        originalMessageId: string,
+      ) => void;
     },
   ): {
     allowedChatIds: Set<string>;
@@ -346,6 +350,7 @@ async function runV2Mode({
     onAmbientAbsorbed?: import("./lark/transport.js").LarkClientOptions["onAmbientAbsorbed"];
     onAmbientDropped?: import("./lark/transport.js").LarkClientOptions["onAmbientDropped"];
     onExplicitBotMention?: import("./lark/transport.js").LarkClientOptions["onExplicitBotMention"];
+    onAmbientDedupedByExplicitMention?: import("./lark/transport.js").LarkClientOptions["onAmbientDedupedByExplicitMention"];
     onMessageReaction?: import("./lark/transport.js").LarkClientOptions["onMessageReaction"];
   } {
     const lobbyChatList = cfg.group_lobby?.chats ?? [];
@@ -502,6 +507,15 @@ async function runV2Mode({
           });
         }
       : undefined;
+    const onAmbientDedupedByExplicitMention =
+      ambientChatIds && absorbDeps?.promoteDeferredLobbyTurn
+        ? (info: {
+            event: import("./lark/transport.js").LarkMessageEvent;
+            originalMessageId: string;
+          }) => {
+            absorbDeps.promoteDeferredLobbyTurn!(info.event, info.originalMessageId);
+          }
+        : undefined;
     const onMessageReaction = feedbackEnabled
       ? (info: {
           messageId: string;
@@ -526,6 +540,7 @@ async function runV2Mode({
       ...(onAmbientAbsorbed ? { onAmbientAbsorbed } : {}),
       ...(onAmbientDropped ? { onAmbientDropped } : {}),
       ...(onExplicitBotMention ? { onExplicitBotMention } : {}),
+      ...(onAmbientDedupedByExplicitMention ? { onAmbientDedupedByExplicitMention } : {}),
       ...(onMessageReaction ? { onMessageReaction } : {}),
     };
   }
@@ -713,6 +728,12 @@ async function runV2Mode({
         await clientRef?.addMessageReaction(messageId, emojiType);
       },
       ambientFeedback,
+      promoteDeferredLobbyTurn: (
+        event: import("./lark/transport.js").LarkMessageEvent,
+        originalMessageId: string,
+      ) => {
+        handlersByBotId.get(bot.id)?.promoteActiveDeferredLobbyTurn(event, originalMessageId);
+      },
     };
     const initialInboundGate = buildChannelInboundGate(
       bot.id,

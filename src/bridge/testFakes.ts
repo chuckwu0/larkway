@@ -197,6 +197,7 @@ export function fakeInboundClient(event: LarkMessageEvent, timeline: LatencyTime
     addMessageReaction: async (_id: string, emoji: string) => {
       await timeline.net(`reaction.durable(${emoji})`, netMs, () => undefined);
     },
+    deleteMessage: async () => true,
     enqueueSyntheticEvent: (_ev: LarkMessageEvent) => {},
     acknowledgeMessage: () => {},
     markHandled: () => resolveSettled("handled"),

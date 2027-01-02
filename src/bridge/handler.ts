@@ -212,12 +212,17 @@ import {
   COT_LEDGER_WRITE_GRACE_MS,
   createOnlyPostFallback,
   DEFAULT_CARDKIT_IDLE_TIMEOUT_MS,
+  DEFAULT_DEFERRED_LOBBY_CARD_DELAY_MS,
+  DEFAULT_DEFERRED_LOBBY_CARD_TOOL_THRESHOLD,
+  DEFAULT_DEFERRED_LOBBY_TYPING_DELAY_MS,
+  DEFAULT_DEFERRED_LOBBY_TYPING_TOOL_THRESHOLD,
   DEFAULT_P2P_STICKY_IDLE_MS,
   DEFAULT_SESSION_RESEED_CHARS,
   DEFAULT_SESSION_RESEED_TURNS,
   HANDOFF_BUBBLE_WAIT_MS,
   IDLE_NOTICE_REFRESH_MS,
   idleThresholdHint,
+  isQuietLocalTriageTool,
   MODEL_FIRST_ROOT_PROBE_BUDGET_MS,
   PERF_SAMPLE_TAIL_BUDGET_MS,
   prepareCardKitOverflowChunks,
@@ -341,6 +346,26 @@ export interface BridgeHandlerDeps {
    * @default IDLE_NOTICE_REFRESH_MS (60s) — tests override it to keep runs fast.
    */
   idleNoticeRefreshMs?: number;
+  /**
+   * Elapsed ms before an unmentioned proactive lobby turn performing substantive
+   * work shows a reversible `Typing` reaction. @default DEFAULT_DEFERRED_LOBBY_TYPING_DELAY_MS (15s).
+   */
+  deferredLobbyTypingDelayMs?: number;
+  /**
+   * Substantive tool-call count that triggers the reversible `Typing` reaction
+   * immediately on an unmentioned lobby turn. @default DEFAULT_DEFERRED_LOBBY_TYPING_TOOL_THRESHOLD (3).
+   */
+  deferredLobbyTypingToolThreshold?: number;
+  /**
+   * Elapsed ms before an unmentioned proactive lobby turn performing sustained
+   * substantive work pops the 1-floor streaming placeholder card. @default DEFAULT_DEFERRED_LOBBY_CARD_DELAY_MS (30s).
+   */
+  deferredLobbyCardDelayMs?: number;
+  /**
+   * Minimum substantive tool calls alongside the card delay (unless a substantive
+   * tool is currently in flight). @default DEFAULT_DEFERRED_LOBBY_CARD_TOOL_THRESHOLD (2).
+   */
+  deferredLobbyCardToolThreshold?: number;
   /**
    * Max ms the COT bubble create may precede the answer card (timeline
    * ordering). Past this, the card is sent and the bubble handle is adopted in
@@ -756,6 +781,18 @@ function isSilentLobbyAnswerText(text: string): boolean {
   return /^(?:\[SILENT\]|SILENT|NO_REPLY|SUPPRESS_REPLY|已静默(?:[（(：:，,。.！!\s]|$))/i.test(trimmed);
 }
 
+function isExplicitBotMentionEvent(
+  event: import("../lark/transport.js").LarkMessageEvent,
+  botOpenId: string | undefined,
+): boolean {
+  return (
+    Array.isArray(event.mentions) &&
+    (botOpenId
+      ? event.mentions.some((m) => m?.id?.open_id === botOpenId)
+      : event.mentions.length > 0)
+  );
+}
+
 type AmbientCommandAction = "off" | "on" | "status";
 
 function parseAmbientCommand(
@@ -812,7 +849,21 @@ export class BridgeHandler {
    * teardown path. Serial-per-key dispatch guarantees at most one live entry
    * per key, and register/delete never interleave across turns.
    */
-  private readonly activeInputs = new Map<string, { handle: RunHandle; chatId: string; sessionPath: string; taskMessageId: string; replyMessageId: () => string | undefined }>();
+  private readonly activeInputs = new Map<
+    string,
+    {
+      handle: RunHandle;
+      chatId: string;
+      sessionPath: string;
+      taskMessageId: string;
+      replyMessageId: () => string | undefined;
+      isSilentTriage?: boolean;
+      promoteDeferredLobbyOnMention?: (
+        steerEvent: import("../lark/transport.js").LarkMessageEvent,
+        opts?: { adoptExistingSteerReaction?: boolean },
+      ) => boolean;
+    }
+  >();
   private readonly inputDeliveries: InputDeliveryStore;
   private readonly activeTurnStops = new Map<string, () => void>();
   /** Fallback map used only when an injected SessionStore test double omits effort-override methods. */
@@ -1020,13 +1071,20 @@ export class BridgeHandler {
     // Rollback switch still honours durable accepted/uncertain deliveries above.
     if (process.env["LARKWAY_LIVE_INPUT"] === "off") return false;
     const active = this.activeInputs.get(sessionKey);
-    if (!active?.handle.steer || active.chatId !== event.chat_id) return false;
+    if (!active?.handle.steer || active.chatId !== event.chat_id || active.isSilentTriage) return false;
+    const senderTypeLower =
+      typeof event.sender_type === "string" ? event.sender_type.toLowerCase() : "";
+    const explicitMentionSteer =
+      isGroupLobbySessionKey(sessionKey) &&
+      senderTypeLower !== "app" &&
+      senderTypeLower !== "bot" &&
+      isExplicitBotMentionEvent(event, this.deps.botConfig?.bot_open_id);
     const parsed = parseMessage(event);
     const record: InputDeliveryRecord = {
       messageId: event.message_id, sessionKey, chatId: event.chat_id,
       receivedAt: new Date(this.perfEnqueueAt.get(event) ?? Date.now()).toISOString(),
       messageCreateAt: larkEpochMs(event.create_time), wsAt: event.ws_at,
-      status: "sending", prompt: renderSteeringInput(parsed, this.deps.botConfig?.bot_open_id, this.deps.larkCliProfile, this.deps.botConfig?.owner_open_id, active.taskMessageId),
+      status: "sending", prompt: renderSteeringInput(parsed, this.deps.botConfig?.bot_open_id, this.deps.larkCliProfile, this.deps.botConfig?.owner_open_id, active.taskMessageId, { explicitlyMentionedBot: explicitMentionSteer }),
     };
     // Prepare local session artifacts first so the single durable `sending`
     // journal write carries `sentAt` and lands strictly before `handle.steer()`.
@@ -1045,7 +1103,23 @@ export class BridgeHandler {
     let result: import("../agent/runner.js").SteerResult;
     try { result = await active.handle.steer(record.prompt); }
     catch { result = { status: "unknown", reason: "Native input delivery threw without a confirmed acknowledgement" }; }
-    void this.deps.client.removeProcessingReaction?.(event.message_id).catch(() => {});
+    // When an explicit `@bot` steer lands on an unmentioned deferred lobby turn,
+    // immediately lift visual suppression (pop the streaming placeholder card
+    // and upgrade the turn to explicit-response mode) and hand off ownership of
+    // this message's `Typing` reaction so it stays lit until the card lands.
+    let reactionAdoptedByActiveTurn = false;
+    if (result.status === "accepted" && explicitMentionSteer && active.promoteDeferredLobbyOnMention) {
+      try {
+        reactionAdoptedByActiveTurn = active.promoteDeferredLobbyOnMention(event, {
+          adoptExistingSteerReaction: true,
+        });
+      } catch (promoteErr) {
+        console.warn("[bridge.handler] deferred lobby promote on steer failed:", promoteErr);
+      }
+    }
+    if (!reactionAdoptedByActiveTurn) {
+      void this.deps.client.removeProcessingReaction?.(event.message_id).catch(() => {});
+    }
     record.status = result.status; record.settledAt = new Date().toISOString();
     if (result.status === "accepted") { record.threadId = result.threadId; record.turnId = result.turnId; }
     else record.reason = result.reason;
@@ -1071,6 +1145,29 @@ export class BridgeHandler {
       .finally(() => this.inFlightTurns.delete(receipt));
     this.inFlightTurns.add(receipt);
     return true;
+  }
+
+  /**
+   * Promote a currently running unmentioned deferred lobby turn to visible
+   * explicit-response mode when `ChannelClient` dedupes a bare `@bot` or
+   * near-duplicate `@bot` follow-up against `originalMessageId`.
+   */
+  promoteActiveDeferredLobbyTurn(
+    event: import("../lark/transport.js").LarkMessageEvent,
+    originalMessageId: string,
+  ): boolean {
+    if (!event.chat_id || !originalMessageId) return false;
+    const active = this.activeInputs.get(`lobby-${event.chat_id}`);
+    if (
+      !active ||
+      active.isSilentTriage ||
+      active.chatId !== event.chat_id ||
+      active.taskMessageId !== originalMessageId ||
+      !active.promoteDeferredLobbyOnMention
+    ) {
+      return false;
+    }
+    return active.promoteDeferredLobbyOnMention(event, { adoptExistingSteerReaction: false });
   }
 
   /**
@@ -1654,12 +1751,7 @@ export class BridgeHandler {
         if (epoch !== (stopEpoch.get(key) ?? 0)) { this.deps.client.markHandled?.(event.message_id); return; }
         const isDeferredLobbyQueue =
           (isGroupLobbySessionKey(sessionKey) &&
-            !(
-              Array.isArray(routedEvent.mentions) &&
-              (this.deps.botConfig?.bot_open_id
-                ? routedEvent.mentions.some((m) => m?.id?.open_id === this.deps.botConfig?.bot_open_id)
-                : routedEvent.mentions.length > 0)
-            )) ||
+            !isExplicitBotMentionEvent(routedEvent, this.deps.botConfig?.bot_open_id)) ||
           (routedEvent.larkway_silent_triage === true && !routedEvent.message_id.startsWith("om_"));
         const isQueuedBehindThread =
           threadQueues.has(key) || (extraQueueKey !== undefined && threadQueues.has(extraQueueKey));
@@ -2347,6 +2439,55 @@ export class BridgeHandler {
       }
     };
     let settledThreadId: string | undefined;
+    const processingReactionIds = new Set<string>();
+    let deferredTypingTimer: ReturnType<typeof setTimeout> | undefined;
+    let deferredCardTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearDeferredEscalationTimers = (): void => {
+      if (deferredTypingTimer) {
+        clearTimeout(deferredTypingTimer);
+        deferredTypingTimer = undefined;
+      }
+      if (deferredCardTimer) {
+        clearTimeout(deferredCardTimer);
+        deferredCardTimer = undefined;
+      }
+    };
+    const addTurnProcessingReaction = async (targetMessageId: string): Promise<void> => {
+      if (
+        !this.deps.client.addProcessingReaction ||
+        !targetMessageId ||
+        targetMessageId.startsWith("synthetic-") ||
+        processingReactionIds.has(targetMessageId)
+      ) {
+        return;
+      }
+      processingReactionIds.add(targetMessageId);
+      await this.deps.client.addProcessingReaction(targetMessageId);
+    };
+    const removeTurnProcessingReactions = async (
+      primaryMessageId: string,
+      timedPrimary = true,
+    ): Promise<void> => {
+      if (!this.deps.client.removeProcessingReaction) {
+        processingReactionIds.clear();
+        return;
+      }
+      const ids = [...processingReactionIds];
+      processingReactionIds.clear();
+      for (const id of ids) {
+        if (timedPrimary && id === primaryMessageId) {
+          await turnPerf.timed("reactionRemoveMs", this.deps.client.removeProcessingReaction(id));
+        } else {
+          await this.deps.client.removeProcessingReaction(id).catch(() => {});
+        }
+      }
+      // Clear any queued-turn reactions placed on coalesced followups too.
+      for (const f of followups) {
+        if (f.message_id && f.message_id !== primaryMessageId && !ids.includes(f.message_id)) {
+          void this.deps.client.removeProcessingReaction(f.message_id).catch(() => {});
+        }
+      }
+    };
     try {
     // Step 1: parse
     const parsed = parseMessage(event);
@@ -2669,41 +2810,35 @@ export class BridgeHandler {
       statusPath: ["已收到"],
       reason: "已进入 bridge，准备创建处理卡片。",
     });
-    const explicitlyMentionedBot =
-      Array.isArray(parsed.raw.mentions) &&
-      (this.deps.botConfig?.bot_open_id
-        ? parsed.raw.mentions.some((m) => m?.id?.open_id === this.deps.botConfig?.bot_open_id)
-        : parsed.raw.mentions.length > 0);
+    let explicitlyMentionedBot =
+      isExplicitBotMentionEvent(parsed.raw, this.deps.botConfig?.bot_open_id) ||
+      followups.some((f) => isExplicitBotMentionEvent(f, this.deps.botConfig?.bot_open_id));
     const isSilentTriage =
       parsed.raw.larkway_silent_triage === true && !messageId.startsWith("om_");
     // Explicit @bot in a group lobby pops the 1-floor streaming placeholder
     // card immediately at t=0; unmentioned ambient messages and silent-triage
-    // wakes defer all visual presence (no Typing reaction flicker, no
-    // placeholder card) until the agent commits real speech.
-    const deferLobbySurface = (isLobbySession && !explicitlyMentionedBot) || isSilentTriage;
+    // wakes start with visual presence deferred (no Typing reaction flicker,
+    // no placeholder card) until promoted by an explicit @bot steer, sustained
+    // substantive work, or real speech.
+    let deferLobbySurface = (isLobbySession && !explicitlyMentionedBot) || isSilentTriage;
+    let promotedByExplicitMention = false;
+    let surfaceStarted = !deferLobbySurface;
 
     // WP-0: the ⏳ reaction add / removal on the pre-runner path, timed for the
     // perf sample (the error-path removal further down is not pre-runner).
     // Since WP-3 both calls return before their round trip (ChannelClient
     // logs its duration), so these time only the call itself.
-    if (this.deps.client.addProcessingReaction && !deferLobbySurface) {
-      const reactionAdded = turnPerf.timed("reactionAddMs", this.deps.client.addProcessingReaction(messageId));
-      // WP-10: the model-first lane's first step (its removal must follow).
-      if (modelFirst) chainSurface(() => reactionAdded);
-      else await reactionAdded;
+    if (!deferLobbySurface && !messageId.startsWith("synthetic-")) {
+      processingReactionIds.add(messageId);
+      if (this.deps.client.addProcessingReaction) {
+        const reactionAdded = turnPerf.timed("reactionAddMs", this.deps.client.addProcessingReaction(messageId));
+        // WP-10: the model-first lane's first step (its removal must follow).
+        if (modelFirst) chainSurface(() => reactionAdded);
+        else await reactionAdded;
+      }
     }
-    const removeProcessingReactionPreRunner = async (): Promise<void> => {
-      if (!this.deps.client.removeProcessingReaction) return;
-      if (!deferLobbySurface) {
-        await turnPerf.timed("reactionRemoveMs", this.deps.client.removeProcessingReaction(messageId));
-      }
-      // Clear any queued-turn reactions placed on coalesced followups too.
-      for (const f of followups) {
-        if (f.message_id && f.message_id !== messageId) {
-          void this.deps.client.removeProcessingReaction(f.message_id).catch(() => {});
-        }
-      }
-    };
+    const removeProcessingReactionPreRunner = (timedPrimary = true): Promise<void> =>
+      removeTurnProcessingReactions(messageId, timedPrimary);
 
     // 批D: make each coalesced followup visible in the runtime event log (Web
     // UI "why didn't my message get its own reply" debugging) — best-effort,
@@ -3806,20 +3941,38 @@ export class BridgeHandler {
         clearIdleWaiting: () => cardKitProgress?.clearIdleWaiting(),
       });
       let lobbySurfaceCommitPromise: Promise<void> | undefined;
-      const commitLobbySurface = (): Promise<void> => {
-        if (!deferLobbySurface) return Promise.resolve();
-        lobbySurfaceCommitPromise ??= (async () => {
-          const liveState = await readStateFile(worktreePath).catch(() => null);
-          if (
-            liveState?.updated_at != null &&
-            liveState.updated_at !== preRunUpdatedAt &&
-            liveState.suppress_reply === true &&
-            !(liveState.topic_dispatches && liveState.topic_dispatches.length > 0)
-          ) {
-            lobbySurfaceCommitPromise = undefined;
-            return;
+      const commitLobbySurface = (opts?: { force?: boolean; reason?: string }): Promise<void> => {
+        if (lobbySurfaceCommitPromise) return lobbySurfaceCommitPromise;
+        if (surfaceStarted) return Promise.resolve();
+        if (!deferLobbySurface && !opts?.force && !promotedByExplicitMention) {
+          return Promise.resolve();
+        }
+        surfaceStarted = true;
+        clearDeferredEscalationTimers();
+        lobbySurfaceCommitPromise = (async () => {
+          if (!opts?.force && !promotedByExplicitMention) {
+            const liveState = await readStateFile(worktreePath).catch(() => null);
+            if (
+              !promotedByExplicitMention &&
+              liveState?.updated_at != null &&
+              liveState.updated_at !== preRunUpdatedAt &&
+              liveState.suppress_reply === true &&
+              !(liveState.topic_dispatches && liveState.topic_dispatches.length > 0)
+            ) {
+              surfaceStarted = false;
+              lobbySurfaceCommitPromise = undefined;
+              return;
+            }
+          }
+          if (opts?.reason) {
+            await recordEvent({
+              status: "running",
+              appendPath: opts.reason,
+              reason: opts.reason,
+            });
           }
           await startCardOrDefer();
+          if (card) await writeCardLedger();
           await createCardKitPlaceholder();
           surface.attach();
         })().catch((err: unknown) => {
@@ -4614,6 +4767,73 @@ export class BridgeHandler {
         // toolsInFlight above (which decrements on tool_result); this one only
         // ever grows, for the perf sample recorded once the turn completes.
         let toolUseTotalCount = 0;
+        // Progressive visibility state for unmentioned proactive lobby turns:
+        // tracks non-local-triage substantive tools so quick local triage that
+        // settles as `[SILENT]` stays 0-noise while sustained heavy work surfaces
+        // Typing first and then the 1-floor streaming placeholder card.
+        let substantiveToolCount = 0;
+        let substantiveToolsInFlight = 0;
+        const inFlightToolIsSubstantive: boolean[] = [];
+        const deferredTypingDelayMs =
+          this.deps.deferredLobbyTypingDelayMs ?? DEFAULT_DEFERRED_LOBBY_TYPING_DELAY_MS;
+        const deferredTypingToolThreshold =
+          this.deps.deferredLobbyTypingToolThreshold ?? DEFAULT_DEFERRED_LOBBY_TYPING_TOOL_THRESHOLD;
+        const deferredCardDelayMs =
+          this.deps.deferredLobbyCardDelayMs ?? DEFAULT_DEFERRED_LOBBY_CARD_DELAY_MS;
+        const deferredCardToolThreshold =
+          this.deps.deferredLobbyCardToolThreshold ?? DEFAULT_DEFERRED_LOBBY_CARD_TOOL_THRESHOLD;
+        const evaluateDeferredLobbyEscalation = (): void => {
+          if (agentRunCompleted || stoppedByUser || !deferLobbySurface || isSilentTriage || surfaceStarted) {
+            return;
+          }
+          if (substantiveToolCount <= 0) return;
+          const elapsedMs = Date.now() - runnerStartedAt;
+          const readyForCard =
+            elapsedMs >= deferredCardDelayMs &&
+            (substantiveToolCount >= deferredCardToolThreshold || substantiveToolsInFlight > 0);
+          if (readyForCard) {
+            void commitLobbySurface({
+              reason: "主动接活重活进度显化",
+            });
+            return;
+          }
+          const readyForTyping =
+            substantiveToolCount >= deferredTypingToolThreshold ||
+            elapsedMs >= deferredTypingDelayMs;
+          if (readyForTyping && !processingReactionIds.has(messageId)) {
+            void addTurnProcessingReaction(messageId).catch(() => {});
+          }
+        };
+        const armDeferredLobbyEscalationTimers = (): void => {
+          if (agentRunCompleted || stoppedByUser || !deferLobbySurface || isSilentTriage || surfaceStarted) {
+            return;
+          }
+          const elapsedMs = Date.now() - runnerStartedAt;
+          if (!deferredTypingTimer && !processingReactionIds.has(messageId)) {
+            const remainingTypingMs = Math.max(0, deferredTypingDelayMs - elapsedMs);
+            deferredTypingTimer = setTimeout(() => {
+              deferredTypingTimer = undefined;
+              if (Date.now() - runnerStartedAt < deferredTypingDelayMs) {
+                armDeferredLobbyEscalationTimers();
+                return;
+              }
+              evaluateDeferredLobbyEscalation();
+            }, remainingTypingMs + 1);
+            deferredTypingTimer.unref?.();
+          }
+          if (!deferredCardTimer) {
+            const remainingCardMs = Math.max(0, deferredCardDelayMs - elapsedMs);
+            deferredCardTimer = setTimeout(() => {
+              deferredCardTimer = undefined;
+              if (Date.now() - runnerStartedAt < deferredCardDelayMs) {
+                armDeferredLobbyEscalationTimers();
+                return;
+              }
+              evaluateDeferredLobbyEscalation();
+            }, remainingCardMs + 1);
+            deferredCardTimer.unref?.();
+          }
+        };
         let firstAnswerAt: number | undefined;
         let perfRecorded = false;
         // WP-0: the runner's `result` event (native usage rides on it).
@@ -4812,14 +5032,64 @@ export class BridgeHandler {
           idleWatchdog.unref?.();
         }
 
-        this.activeInputs.set(threadId, { handle, chatId: parsed.chatId, sessionPath: worktreePath, taskMessageId: messageId,
-          replyMessageId: () => cardKitProgress?.messageId ?? card?.messageId });
+        if (!isSilentTriage) {
+          this.activeInputs.set(threadId, {
+            handle,
+            chatId: parsed.chatId,
+            sessionPath: worktreePath,
+            taskMessageId: messageId,
+            replyMessageId: () => cardKitProgress?.messageId ?? card?.messageId,
+            isSilentTriage: false,
+            promoteDeferredLobbyOnMention: isLobbySession
+              ? (
+                  steerEvent: import("../lark/transport.js").LarkMessageEvent,
+                  opts?: { adoptExistingSteerReaction?: boolean },
+                ): boolean => {
+                  if (agentRunCompleted || stoppedByUser) return false;
+                  const wasDeferred = deferLobbySurface || !explicitlyMentionedBot;
+                  if (!wasDeferred) return false;
+                  const hadVisibleCardAlready = surfaceStarted && Boolean(cardKitProgress || card);
+                  deferLobbySurface = false;
+                  explicitlyMentionedBot = true;
+                  promotedByExplicitMention = true;
+                  clearDeferredEscalationTimers();
+                  if (isLobbyConfiguredChat) {
+                    this.deps.ambientFeedback?.clearSilentProactiveTurn(parsed.chatId, messageId);
+                  }
+                  if (!hadVisibleCardAlready) {
+                    let adoptedSteerReaction = false;
+                    if (steerEvent.message_id && !steerEvent.message_id.startsWith("synthetic-")) {
+                      if (opts?.adoptExistingSteerReaction) {
+                        processingReactionIds.add(steerEvent.message_id);
+                        adoptedSteerReaction = true;
+                      } else {
+                        void addTurnProcessingReaction(steerEvent.message_id).catch(() => {});
+                      }
+                    }
+                    void addTurnProcessingReaction(messageId).catch(() => {});
+                    void commitLobbySurface({
+                      force: true,
+                      reason: "补@解除静默，立即弹出进度卡",
+                    });
+                    return adoptedSteerReaction;
+                  }
+                  void recordEvent({
+                    status: "running",
+                    appendPath: "补@升级为显式响应",
+                    reason: `运行中收到显式 @ 插话 (${steerEvent.message_id})，解除静默抑制。`,
+                  });
+                  return false;
+                }
+              : undefined,
+          });
+        }
 
         // BL-42 /stop: expose this turn's kill switch to run()'s intercept.
         // Cleared on both watchdog-teardown paths + handleOne's outer finally.
         if (stopKey) {
           const stopTurn = (): void => {
             stoppedByUser = true;
+            clearDeferredEscalationTimers();
             this.activeInputs.delete(threadId);
             try {
               handle.kill();
@@ -4972,6 +5242,16 @@ export class BridgeHandler {
               toolsInFlight += 1;
               toolUseTotalCount += 1;
               lastToolName = ev.toolName;
+              const isSubstantiveTool = !isQuietLocalTriageTool(ev.toolName, ev.toolInput, ev.raw);
+              inFlightToolIsSubstantive.push(isSubstantiveTool);
+              if (isSubstantiveTool) {
+                substantiveToolCount += 1;
+                substantiveToolsInFlight += 1;
+                if (deferLobbySurface && !isSilentTriage && !surfaceStarted) {
+                  armDeferredLobbyEscalationTimers();
+                  evaluateDeferredLobbyEscalation();
+                }
+              }
               const extractedSteps = extractPlanStepsFromToolUse(ev.toolName, ev.toolInput);
               if (extractedSteps) {
                 latestPlanProgress = formatPlanStepsChecklist(extractedSteps);
@@ -4985,6 +5265,13 @@ export class BridgeHandler {
             } else if (ev.type === "tool_result") {
               toolsInFlight = Math.max(0, toolsInFlight - 1);
               if (toolsInFlight === 0) lastToolName = undefined;
+              const finishedWasSubstantive = inFlightToolIsSubstantive.shift();
+              if (finishedWasSubstantive) {
+                substantiveToolsInFlight = Math.max(0, substantiveToolsInFlight - 1);
+              }
+              if (deferLobbySurface && !isSilentTriage && !surfaceStarted && substantiveToolCount > 0) {
+                evaluateDeferredLobbyEscalation();
+              }
               // 批H H2: lower-bound volume estimate (documented口径:
               // JSON.stringify of the raw event, deduped by raw identity —
               // see lastCountedToolResultRaw's doc). Guarded — a cyclic/huge
@@ -5058,6 +5345,7 @@ export class BridgeHandler {
           }
 
           const result = await handle.done;
+          clearDeferredEscalationTimers();
           if (this.activeInputs.get(threadId)?.handle === handle) this.activeInputs.delete(threadId);
           const runnerDoneAt = Date.now();
           progressDrain = taskCardProgress?.finish();
@@ -5073,6 +5361,7 @@ export class BridgeHandler {
             clearInterval(idleWatchdog);
             idleWatchdog = undefined;
           }
+          clearDeferredEscalationTimers();
           if (stopKey) this.activeTurnStops.delete(stopKey);
       const pendingWaiter = this.topicDispatchLinkWaiters.get(settleMessageId);
       if (pendingWaiter) {
@@ -6278,12 +6567,12 @@ export class BridgeHandler {
           );
           let effectiveSanitizedBody = sanitizedCardBody;
           // Hard mechanical guard: when a user explicitly `@`-mentioned this bot
-          // in a lobby chat (`!deferLobbySurface`, placeholder card already live),
-          // NEVER render a raw `[SILENT]` / `NO_REPLY` internal control marker
-          // onto the visible card.
+          // in a lobby chat (either at t=0 or mid-flight via steer), NEVER
+          // render a raw `[SILENT]` / `NO_REPLY` internal control marker onto
+          // the visible card.
           if (
             isLobbySession &&
-            !deferLobbySurface &&
+            (!deferLobbySurface || explicitlyMentionedBot || promotedByExplicitMention) &&
             success &&
             !hasTopicDispatches &&
             isSilentLobbyAnswerText(effectiveSanitizedBody)
@@ -6371,7 +6660,7 @@ export class BridgeHandler {
               // folds any later reply(anchor, replyInThread=false) inside that
               // thread. Finalization below patches the resolved deep link onto
               // this exact main-chat card.
-              await commitLobbySurface();
+              await commitLobbySurface({ force: true });
             }
             const linkWaitBudgetMs =
               this.deps.messageLookup && (this.deps.botConfig?.max_concurrent_turns ?? 5) > 1
@@ -6583,7 +6872,7 @@ export class BridgeHandler {
           const resolvedCardTitleOverride =
             budgetExhausted ? "预算耗尽" : stoppedByUser ? "已停止" : result.interrupted || cardKitTimeoutFailure ? "已中断" :
               reportedState?.card_title ?? neutralTitle;
-          const baseCardPayload = {
+          let baseCardPayload = {
             finalText: effectiveCardBodyWithTail,
             success,
             failureReason: cardDisplayFailureReason,
@@ -6661,30 +6950,73 @@ export class BridgeHandler {
             if (reportedState?.react_emoji) {
               await this.deps.client.addMessageReaction?.(messageId, reportedState.react_emoji);
             }
-            if (
+            const lobbyWantsSilentSettlement =
               deferLobbySurface &&
+              !explicitlyMentionedBot &&
+              !promotedByExplicitMention &&
               success &&
               !hasTopicDispatches &&
-              (reportedState?.suppress_reply === true || isSilentLobbyAnswerText(sanitizedCardBody)) &&
-              !cardKitProgress &&
-              !card
-            ) {
-              await removeProcessingReactionPreRunner();
-              if (isLobbySession && isLobbyConfiguredChat && !explicitlyMentionedBot) {
-                this.deps.ambientFeedback?.clearSilentProactiveTurn(parsed.chatId, messageId);
+              (reportedState?.suppress_reply === true || isSilentLobbyAnswerText(sanitizedCardBody));
+            if (lobbyWantsSilentSettlement) {
+              if (!cardKitProgress && !card) {
+                await removeProcessingReactionPreRunner();
+                if (isLobbySession && isLobbyConfiguredChat) {
+                  this.deps.ambientFeedback?.clearSilentProactiveTurn(parsed.chatId, messageId);
+                }
+                await recordEvent({
+                  status: "running",
+                  appendPath: reportedState?.react_emoji ? "表情轻反馈" : "静默旁听",
+                  reason: reportedState?.react_emoji
+                    ? `群主区仅添加表情 ${reportedState.react_emoji}，不发回复卡片。`
+                    : "群主区判定无需插话，静默完成本轮。",
+                });
+                turnPerf.markFinalizeEnd(undefined);
+                return;
               }
-              await recordEvent({
-                status: "running",
-                appendPath: reportedState?.react_emoji ? "表情轻反馈" : "静默旁听",
-                reason: reportedState?.react_emoji
-                  ? `群主区仅添加表情 ${reportedState.react_emoji}，不发回复卡片。`
-                  : "群主区判定无需插话，静默完成本轮。",
-              });
-              turnPerf.markFinalizeEnd(undefined);
-              return;
+              // A deferred lobby turn popped a placeholder card during sustained
+              // substantive work (or explicit progress), yet still concluded silently.
+              // Prefer recalling the placeholder card via Feishu delete API so zero
+              // stale card remains; if recall is unavailable or fails, finalize cleanly
+              // with a neutral quiet status instead of ever leaking `[SILENT]` or an
+              // eternal "努力回答中..." card.
+              if (cardKitProgress) {
+                await cardKitProgress.drain().catch(() => {});
+              }
+              const liveCardMessageId = cardKitProgress?.messageId ?? card?.messageId;
+              const recalled =
+                liveCardMessageId && this.deps.client.deleteMessage
+                  ? await this.deps.client.deleteMessage(liveCardMessageId).catch(() => false)
+                  : false;
+              if (recalled) {
+                cardKitProgress?.close();
+                await card?.cancel?.();
+                await deleteCardKitFile(worktreePath);
+                await deleteCardFile(worktreePath);
+                await removeProcessingReactionPreRunner();
+                if (isLobbySession && isLobbyConfiguredChat) {
+                  this.deps.ambientFeedback?.clearSilentProactiveTurn(parsed.chatId, messageId);
+                }
+                await recordEvent({
+                  status: "running",
+                  appendPath: reportedState?.react_emoji ? "表情轻反馈（已撤回占位卡）" : "静默旁听（已撤回占位卡）",
+                  reason: "重活阶段曾弹出占位卡，最终判定无需群主区回复，已撤回占位卡保持零残留。",
+                });
+                turnPerf.markFinalizeEnd(undefined);
+                return;
+              }
+              baseCardPayload = {
+                ...baseCardPayload,
+                finalText: "已核查完毕，当前无需额外处理。",
+                choices: undefined,
+                choicePrompt: undefined,
+                questionForm: undefined,
+                questionFormToken: undefined,
+                imageBlocks: undefined,
+                contentBlocks: undefined,
+              };
             }
             if (deferLobbySurface && !cardKitProgress && !card) {
-              await commitLobbySurface();
+              await commitLobbySurface({ force: true });
             }
             if (isLobbySession && isLobbyConfiguredChat && !explicitlyMentionedBot && !isSilentTriage) {
               const replyMessageId = cardKitProgress?.messageId ?? card?.messageId;
@@ -7119,6 +7451,7 @@ export class BridgeHandler {
             clearInterval(idleWatchdog);
             idleWatchdog = undefined;
           }
+          clearDeferredEscalationTimers();
           if (stopKey) this.activeTurnStops.delete(stopKey);
       const pendingWaiter = this.topicDispatchLinkWaiters.get(settleMessageId);
       if (pendingWaiter) {
@@ -7255,11 +7588,11 @@ export class BridgeHandler {
           /* best-effort COT completion — never affects error teardown */
         });
       }
-      await this.deps.client.removeProcessingReaction?.(messageId);
-      for (const f of followups) {
-        if (f.message_id && f.message_id !== messageId) {
-          void this.deps.client.removeProcessingReaction?.(f.message_id).catch(() => {});
-        }
+      clearDeferredEscalationTimers();
+      const hadPrimaryReaction = processingReactionIds.has(messageId);
+      await removeProcessingReactionPreRunner(false);
+      if (!hadPrimaryReaction && !deferLobbySurface) {
+        await this.deps.client.removeProcessingReaction?.(messageId);
       }
       // WP-8: a throw after state.json was read (session write, card delivery)
       // can leave the task-signal chain running. Its claim precedes the failed
@@ -7426,6 +7759,10 @@ export class BridgeHandler {
       }
     }
     } finally {
+      clearDeferredEscalationTimers();
+      if (processingReactionIds.size > 0) {
+        await removeTurnProcessingReactions(settleMessageId, false).catch(() => {});
+      }
       await taskCardProgress?.finish();
       // COT safety net. There is deliberately no close() here any more (WP-2):
       // every bubble this turn created goes through the idempotent finalize

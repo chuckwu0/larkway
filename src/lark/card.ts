@@ -65,6 +65,12 @@ export interface CardHandle {
   handle(event: ClaudeStreamEvent): void;
 
   /**
+   * Stop any pending throttled live PATCHes and wait for in-flight PATCHes to
+   * finish without issuing a finalize PATCH (used before/after recalling a card).
+   */
+  cancel?(): Promise<void> | void;
+
+  /**
    * Write the final card state with action buttons.
    * Cancels any pending throttled PATCH, then awaits the final PATCH.
    * May throw if the final PATCH subprocess fails.
@@ -758,7 +764,16 @@ class CardHandleImpl implements CardHandle {
     }
   }
 
-  // ── Public: finalize ─────────────────────────────────────────────────────
+  // ── Public: cancel / finalize ────────────────────────────────────────────
+
+  async cancel(): Promise<void> {
+    this.finalized = true;
+    if (this.state.pendingPatch !== null) {
+      clearTimeout(this.state.pendingPatch);
+      this.state.pendingPatch = null;
+    }
+    await this.drainLivePatches();
+  }
 
   async finalize(opts: {
     finalText?: string;

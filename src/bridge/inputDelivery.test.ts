@@ -53,5 +53,23 @@ describe("input delivery journal", () => {
     expect(prompt).not.toContain("raw_pointer:");
     expect(prompt).not.toContain("trigger_type:");
     expect(prompt).not.toContain("message_create_time:");
+    expect(prompt).not.toContain("mentioned_bot:");
+  });
+
+  it("injects explicit mentioned_bot fact when explicitlyMentionedBot is true", () => {
+    const parsed = parseMessage({
+      message_id: "om_steer_at",
+      chat_id: "oc_lobby",
+      chat_type: "group",
+      sender_id: "ou_owner",
+      content: JSON.stringify({ text: "@_user_1 看一下" }),
+      mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "TeamAgent" }],
+      create_time: "1700000001000",
+    });
+    const prompt = renderSteeringInput(parsed, "ou_bot", "profile", "ou_owner", "om_ambient_1", {
+      explicitlyMentionedBot: true,
+    });
+    expect(prompt).toContain("mentioned_bot: yes (用户显式@了你,必须回复,严禁输出[SILENT]或suppress_reply)");
+    expect(prompt).toContain("ou_owner: 看一下");
   });
 });

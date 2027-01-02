@@ -2190,4 +2190,929 @@ describe("BridgeHandler — group_lobby (Personal Agent main-chat & special-topi
     expect(topicPrompt!.prompt).toContain("<group-context-inbox>");
     expect(topicPrompt!.prompt).toContain("198.51.100.88 is internal load tester today");
   });
+
+  it("classifies quiet local triage tools vs substantive tools deterministically via isQuietLocalTriageTool", async () => {
+    const { isQuietLocalTriageTool } = await import("./turnHelpers.js");
+
+    // Quiet local triage reads/writes & status updates
+    expect(isQuietLocalTriageTool("read_file", { Path: "/ws/sessions/lobby-oc_1/.larkway/state.json" })).toBe(true);
+    expect(isQuietLocalTriageTool("read_file", { Path: "/ws/sessions.json" })).toBe(true);
+    expect(isQuietLocalTriageTool("read_file", { Path: "/ws/sessions/om_1/summary.md" })).toBe(true);
+    expect(isQuietLocalTriageTool("read_file", { Path: "/ws/sessions/lobby-oc_1/context-inbox.md" })).toBe(true);
+    expect(isQuietLocalTriageTool("Read", { file_path: "/ws/AGENTS.md" })).toBe(true);
+    expect(isQuietLocalTriageTool("Read", { file_path: "/ws/CLAUDE.md" })).toBe(true);
+    expect(isQuietLocalTriageTool("write_file", { Path: "/ws/sessions/lobby-oc_1/.larkway/state.json" })).toBe(true);
+    expect(isQuietLocalTriageTool("read_file", { Path: "/ws/memory/rules.md" })).toBe(true);
+    expect(isQuietLocalTriageTool("update_focus", { focus: "Checking triage state" })).toBe(true);
+    expect(isQuietLocalTriageTool("list_dir", { DirectoryPath: "/ws/sessions" })).toBe(true);
+
+    // Substantive tools (shell, web, subagent, MCP, repo code, deliverables)
+    expect(isQuietLocalTriageTool("run_command", { CommandLine: "ls -la sessions/" })).toBe(false);
+    expect(isQuietLocalTriageTool("Bash", { command: "python3 query_logs.py" })).toBe(false);
+    expect(isQuietLocalTriageTool("search_web", { query: "CVE analysis" })).toBe(false);
+    expect(isQuietLocalTriageTool("invoke_subagent", { Prompt: "investigate logs" })).toBe(false);
+    expect(isQuietLocalTriageTool("call_mcp_tool", { ServerName: "metrics", ToolName: "query" })).toBe(false);
+    expect(isQuietLocalTriageTool("read_file", { Path: "/ws/repos/service-a/src/auth.ts" })).toBe(false);
+    expect(isQuietLocalTriageTool("read_file", { Path: "/ws/repos/service-a/AGENTS.md" })).toBe(false);
+    expect(isQuietLocalTriageTool("write_file", { Path: "/tmp/audit-diagram.svg" })).toBe(false);
+  });
+
+  it("immediately lifts visual suppression (Typing + 1-floor streaming card + explicit response mode) when an unmentioned deferred lobby turn receives an explicit @bot steer", async () => {
+    const runnerKey = `test-lobby-steer-promote-${Date.now()}`;
+    const workspacePath = join(rootDir, "ws_steer_promote");
+    const sessionsDir = join(workspacePath, "sessions");
+    const reposDir = join(workspacePath, "repos");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+
+    let releaseTurn: (() => void) | undefined;
+    let firstToolDoneResolve: (() => void) | undefined;
+    const firstToolDone = new Promise<void>((r) => {
+      firstToolDoneResolve = r;
+    });
+    const steeredPrompts: string[] = [];
+
+    registerRunner(runnerKey, () => ({
+      run() {
+        const events = (async function* (): AsyncGenerator<AgentStreamEvent> {
+          yield { type: "system_init", sessionId: "sess_steer_promote", raw: {} };
+          // Simulate quiet work + stale suppress_reply=true written BEFORE user sends explicit @bot steer
+          const stateDir = join(sessionsDir, "lobby-oc_alert", ".larkway");
+          await mkdir(stateDir, { recursive: true });
+          await writeFile(
+            join(stateDir, "state.json"),
+            JSON.stringify({
+              status: "ready",
+              suppress_reply: true,
+              updated_at: new Date(Date.now() + 500).toISOString(),
+            }),
+            "utf8",
+          );
+          yield {
+            type: "tool_use",
+            toolName: "read_file",
+            toolInput: { Path: `${sessionsDir}/lobby-oc_alert/summary.md` },
+            raw: {},
+          };
+          yield { type: "tool_result", raw: { ok: true } };
+          firstToolDoneResolve?.();
+          await new Promise<void>((resolve) => {
+            releaseTurn = resolve;
+          });
+          // Even if the model still emits `[SILENT]`, explicit @ promotion must NEVER suppress or leak `[SILENT]`!
+          yield { type: "answer_snapshot", text: "[SILENT]", raw: {} };
+          yield { type: "result", stopReason: "SUCCESS", raw: {} };
+        })();
+        return {
+          events,
+          steer: async (prompt: string) => {
+            steeredPrompts.push(prompt);
+            return { status: "accepted" as const, threadId: "sess_steer_promote", turnId: "t1" };
+          },
+          done: Promise.resolve({ exitCode: 0, interrupted: false, sessionId: "sess_steer_promote" }),
+          kill: () => {},
+        };
+      },
+    }));
+
+    const reactionAdds: string[] = [];
+    const activeReactions = new Set<string>();
+    const { client, queue } = makeQueueClient([
+      {
+        message_id: "om_p0_ambient",
+        chat_id: "oc_alert",
+        chat_type: "group",
+        sender_id: "ou_user1",
+        content: JSON.stringify({ text: "P0 alert: suspicious traffic spike on /api/v1/export" }),
+        create_time: String(Date.now()),
+      },
+    ]);
+    client.addProcessingReaction = async (id: string) => {
+      reactionAdds.push(id);
+      activeReactions.add(id);
+    };
+    client.removeProcessingReaction = async (id: string) => {
+      activeReactions.delete(id);
+    };
+
+    const cardReplies: Array<{ replyTo: string; replyInThread: boolean }> = [];
+    const streamedStatusTexts: string[] = [];
+    const finalizedCards: string[] = [];
+    let cardSeq = 0;
+    const mockCardKitClient = {
+      createCardEntity: async () => ({ cardId: `card_steer_${++cardSeq}` }),
+      replyCardEntity: async (replyTo: string, _cardId: string, opts: { replyInThread: boolean }) => {
+        // Delay slightly so we can verify Typing stays lit until the card actually lands
+        await new Promise((r) => setTimeout(r, 25));
+        cardReplies.push({ replyTo, replyInThread: opts.replyInThread });
+        return { messageId: `om_card_steer_${cardSeq}` };
+      },
+      updateCardEntity: async (_cardId: string, card: unknown) => {
+        finalizedCards.push(JSON.stringify(card));
+      },
+      streamElementContent: async (_cardId: string, _elementId: string, content: string) => {
+        streamedStatusTexts.push(content);
+      },
+      createElements: async () => {},
+      deleteElement: async () => {},
+      patchElement: async (_cardId: string, _elementId: string, patch: Record<string, unknown>) => {
+        if (typeof patch["content"] === "string") streamedStatusTexts.push(patch["content"]);
+      },
+      updateElement: async (_cardId: string, _elementId: string, el: Record<string, unknown>) => {
+        if (typeof el["content"] === "string") streamedStatusTexts.push(el["content"]);
+      },
+      updateCardSettings: async () => {},
+    };
+
+    const { cardRenderer } = makeTrackingCards();
+    const store = await SessionStore.load(join(rootDir, "sessions_steer_promote.json"));
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      cardKitClient: mockCardKitClient as never,
+      sessionStore: store,
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: join(rootDir, "wt_steer_promote"),
+        agentWorkspacePath: workspacePath,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3100,
+        readOnly: false,
+      },
+      botConfig: {
+        id: "team-agent",
+        name: "TeamAgent",
+        bot_open_id: "ou_bot",
+        backend: "antigravity",
+        runnerKey,
+        runtime: "agent_workspace",
+        model: "gemini-4-neon",
+        effort: "high",
+        response_surface_prototype: {
+          enabled: true,
+          allowed_chats: ["oc_alert"],
+          allowed_threads: [],
+          kill_switch: false,
+          post_outbound_enabled: true,
+          cardkit_streaming_enabled: true,
+          allow_agent_mentions: false,
+          denied_mention_open_ids: [],
+          allowed_mention_open_ids: [],
+        },
+        group_lobby: {
+          chats: ["oc_alert"],
+          model: "gemini-4-neon",
+          effort: "medium",
+          ambient: true,
+        },
+      },
+    });
+
+    const runPromise = handler.run();
+    await firstToolDone;
+
+    // Still deferred before the explicit @ steer: 0 Typing, 0 cards
+    expect(reactionAdds).toEqual([]);
+    expect(cardReplies).toEqual([]);
+
+    // User follows up with explicit `@TeamAgent 看一下` while the unmentioned turn is still active!
+    queue.push({
+      message_id: "om_steer_explicit_at",
+      chat_id: "oc_alert",
+      chat_type: "group",
+      sender_id: "ou_user1",
+      content: JSON.stringify({ text: "@_user_1 看一下" }),
+      mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "TeamAgent" }],
+      create_time: String(Date.now() + 100),
+    });
+
+    // Wait for steer acceptance + placeholder card landing (BEFORE the turn finishes!)
+    for (let i = 0; i < 80 && cardReplies.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 1) Steer prompt carried explicit mentioned_bot fact
+    expect(steeredPrompts).toHaveLength(1);
+    expect(steeredPrompts[0]).toContain("mentioned_bot: yes");
+    // 2) Typing was applied to both steer message and original trigger, then cleaned up once card landed
+    expect(reactionAdds).toContain("om_steer_explicit_at");
+    expect(reactionAdds).toContain("om_p0_ambient");
+    expect(activeReactions.size).toBe(0);
+    // 3) 1-floor placeholder card popped IMMEDIATELY mid-turn (before releaseTurn) with replayed tool count!
+    expect(cardReplies).toEqual([{ replyTo: "om_p0_ambient", replyInThread: false }]);
+    expect(streamedStatusTexts.some((t) => t.includes("已用 1 个工具"))).toBe(true);
+
+    // Finish the turn; despite stale suppress_reply=true + `[SILENT]`, explicit @ guard prevents silent swallow or `[SILENT]` leak!
+    releaseTurn?.();
+    queue.close();
+    await runPromise;
+    await handler.whenAllTurnsSettled();
+
+    expect(finalizedCards).toHaveLength(1);
+    expect(finalizedCards[0]).not.toContain("[SILENT]");
+    expect(finalizedCards[0]).toContain("收到");
+    expect(activeReactions.size).toBe(0);
+  });
+
+  it("does not swallow an explicit @bot message into an active silent_triage wake via steer, and supports bare-@ promotion via promoteActiveDeferredLobbyTurn", async () => {
+    const runnerKey = `test-silent-triage-no-steer-${Date.now()}`;
+    const workspacePath = join(rootDir, "ws_triage_nosteer");
+    const sessionsDir = join(workspacePath, "sessions");
+    const reposDir = join(workspacePath, "repos");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+
+    let releaseTriage: (() => void) | undefined;
+    let triageStartedResolve: (() => void) | undefined;
+    const triageStarted = new Promise<void>((r) => {
+      triageStartedResolve = r;
+    });
+    let triageSteerCalls = 0;
+    const promptsSeen: string[] = [];
+
+    registerRunner(runnerKey, () => ({
+      run(opts: RunOptions) {
+        promptsSeen.push(opts.prompt);
+        const isFirst = promptsSeen.length === 1;
+        const events = (async function* (): AsyncGenerator<AgentStreamEvent> {
+          yield { type: "system_init", sessionId: "sess_triage_iso", raw: {} };
+          if (isFirst) {
+            triageStartedResolve?.();
+            await new Promise<void>((r) => {
+              releaseTriage = r;
+            });
+            yield { type: "answer_snapshot", text: "[SILENT]", raw: {} };
+          } else {
+            yield { type: "answer_snapshot", text: "Explicit user turn answered cleanly.", raw: {} };
+          }
+          yield { type: "result", stopReason: "SUCCESS", raw: {} };
+        })();
+        return {
+          events,
+          steer: async () => {
+            if (isFirst) triageSteerCalls += 1;
+            return { status: "accepted" as const, threadId: "sess_triage_iso", turnId: "t" };
+          },
+          done: Promise.resolve({ exitCode: 0, interrupted: false, sessionId: "sess_triage_iso" }),
+          kill: () => {},
+        };
+      },
+    }));
+
+    const { client, queue } = makeQueueClient([
+      {
+        message_id: "synthetic-wake-triage-1",
+        chat_id: "oc_iso_triage",
+        chat_type: "group",
+        larkway_trigger_type: "schedule",
+        larkway_silent_triage: true,
+        sender_id: "larkway-scheduler",
+        content: JSON.stringify({ text: "Background patrol check" }),
+        create_time: String(Date.now()),
+      },
+    ]);
+    const { cardRenderer, finalized } = makeTrackingCards();
+    const store = await SessionStore.load(join(rootDir, "sessions_triage_nosteer.json"));
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      sessionStore: store,
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: join(rootDir, "wt_triage_nosteer"),
+        agentWorkspacePath: workspacePath,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3100,
+        readOnly: false,
+      },
+      botConfig: {
+        id: "team-agent",
+        name: "TeamAgent",
+        bot_open_id: "ou_bot",
+        backend: "antigravity",
+        runnerKey,
+        runtime: "agent_workspace",
+        model: "gemini-4-neon",
+        effort: "high",
+        group_lobby: {
+          chats: ["oc_iso_triage"],
+          model: "gemini-4-neon",
+          effort: "medium",
+          ambient: true,
+        },
+      },
+    });
+
+    const runPromise = handler.run();
+    await triageStarted;
+
+    // Human explicitly @-mentions bot while background silent_triage is active
+    queue.push({
+      message_id: "om_human_during_triage",
+      chat_id: "oc_iso_triage",
+      chat_type: "group",
+      sender_id: "ou_user1",
+      content: JSON.stringify({ text: "@_user_1 check recent alerts" }),
+      mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "TeamAgent" }],
+      create_time: String(Date.now() + 50),
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(triageSteerCalls).toBe(0);
+
+    releaseTriage?.();
+    for (let i = 0; i < 60 && finalized.length < 1; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    queue.close();
+    await runPromise;
+    await handler.whenAllTurnsSettled();
+
+    expect(triageSteerCalls).toBe(0);
+    expect(promptsSeen).toHaveLength(2);
+    expect(finalized).toEqual([
+      { anchorId: "om_human_during_triage", finalText: "Explicit user turn answered cleanly." },
+    ]);
+  });
+
+  it("keeps unmentioned pure local-triage [SILENT] turns at 0 Typing and 0 cards even past escalation delays", async () => {
+    const runnerKey = `test-lobby-local-triage-silent-${Date.now()}`;
+    const workspacePath = join(rootDir, "ws_local_triage");
+    const sessionsDir = join(workspacePath, "sessions");
+    const reposDir = join(workspacePath, "repos");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+
+    registerRunner(runnerKey, () => ({
+      run() {
+        const events = (async function* (): AsyncGenerator<AgentStreamEvent> {
+          yield { type: "system_init", sessionId: "sess_local_triage", raw: {} };
+          const files = [
+            `${sessionsDir}/lobby-oc_quiet/.larkway/state.json`,
+            `${rootDir}/sessions.json`,
+            `${sessionsDir}/om_other/summary.md`,
+            `${workspacePath}/AGENTS.md`,
+            `${workspacePath}/CLAUDE.md`,
+            `${sessionsDir}/lobby-oc_quiet/context-inbox.md`,
+          ];
+          for (const filePath of files) {
+            yield { type: "tool_use", toolName: "read_file", toolInput: { Path: filePath }, raw: {} };
+            await new Promise((r) => setTimeout(r, 15));
+            yield { type: "tool_result", raw: { ok: true } };
+          }
+          // Exceed both typing (25ms) and card (50ms) delays while only reading local triage files!
+          await new Promise((r) => setTimeout(r, 40));
+          const stateDir = join(sessionsDir, "lobby-oc_quiet", ".larkway");
+          await mkdir(stateDir, { recursive: true });
+          yield {
+            type: "tool_use",
+            toolName: "write_file",
+            toolInput: { Path: `${stateDir}/state.json` },
+            raw: {},
+          };
+          await writeFile(
+            join(stateDir, "state.json"),
+            JSON.stringify({ status: "ready", suppress_reply: true, updated_at: new Date().toISOString() }),
+            "utf8",
+          );
+          yield { type: "tool_result", raw: { ok: true } };
+          yield { type: "answer_snapshot", text: "[SILENT]", raw: {} };
+          yield { type: "result", stopReason: "SUCCESS", raw: {} };
+        })();
+        return {
+          events,
+          done: Promise.resolve({ exitCode: 0, interrupted: false, sessionId: "sess_local_triage" }),
+          kill: () => {},
+        };
+      },
+    }));
+
+    const reactionAdds: string[] = [];
+    const { client, queue } = makeQueueClient([
+      {
+        message_id: "om_local_triage_only",
+        chat_id: "oc_quiet",
+        chat_type: "group",
+        sender_id: "ou_user1",
+        content: JSON.stringify({ text: "just sharing a quick status note" }),
+        create_time: String(Date.now()),
+      },
+    ]);
+    client.addProcessingReaction = async (id: string) => {
+      reactionAdds.push(id);
+    };
+    const { cardRenderer, starts } = makeTrackingCards();
+    const store = await SessionStore.load(join(rootDir, "sessions_local_triage.json"));
+
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      sessionStore: store,
+      deferredLobbyTypingDelayMs: 25,
+      deferredLobbyCardDelayMs: 50,
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: join(rootDir, "wt_local_triage"),
+        agentWorkspacePath: workspacePath,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3100,
+        readOnly: false,
+      },
+      botConfig: {
+        id: "team-agent",
+        name: "TeamAgent",
+        bot_open_id: "ou_bot",
+        backend: "antigravity",
+        runnerKey,
+        runtime: "agent_workspace",
+        model: "gemini-4-neon",
+        effort: "high",
+        group_lobby: {
+          chats: ["oc_quiet"],
+          model: "gemini-4-neon",
+          effort: "medium",
+          ambient: true,
+        },
+      },
+    });
+
+    queue.close();
+    await handler.run();
+    await handler.whenAllTurnsSettled();
+
+    expect(reactionAdds).toEqual([]);
+    expect(starts).toEqual([]);
+  });
+
+  it("progressively escalates long substantive unmentioned lobby work (Typing -> 1-floor streaming card with tool count) and finishes cleanly", async () => {
+    const runnerKey = `test-lobby-heavy-escalate-${Date.now()}`;
+    const workspacePath = join(rootDir, "ws_heavy_esc");
+    const sessionsDir = join(workspacePath, "sessions");
+    const reposDir = join(workspacePath, "repos");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+
+    let releaseLongCmd: (() => void) | undefined;
+    const reactionAdds: string[] = [];
+    const activeReactions = new Set<string>();
+    const cardReplies: Array<{ replyTo: string; replyInThread: boolean }> = [];
+    const streamedStatusTexts: string[] = [];
+    const finalizedCards: string[] = [];
+
+    registerRunner(runnerKey, () => ({
+      run() {
+        const events = (async function* (): AsyncGenerator<AgentStreamEvent> {
+          yield { type: "system_init", sessionId: "sess_heavy_esc", raw: {} };
+          // Single long-running substantive command (e.g. querying 30-day logs + WAF audit)
+          yield {
+            type: "tool_use",
+            toolName: "run_command",
+            toolInput: { CommandLine: "python3 audit_30d_logs.py" },
+            raw: {},
+          };
+          await new Promise<void>((resolve) => {
+            releaseLongCmd = resolve;
+          });
+          yield { type: "tool_result", raw: { ok: true } };
+          yield {
+            type: "answer_snapshot",
+            text: "Full audit complete: zero data leak detected across 30-day logs; WAF rule updated.",
+            raw: {},
+          };
+          yield { type: "result", stopReason: "SUCCESS", raw: {} };
+        })();
+        return {
+          events,
+          done: Promise.resolve({ exitCode: 0, interrupted: false, sessionId: "sess_heavy_esc" }),
+          kill: () => {},
+        };
+      },
+    }));
+
+    const { client, queue } = makeQueueClient([
+      {
+        message_id: "om_plain_name_heavy",
+        chat_id: "oc_heavy",
+        chat_type: "group",
+        sender_id: "ou_user1",
+        content: JSON.stringify({ text: "TeamAgent, please run a full leak assessment on this alert" }),
+        create_time: String(Date.now()),
+      },
+    ]);
+    client.addProcessingReaction = async (id: string) => {
+      reactionAdds.push(id);
+      activeReactions.add(id);
+    };
+    client.removeProcessingReaction = async (id: string) => {
+      activeReactions.delete(id);
+    };
+
+    let cardSeq = 0;
+    const mockCardKitClient = {
+      createCardEntity: async () => ({ cardId: `card_heavy_${++cardSeq}` }),
+      replyCardEntity: async (replyTo: string, _cardId: string, opts: { replyInThread: boolean }) => {
+        cardReplies.push({ replyTo, replyInThread: opts.replyInThread });
+        return { messageId: `om_card_heavy_${cardSeq}` };
+      },
+      updateCardEntity: async (_cardId: string, card: unknown) => {
+        finalizedCards.push(JSON.stringify(card));
+      },
+      streamElementContent: async (_cardId: string, _elementId: string, content: string) => {
+        streamedStatusTexts.push(content);
+      },
+      createElements: async () => {},
+      deleteElement: async () => {},
+      patchElement: async (_cardId: string, _elementId: string, patch: Record<string, unknown>) => {
+        if (typeof patch["content"] === "string") streamedStatusTexts.push(patch["content"]);
+      },
+      updateElement: async (_cardId: string, _elementId: string, el: Record<string, unknown>) => {
+        if (typeof el["content"] === "string") streamedStatusTexts.push(el["content"]);
+      },
+      updateCardSettings: async () => {},
+    };
+
+    const { cardRenderer } = makeTrackingCards();
+    const store = await SessionStore.load(join(rootDir, "sessions_heavy_esc.json"));
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      cardKitClient: mockCardKitClient as never,
+      sessionStore: store,
+      deferredLobbyTypingDelayMs: 35,
+      deferredLobbyCardDelayMs: 110,
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: join(rootDir, "wt_heavy_esc"),
+        agentWorkspacePath: workspacePath,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3100,
+        readOnly: false,
+      },
+      botConfig: {
+        id: "team-agent",
+        name: "TeamAgent",
+        bot_open_id: "ou_bot",
+        backend: "antigravity",
+        runnerKey,
+        runtime: "agent_workspace",
+        model: "gemini-4-neon",
+        effort: "high",
+        response_surface_prototype: {
+          enabled: true,
+          allowed_chats: ["oc_heavy"],
+          allowed_threads: [],
+          kill_switch: false,
+          post_outbound_enabled: true,
+          cardkit_streaming_enabled: true,
+          allow_agent_mentions: false,
+          denied_mention_open_ids: [],
+          allowed_mention_open_ids: [],
+        },
+        group_lobby: {
+          chats: ["oc_heavy"],
+          model: "gemini-4-neon",
+          effort: "medium",
+          ambient: true,
+        },
+      },
+    });
+
+    const runPromise = handler.run();
+
+    // Stage 1: after typing delay (~35ms) and before card delay (110ms), Typing lights up while card is still 0
+    for (let i = 0; i < 40 && reactionAdds.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(reactionAdds).toEqual(["om_plain_name_heavy"]);
+    expect(activeReactions.has("om_plain_name_heavy")).toBe(true);
+    expect(cardReplies).toEqual([]);
+
+    // Stage 2: after card delay (~110ms), 1-floor streaming placeholder card pops mid-turn and clears Typing
+    for (let i = 0; i < 60 && cardReplies.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    expect(cardReplies).toEqual([{ replyTo: "om_plain_name_heavy", replyInThread: false }]);
+    expect(activeReactions.size).toBe(0);
+    expect(streamedStatusTexts.some((t) => t.includes("已用 1 个工具"))).toBe(true);
+
+    // Finish turn -> final answer delivered onto that same card
+    releaseLongCmd?.();
+    queue.close();
+    await runPromise;
+    await handler.whenAllTurnsSettled();
+
+    expect(finalizedCards).toHaveLength(1);
+    expect(finalizedCards[0]).toContain("Full audit complete: zero data leak detected");
+  });
+
+  it("recalls an early-popped deferred lobby placeholder card if the turn still settles [SILENT], and falls back to clean neutral copy if recall fails", async () => {
+    const runSilentAfterEscalation = async (recallSucceeds: boolean, suffix: string) => {
+      const runnerKey = `test-lobby-recall-${suffix}-${Date.now()}`;
+      const workspacePath = join(rootDir, `ws_recall_${suffix}`);
+      const sessionsDir = join(workspacePath, "sessions");
+      const reposDir = join(workspacePath, "repos");
+      await mkdir(sessionsDir, { recursive: true });
+      await mkdir(reposDir, { recursive: true });
+
+      let releaseWork: (() => void) | undefined;
+      registerRunner(runnerKey, () => ({
+        run() {
+          const events = (async function* (): AsyncGenerator<AgentStreamEvent> {
+            yield { type: "system_init", sessionId: `sess_recall_${suffix}`, raw: {} };
+            yield {
+              type: "tool_use",
+              toolName: "run_command",
+              toolInput: { CommandLine: "python3 verify_false_positive.py" },
+              raw: {},
+            };
+            await new Promise<void>((r) => {
+              releaseWork = r;
+            });
+            yield { type: "tool_result", raw: { ok: true } };
+            const stateDir = join(sessionsDir, `lobby-oc_rec_${suffix}`, ".larkway");
+            await mkdir(stateDir, { recursive: true });
+            await writeFile(
+              join(stateDir, "state.json"),
+              JSON.stringify({
+                status: "ready",
+                suppress_reply: true,
+                react_emoji: "OK",
+                updated_at: new Date().toISOString(),
+              }),
+              "utf8",
+            );
+            yield { type: "answer_snapshot", text: "[SILENT]", raw: {} };
+            yield { type: "result", stopReason: "SUCCESS", raw: {} };
+          })();
+          return {
+            events,
+            done: Promise.resolve({ exitCode: 0, interrupted: false, sessionId: `sess_recall_${suffix}` }),
+            kill: () => {},
+          };
+        },
+      }));
+
+      const deletedMessages: string[] = [];
+      const activeReactions = new Set<string>();
+      const { client, queue, durableReactions } = makeQueueClient([
+        {
+          message_id: `om_rec_${suffix}`,
+          chat_id: `oc_rec_${suffix}`,
+          chat_type: "group",
+          sender_id: "ou_user1",
+          content: JSON.stringify({ text: "alert maybe false positive, please check" }),
+          create_time: String(Date.now()),
+        },
+      ]);
+      client.addProcessingReaction = async (id: string) => {
+        activeReactions.add(id);
+      };
+      client.removeProcessingReaction = async (id: string) => {
+        activeReactions.delete(id);
+      };
+      client.deleteMessage = async (id: string) => {
+        deletedMessages.push(id);
+        return recallSucceeds;
+      };
+
+      const cardReplies: string[] = [];
+      const finalizedCards: string[] = [];
+      let cardSeq = 0;
+      const mockCardKitClient = {
+        createCardEntity: async () => ({ cardId: `card_rec_${suffix}_${++cardSeq}` }),
+        replyCardEntity: async () => {
+          const msgId = `om_card_rec_${suffix}_${cardSeq}`;
+          cardReplies.push(msgId);
+          return { messageId: msgId };
+        },
+        updateCardEntity: async (_cardId: string, card: unknown) => {
+          finalizedCards.push(JSON.stringify(card));
+        },
+        streamElementContent: async () => {},
+        createElements: async () => {},
+        deleteElement: async () => {},
+        patchElement: async () => {},
+        updateElement: async () => {},
+        updateCardSettings: async () => {},
+      };
+
+      const { cardRenderer } = makeTrackingCards();
+      const store = await SessionStore.load(join(rootDir, `sessions_rec_${suffix}.json`));
+      const handler = new BridgeHandler({
+        client,
+        cardRenderer,
+        cardKitClient: mockCardKitClient as never,
+        sessionStore: store,
+        deferredLobbyTypingDelayMs: 20,
+        deferredLobbyCardDelayMs: 45,
+        conventions: {
+          runtime: "agent_workspace",
+          worktreesDir: join(rootDir, `wt_rec_${suffix}`),
+          agentWorkspacePath: workspacePath,
+          workspaceSessionsDir: sessionsDir,
+          workspaceReposPath: reposDir,
+          devHostname: "localhost",
+          portRangeStart: 3000,
+          portRangeEnd: 3100,
+          readOnly: false,
+        },
+        botConfig: {
+          id: "team-agent",
+          name: "TeamAgent",
+          bot_open_id: "ou_bot",
+          backend: "antigravity",
+          runnerKey,
+          runtime: "agent_workspace",
+          model: "gemini-4-neon",
+          effort: "high",
+          response_surface_prototype: {
+            enabled: true,
+            allowed_chats: [`oc_rec_${suffix}`],
+            allowed_threads: [],
+            kill_switch: false,
+            post_outbound_enabled: true,
+            cardkit_streaming_enabled: true,
+            allow_agent_mentions: false,
+            denied_mention_open_ids: [],
+            allowed_mention_open_ids: [],
+          },
+          group_lobby: {
+            chats: [`oc_rec_${suffix}`],
+            model: "gemini-4-neon",
+            effort: "medium",
+            ambient: true,
+          },
+        },
+      });
+
+      const runPromise = handler.run();
+      for (let i = 0; i < 60 && cardReplies.length === 0; i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(cardReplies).toHaveLength(1);
+
+      releaseWork?.();
+      queue.close();
+      await runPromise;
+      await handler.whenAllTurnsSettled();
+
+      return { cardReplies, deletedMessages, finalizedCards, durableReactions, activeReactions };
+    };
+
+    // Case A: deleteMessage succeeds -> placeholder card is recalled, zero finalize card left, OK reaction preserved!
+    const resRecall = await runSilentAfterEscalation(true, "ok");
+    expect(resRecall.deletedMessages).toEqual(resRecall.cardReplies);
+    expect(resRecall.finalizedCards).toEqual([]);
+    expect(resRecall.durableReactions).toEqual([{ messageId: "om_rec_ok", emoji: "OK" }]);
+    expect(resRecall.activeReactions.size).toBe(0);
+
+    // Case B: deleteMessage fails -> card cleanly finalized with neutral copy (NEVER raw `[SILENT]` or stuck placeholder!)
+    const resFallback = await runSilentAfterEscalation(false, "fallback");
+    expect(resFallback.deletedMessages).toEqual(resFallback.cardReplies);
+    expect(resFallback.finalizedCards).toHaveLength(1);
+    expect(resFallback.finalizedCards[0]).toContain("已核查完毕，当前无需额外处理");
+    expect(resFallback.finalizedCards[0]).not.toContain("[SILENT]");
+    expect(resFallback.finalizedCards[0]).not.toContain("努力回答中");
+    expect(resFallback.activeReactions.size).toBe(0);
+  });
+
+  it("promotes an active deferred lobby turn immediately via promoteActiveDeferredLobbyTurn (bare-@ dedup path) and refuses mismatched message ids", async () => {
+    const runnerKey = `test-lobby-bare-at-promote-${Date.now()}`;
+    const workspacePath = join(rootDir, "ws_bare_promote");
+    const sessionsDir = join(workspacePath, "sessions");
+    const reposDir = join(workspacePath, "repos");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(reposDir, { recursive: true });
+
+    let releaseTurn: (() => void) | undefined;
+    let startedResolve: (() => void) | undefined;
+    const started = new Promise<void>((r) => {
+      startedResolve = r;
+    });
+
+    registerRunner(runnerKey, () => ({
+      run() {
+        const events = (async function* (): AsyncGenerator<AgentStreamEvent> {
+          yield { type: "system_init", sessionId: "sess_bare_promote", raw: {} };
+          startedResolve?.();
+          await new Promise<void>((r) => {
+            releaseTurn = r;
+          });
+          yield { type: "answer_snapshot", text: "Checked and confirmed normal.", raw: {} };
+          yield { type: "result", stopReason: "SUCCESS", raw: {} };
+        })();
+        return {
+          events,
+          done: Promise.resolve({ exitCode: 0, interrupted: false, sessionId: "sess_bare_promote" }),
+          kill: () => {},
+        };
+      },
+    }));
+
+    const reactionAdds: string[] = [];
+    const activeReactions = new Set<string>();
+    const { client, queue } = makeQueueClient([
+      {
+        message_id: "om_amb_bare_orig",
+        chat_id: "oc_bare",
+        chat_type: "group",
+        sender_id: "ou_user1",
+        content: JSON.stringify({ text: "alert spike on service A" }),
+        create_time: String(Date.now()),
+      },
+    ]);
+    client.addProcessingReaction = async (id: string) => {
+      reactionAdds.push(id);
+      activeReactions.add(id);
+    };
+    client.removeProcessingReaction = async (id: string) => {
+      activeReactions.delete(id);
+    };
+
+    const { cardRenderer, starts, finalized } = makeTrackingCards();
+    const store = await SessionStore.load(join(rootDir, "sessions_bare_promote.json"));
+    const handler = new BridgeHandler({
+      client,
+      cardRenderer,
+      sessionStore: store,
+      conventions: {
+        runtime: "agent_workspace",
+        worktreesDir: join(rootDir, "wt_bare_promote"),
+        agentWorkspacePath: workspacePath,
+        workspaceSessionsDir: sessionsDir,
+        workspaceReposPath: reposDir,
+        devHostname: "localhost",
+        portRangeStart: 3000,
+        portRangeEnd: 3100,
+        readOnly: false,
+      },
+      botConfig: {
+        id: "team-agent",
+        name: "TeamAgent",
+        bot_open_id: "ou_bot",
+        backend: "antigravity",
+        runnerKey,
+        runtime: "agent_workspace",
+        model: "gemini-4-neon",
+        effort: "high",
+        group_lobby: {
+          chats: ["oc_bare"],
+          model: "gemini-4-neon",
+          effort: "medium",
+          ambient: true,
+        },
+      },
+    });
+
+    const runPromise = handler.run();
+    await started;
+
+    expect(starts).toEqual([]);
+    const bareAtEv: LarkMessageEvent = {
+      message_id: "om_bare_at_followup",
+      chat_id: "oc_bare",
+      chat_type: "group",
+      sender_id: "ou_user1",
+      content: JSON.stringify({ text: "@_user_1" }),
+      mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "TeamAgent" }],
+      create_time: String(Date.now() + 20),
+    };
+    // Mismatched originalMessageId must NOT promote
+    expect(handler.promoteActiveDeferredLobbyTurn(bareAtEv, "om_some_other_msg")).toBe(false);
+    expect(starts).toEqual([]);
+
+    // Matching originalMessageId immediately pops the 1-floor card mid-turn!
+    handler.promoteActiveDeferredLobbyTurn(bareAtEv, "om_amb_bare_orig");
+    for (let i = 0; i < 60 && starts.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(starts).toEqual([
+      { anchorId: "om_amb_bare_orig", replyInThread: false, threadId: "lobby-oc_bare" },
+    ]);
+    expect(reactionAdds).toContain("om_amb_bare_orig");
+    expect(reactionAdds).toContain("om_bare_at_followup");
+    expect(activeReactions.size).toBe(0);
+
+    releaseTurn?.();
+    queue.close();
+    await runPromise;
+    await handler.whenAllTurnsSettled();
+
+    expect(finalized).toEqual([
+      { anchorId: "om_amb_bare_orig", finalText: "Checked and confirmed normal." },
+    ]);
+  });
 });

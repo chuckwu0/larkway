@@ -38,6 +38,119 @@ export const IDLE_KILL_CEILING_MS = 15 * 60 * 1000;
 export const IDLE_NOTICE_REFRESH_MS = 60_000;
 
 /**
+ * Default elapsed time (ms) before an unmentioned proactive lobby turn doing
+ * substantive work shows a reversible `Typing` reaction. Quick local-triage
+ * `[SILENT]` turns finish well below this window with zero noise.
+ */
+export const DEFAULT_DEFERRED_LOBBY_TYPING_DELAY_MS = 15_000;
+/**
+ * Substantive (non-local-triage) tool-call count that triggers the reversible
+ * `Typing` reaction immediately without waiting for the full typing delay.
+ */
+export const DEFAULT_DEFERRED_LOBBY_TYPING_TOOL_THRESHOLD = 3;
+/**
+ * Default elapsed time (ms) before an unmentioned proactive lobby turn doing
+ * sustained substantive work pops the 1-floor streaming placeholder card.
+ */
+export const DEFAULT_DEFERRED_LOBBY_CARD_DELAY_MS = 30_000;
+/**
+ * Minimum substantive tool calls required alongside the card delay (unless a
+ * substantive tool call is still actively in flight at the card delay mark).
+ */
+export const DEFAULT_DEFERRED_LOBBY_CARD_TOOL_THRESHOLD = 2;
+
+const QUIET_STATUS_ONLY_TOOLS = new Set(["update_focus"]);
+
+const LOCAL_FILE_INSPECT_OR_STATE_TOOLS = new Set([
+  "read_file",
+  "read",
+  "view_file",
+  "view_file_outline",
+  "view_code_item",
+  "write_file",
+  "write",
+  "edit_file",
+  "edit",
+  "multi_edit",
+  "multiedit",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "list_dir",
+  "ls",
+  "find_by_name",
+  "glob",
+  "grep",
+  "grep_search",
+]);
+
+const QUIET_LOCAL_TRIAGE_FILE_RE =
+  /(?:^|[\\/])(?:state\.json|sessions\.json|summary\.md|context-inbox\.md|patrol-health\.json|transcript\.md|AGENTS\.md|CLAUDE\.md|GEMINI\.md|memory\.md|decision\.json|cardkit\.json|card\.json)(?:$|[\\/"'`\s,}\]])/;
+
+const QUIET_LOCAL_TRIAGE_DIR_RE =
+  /(?:^|[\\/])(?:\.larkway|sessions|memory)(?:$|[\\/"'`\s,}\]])/;
+
+const REPO_CODE_PATH_RE = /(?:^|[\\/])repos(?:$|[\\/])/;
+
+function collectInputStrings(value: unknown, out: string[], depth = 0): void {
+  if (depth > 4 || out.length >= 32 || value == null) return;
+  if (typeof value === "string") {
+    if (value.length > 0) out.push(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectInputStrings(item, out, depth + 1);
+      if (out.length >= 32) break;
+    }
+    return;
+  }
+  if (typeof value === "object") {
+    for (const v of Object.values(value as Record<string, unknown>)) {
+      collectInputStrings(v, out, depth + 1);
+      if (out.length >= 32) break;
+    }
+  }
+}
+
+/**
+ * Pure mechanical classifier distinguishing quiet local session/workspace triage
+ * reads & metadata updates (e.g. reading `state.json`, `sessions.json`,
+ * `summary.md`, `AGENTS.md`, `CLAUDE.md`, `context-inbox.md`, `memory/`) from
+ * substantive external/codebase investigation (shell commands, MCP/web/subagent
+ * tools, reading/editing `repos/` files, or authoring non-metadata deliverables).
+ *
+ * Used exclusively to gate progressive visual feedback on unmentioned proactive
+ * lobby turns so quick local triage that ends in `[SILENT]` stays 100% quiet.
+ */
+export function isQuietLocalTriageTool(
+  toolName: string | undefined,
+  toolInput: unknown,
+  raw?: unknown,
+): boolean {
+  const normalizedName =
+    typeof toolName === "string" ? toolName.trim().toLowerCase().replace(/^[^:]+:/, "") : "";
+  if (!normalizedName) return false;
+  if (QUIET_STATUS_ONLY_TOOLS.has(normalizedName)) return true;
+  if (!LOCAL_FILE_INSPECT_OR_STATE_TOOLS.has(normalizedName)) return false;
+
+  const strings: string[] = [];
+  if (toolInput !== undefined && toolInput !== null) {
+    collectInputStrings(toolInput, strings);
+  }
+  if (strings.length === 0 && raw !== undefined && raw !== null) {
+    collectInputStrings(raw, strings);
+  }
+  if (strings.length === 0) return false;
+
+  // Any reference to a checked-out repo path counts as substantive codebase work.
+  if (strings.some((s) => REPO_CODE_PATH_RE.test(s))) return false;
+
+  return strings.some(
+    (s) => QUIET_LOCAL_TRIAGE_FILE_RE.test(s) || QUIET_LOCAL_TRIAGE_DIR_RE.test(s),
+  );
+}
+
+/**
  * Max wait for this turn's cot.json write before the bubble is finalized anyway.
  */
 export const COT_LEDGER_WRITE_GRACE_MS = 2_000;

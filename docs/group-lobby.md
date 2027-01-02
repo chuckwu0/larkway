@@ -99,7 +99,8 @@ Agent 可在话题 `.larkway/state.json` 中声明软失败扩展字段（详见
 
 ### 3. 防打扰护栏、静默前置分诊与隐式反馈
 
-- **0ms 机械避让与防撞车**：未 `@bot` 但显式 `@其他真人`（或回复其他真人点名楼层）直接 0ms 跳过；用户先发未 `@` 消息紧接着在 15 秒内补发 `@bot` 时，Bridge 自动调用预筛 `/supersede` 合并为单次执行，杜绝双卡撞车。
+- **0ms 机械避让与防撞车**：未 `@bot` 但显式 `@其他真人`（或回复其他真人点名楼层）直接 0ms 跳过；用户先发未 `@` 消息紧接着在 15 秒内补发 `@bot` 时，Bridge 自动调用预筛 `/supersede` 合并为单次执行，杜绝双卡撞车；若未 `@` 静默旁听轮次已启动、随后收到真人显式 `@bot` 运行中插话（`steer` 吸收），Bridge 立即解除静默视觉抑制（补弹 1 楼流式占位卡、保留过渡 `Typing` 并在建卡落地后清理，同时将该轮次升级为显式响应态避免被 `[SILENT]` 误吞）。
+- **未 `@` 重活渐进可视化与静默撤回兜底**：未 `@` 的主群主动接活轮次在快速本地分诊（读 `state.json`、`sessions.json`、`summary.md`、`context-inbox.md`、`AGENTS.md`/`CLAUDE.md` 等）阶段保持 0 `Typing`、0 卡片，确保 `[SILENT]` 零噪点；一旦进入持续实质性重活（默认 `>= 15s` 且调用实质工具、或连续 `>= 3` 次实质工具先亮可逆 `Typing`；默认 `>= 30s` 且累计 `>= 2` 次实质工具或仍有实质工具执行中则弹出 1 楼流式进度卡），实时呈现工具计数与步骤进展；若极少数情形下弹卡后模型最终仍判定 `[SILENT]`/`suppress_reply: true`，Bridge 自动调用飞书消息撤回接口撤回占位卡（撤回不可用时则体面收尾为中性核查完结文案，绝不残留 `[SILENT]` 字样或卡死占位卡）。
 - **可信告警机器人白名单（`allowed_bot_senders`）**：默认忽略所有机器人消息；可显式放行指定外部监控/告警机器人的 `open_id` 或 `app_id` 进入预筛，Bridge 内部强制剔除自身 ID 严防自激循环。
 - **定时巡检静默前置分诊（`silent_triage: true`）与无消息签到（`patrol_note`）**：定时调度或本地 `wakes/*.json` 启用 `silent_triage: true` 时，先零噪声后台唤醒 Agent 核查日志与群记忆；属误报或已知白名单时 0 出卡 0 `@人` 静默结束，并可在 `.larkway/state.json` 附带简短 `patrol_note`（最多 240 字符）——Bridge 自动将其原子写入 `sessions/lobby-<chat_id>/.larkway/patrol-health.json`（原地更新巡检备注、时间戳与 `silentFilteredCount` 且不重复计数）并触发群公告 **区域 4** 静默刷新；仅确认真实风险才直发精炼主群摘要并可锚定自身开专项话题。
 - **个人自助免打扰、群记忆透明镜与隐式校准样本**：群成员发 `@bot /ambient off|on|status` 零 Token 即时切换个人免主动打扰；发 `@bot /charter [refresh]` 零 Token 即时回显本群完整 `summary.md` 目标契约、待消化 `context-inbox.md` 条目与后台巡检快照（`refresh` 还会立即重刷群公告看板）；预筛漏接（`drop` 后 `120s` 内补 `@bot`）与误接（主动回复被点 `THUMBSDOWN` 踩表情）自动记入 `<bot-id>/ambient-feedback.jsonl` 供阈值校准。
